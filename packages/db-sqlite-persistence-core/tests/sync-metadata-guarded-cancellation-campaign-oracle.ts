@@ -1,4 +1,18 @@
-/** Generated receiving histories for the existing session owner's D21 crossing. */
+/**
+ * This oracle owns the promise that cancelling a source delivery before core
+ * handoff erases no completed durable write or actual peer delivery (D21),
+ * checked on this tab's source reads (`metadata.row.get`), its rows and the
+ * stored metadata after every step. Each host that registers it names the
+ * production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * cancel a source delivery before core handoff // → completed durable writes and actual peer deliveries stay
+ * a later restore                              // → is its own receiving input, not success of the abandoned receipt
+ * successors of the cancelled delivery         // → independent ones survive; dependent ones keep their deciding rejection
+ * ```
+ *
+ * Generated receiving histories for the existing session owner's D21 crossing.
+ */
 import fc from 'fast-check'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { withRealHost } from '../../db/tests/real-host-budget'

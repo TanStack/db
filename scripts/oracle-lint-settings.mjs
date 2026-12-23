@@ -62,17 +62,6 @@ export const registrationExceptions = [
 
 export const registrationExceptionDecision = `"merge sooner and then remove once F33 is in" (maintainer, 2026-11-11)`
 
-/**
- * eslint-plugin-oracles 0.0.2 added oracle/law-block. Most oracle files here
- * have no law block yet, so the rule stays off until each package has them
- * (maintainer decision, 2026-12-22; https://github.com/TanStack/db/issues/2632).
- * Both the root ESLint config and agent-lint-feedback.mjs apply this block.
- */
-export const lawBlockPendingConfig = {
-  name: `db/law-block-pending`,
-  rules: { 'oracle/law-block': `off` },
-}
-
 /** The flat-config block that turns oracle/no-unit-test off for the listed files only. */
 export const registrationExceptionConfig = {
   name: `db/oracle-registration-exceptions`,

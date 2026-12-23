@@ -1,4 +1,35 @@
 // @vitest-environment node
+/**
+ * This oracle owns what happens to sync metadata written for a row that is
+ * missing in this sync run, checked on source reads and durable metadata at
+ * each completed commit and after a named peer notice. It owns
+ * `src/persisted.ts`, and `src/sqlite-core-adapter.ts` on the SQLite receiver.
+ *
+ * ```ts
+ * begin(); write({ type: 'update', value }); begin(); write({ type: 'delete', key }); metadata.row.set(key, m); commit(); commit() // → the set writes nothing; the outer update recreates the row without metadata
+ * metadata.row.set(key, m) // → lands in durable storage, not in the view, when storage holds the row and this tab's view lacks it
+ * peer.begin(); peer.write({ type: 'update', value }); peer.commit() // → keeps the row's metadata
+ * peer.begin(); peer.metadata.row.set(key, m); peer.commit()         // → replaces it
+ * write({ type: 'delete', key }) or truncate() from the source       // → clears it
+ * ```
+ *
+ * On the SQLite receiver, `peer` is the sync source of a second Collection on
+ * the same database, and its commit reaches this one as a named notice; the
+ * persisted receiver emits the same named notice from its coordinator harness.
+ * Both receivers use the session oracle's model and comparison for row
+ * metadata that exists only with its row (decision 23, with D9/D18). An
+ * enclosing write that lands, in commit order, after an inner delete writes no
+ * metadata, and a recreation without metadata revives none. Reads and durable
+ * metadata are compared at each completed commit, then after a named peer
+ * notice. Core holds vary application without delaying durability. This is
+ * one sync run; restart and intermediate SQL statements are outside it.
+ *
+ * History: the number of times the missing row's metadata is written. Its
+ * plan is the constructive batch of `missingRowMetadataCases`, which holds
+ * every case, so every generated history is the construction that enters
+ * every declared state: each case on each production path, completed without
+ * a mismatch and with every authored action run.
+ */
 import fc from 'fast-check'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {
@@ -23,21 +54,6 @@ import type {
 } from '../../db/tests/sync-metadata-session-oracle'
 import type { OwedSessionRun } from './sync-metadata-session-runs'
 
-/**
- * Both receivers use the session oracle's model and comparison for row
- * metadata that exists only with its row (decision 23, with D9/D18). An
- * enclosing write that lands, in commit order, after an inner delete writes no
- * metadata, and a recreation without metadata revives none. Reads and durable
- * metadata are compared at each completed commit, then after a named peer
- * notice. Core holds vary application without delaying durability. This is
- * one sync run; restart and intermediate SQL statements are outside it.
- *
- * History: the number of times the missing row's metadata is written. Its
- * plan is the constructive batch of `missingRowMetadataCases`, which holds
- * every case, so every generated history is the construction that enters
- * every declared state: each case on each production path, completed without
- * a mismatch and with every authored action run.
- */
 const productionPaths = [
   persistedPeerGrammar,
   persistedPeerFullGrammar,

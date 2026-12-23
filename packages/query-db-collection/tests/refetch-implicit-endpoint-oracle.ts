@@ -1,4 +1,17 @@
 /**
+ * This oracle owns an on-demand Query Collection's report law for an
+ * autonomous refetch of one ordered page, checked on the Collection's
+ * `loadedSubsets:invalidated` events and its source rows after the refetch
+ * settles. It owns `src/query.ts#queryCollectionOptions`, `src/query-sync.ts`
+ * and `src/query-extensions.ts`.
+ *
+ * ```ts
+ * queryClient.refetchQueries({ queryKey: mainPageKey }) // → no loaded-subset invalidation, when the main page keeps its full endpoint and a retained peer ends no later
+ *                                                       // → the same, for any order of the rows that select extracts
+ *                                                       // → the complete main page applied, and its served prefix whole or reported, when its keys change before a later peer
+ *                                                       // → string and number Collection keys of the same spelling stay distinct
+ * ```
+ *
  * An autonomous refetch whose full endpoint stays equal or later must not
  * report a page shift because a retained peer ends at or before it. This is
  * the primary ordered-prefix owner's negative report law. Endpoint selection

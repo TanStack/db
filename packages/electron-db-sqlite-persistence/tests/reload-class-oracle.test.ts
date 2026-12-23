@@ -1,4 +1,19 @@
 /**
+ * This oracle owns the reload promise of Electron persistence with in-process
+ * renderers, checked on every statement the main connection runs and on the
+ * rows after the history's last action settles. It owns
+ * `src/main.ts#exposeElectronSQLitePersistence`,
+ * `src/renderer.ts#createElectronSQLitePersistence` and
+ * `src/electron-coordinator.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ persistence })).preload() // → issues no setup statement, when an earlier session completed setup
+ *                                                                         // → ends with every setup fact present and the lawful stored rows kept, when setup was partial
+ *                                                                         // → reads each registry row once, and an eager Collection's rows once per tab
+ *                                                                         // → writes no term ahead of the startup reads queued at its leader grant, unless a leader need is live
+ * collection.insert(row)                                                 // → gets its Collection's term and settles, when issued during another startup read
+ * ```
+ *
  * Electron driver for the reload class oracle in
  * `packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts`, which
  * owns the law, model, histories, driver loop, and comparison.
@@ -312,11 +327,7 @@ oracleProperty({
   ...reconciliationOptions,
   check: reconciliationOptions.check,
   id: `sqlite-reload.reconciliation.electron-node`,
-  owns: [
-    `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,
-    `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
-    `src/electron-coordinator.ts`,
-  ],
+  owns: [`src/electron-coordinator.ts`],
 })
 
 const writerWaitOptions = reloadWriterWaitOptions((history) =>
@@ -326,8 +337,5 @@ oracleProperty({
   ...writerWaitOptions,
   check: writerWaitOptions.check,
   id: `sqlite-reload.writer-wait.electron-node`,
-  owns: [
-    `../db-sqlite-persistence-core/src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.acquireLeadership`,
-    `src/electron-coordinator.ts`,
-  ],
+  owns: [`src/electron-coordinator.ts`],
 })

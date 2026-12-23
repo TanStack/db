@@ -1,4 +1,19 @@
 /**
+ * This module states the oracle for a live query's first load over a held
+ * subset load, checked on the live-query Collection's status, `preload()`
+ * promise, health and rows once the load settles. Its Node and Chromium
+ * receivers own `CollectionConfigBuilder.recordSubsetError`,
+ * `CollectionSubscriber.subscribeToChanges` and
+ * `CollectionSyncManager.preload`.
+ *
+ * ```ts
+ * const query = createLiveQueryCollection((q) => q.from({ row: source }).orderBy(({ row }) => row.id).limit(2))
+ * query.preload() // → rejects with the load's cause, when the held subset load rejects before readiness
+ * query.status    // → 'error' with no rows and its own health showing the loading error; the source stays 'ready' and healthy
+ * query.preload() // → fulfills, when the held subset load fulfills
+ * query.toArray   // → the first 2 source rows in id order, status 'ready'
+ * ```
+ *
  * A current held subset load that rejects before initial-query readiness fails
  * the live-query Collection's first load. Its preload rejects with that cause,
  * its own health node shows the loading error, and the ready source stays

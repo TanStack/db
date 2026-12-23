@@ -1,5 +1,23 @@
 // @vitest-environment node
-/** Chromium supplies the actual OPFS factory; the shared oracle supplies judgment. */
+/**
+ * This oracle owns, on real OPFS worker adapters in Chromium, the promise that
+ * a stale schema descriptor's local mutations reject with a durability error
+ * and leave current-schema state unchanged, checked on the mutation's outcome
+ * and the current-schema rows. It owns
+ * `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.persistCollectionMutationsUnsafe`,
+ * `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`,
+ * `../db-sqlite-persistence-core/src/sqlite-core-adapter.ts`,
+ * `src/browser-persistence.ts`, `src/browser-coordinator.ts` and
+ * `src/opfs-database.ts`. The law, its authority and its limits are in
+ * `sync-metadata-schema-local-mutation-oracle.ts`.
+ *
+ * ```ts
+ * collection.insert(row), update or delete from a Collection whose schema a newer resolution replaced // → rejects with a durability error
+ *                                                                                                     // → current-schema rows and metadata stay unchanged
+ * ```
+ *
+ * Chromium supplies the actual OPFS factory; the shared oracle supplies judgment.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerLocalMutationSchema } from '../../db-sqlite-persistence-core/tests/sync-metadata-schema-local-mutation-oracle'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'

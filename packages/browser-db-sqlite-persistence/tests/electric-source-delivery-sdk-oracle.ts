@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the promise that every complete Electric delivery applies
+ * its authored writes in provider order, checked on each settled HTTP
+ * delivery's rows, its durable continuation and the applied receipts. Each host
+ * that registers it names the production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * an established HTTP delivery                   // → applies its rows and records its response offset
+ * the durable continuation at a settled delivery // → certifies those same rows
+ * cancelling the current provider                // → rejects outstanding transaction acknowledgements
+ * an already-cancelled source                    // → makes no request
+ * ```
+ *
  * Each established HTTP delivery applies its rows and records its response
  * offset. A frame's global LSN is distinct from that offset. The SSE control
  * preserves the existing result after both callbacks and their applied receipts

@@ -5,13 +5,13 @@
  * scripts/check-new-unit-tests.mjs and its wiring in
  * scripts/agent-lint-feedback.mjs.
  *
- * ```sh
- * agent-lint-feedback --event=edit   # → exit 2: `adds test "group > reads rows"` for each test the edited file gains
- * agent-lint-feedback, check-new-unit-tests  # → exit 1: the same report, over every file the branch changed
- * #   when a test's body changes under its old title → `changes test "…"`
- * #   when a test is removed, or moved unchanged to another file or describe block → no report
- * #   when a known-defects file that imports its oracle gains `it.fails` → no report
- * #   when a witness file gains a test that calls `oracleRoute` → no report
+ * ```ts
+ * node scripts/agent-lint-feedback.mjs --format=claude --event=edit // → exit 2: `adds test "group > reads rows"` for each test the edited file gains
+ * pnpm lint:changed                                                 // → exit 1: the same report, over every file the branch changed
+ * node scripts/check-new-unit-tests.mjs                             // → exit 1: the same report, over every file the branch changed
+ *                                                                   // → `changes test "…"`, when a test's body changes under its old title
+ *                                                                   // → no report, when a test is removed, or moved unchanged to another file or describe block
+ *                                                                   // → no report, when a known-defects file that imports its oracle gains `it.fails`, or a witness file gains a test that calls `oracleRoute`
  * ```
  *
  * The plausible ratchet diffs each `*.test.ts` file's titles against the
@@ -944,7 +944,6 @@ const SETTINGS_TEXT = [
   `export const oracleLintSettings = { oracles: { envPrefix: 'UNIT_TEST_RATCHET_ORACLE', implementationModules: [], replayWitnessModules: [], nonTestPackages: [] } }`,
   `export const registrationExceptions = []`,
   `export const registrationExceptionConfig = { name: 'none', files: ['**/__none__'], rules: {} }`,
-  `export const lawBlockPendingConfig = { name: 'law-block-off', rules: { 'oracle/law-block': 'off' } }`,
   ``,
 ].join(`\n`)
 

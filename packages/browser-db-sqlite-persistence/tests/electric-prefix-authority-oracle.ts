@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the promise that a storage omission proof does not turn raw
+ * physical loss after reinsertion into a tracked source deletion, checked on
+ * each host's real SQLite triggers and a real Electric SDK callback. Each host
+ * that registers it names the production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * a stale SDK callback after raw physical loss of a reinserted row // → is not recorded as a source deletion
+ * a consistent control                                             // → keeps its complete source result
+ * ```
+ *
  * The shared storage omission law receives real SQLite triggers and a real SDK
  * callback on each host. Direct proof and source calls remain separate facts:
  * automatic eager Browser admission may detect incompatible keys first.

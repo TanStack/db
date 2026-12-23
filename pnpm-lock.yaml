@@ -66,10 +66,10 @@ importers:
         version: 0.3.4(@typescript-eslint/parser@8.75.0(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@5.9.3))(@typescript-eslint/utils@8.75.0(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@5.9.3)
       '@tanstack/eslint-plugin-oracles':
         specifier: 0.0.2
-        version: 0.0.2(@tanstack/oracles@0.0.8(fast-check@4.11.0)(vitest@5.1.2))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))
+        version: 0.0.2(@tanstack/oracles@0.0.9(fast-check@4.11.0)(vitest@5.1.2))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))
       '@tanstack/oracles':
-        specifier: 0.0.8
-        version: 0.0.8(fast-check@4.11.0)(vitest@5.1.2)
+        specifier: 0.0.9
+        version: 0.0.9(fast-check@4.11.0)(vitest@5.1.2)
       '@tanstack/typedoc-config':
         specifier: 0.3.5
         version: 0.3.5(typescript@5.9.3)
@@ -1320,8 +1320,8 @@ importers:
         specifier: ^0.22.2
         version: 0.22.2(@types/node@25.9.13)(@typescript-eslint/parser@8.75.0(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@5.9.3))(@typescript-eslint/utils@8.75.0(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(supports-color@10.2.2)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))(rollup@4.70.2)(supports-color@10.2.2)(typescript@5.9.3)(vite@8.4.2(@types/node@25.9.13)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1))
       '@tanstack/oracles':
-        specifier: 0.0.8
-        version: 0.0.8(fast-check@4.11.0)(vitest@5.1.2)
+        specifier: 0.0.9
+        version: 0.0.9(fast-check@4.11.0)(vitest@5.1.2)
       '@vitest/coverage-istanbul':
         specifier: ^5.1.2
         version: 5.1.2(vitest@5.1.2)
@@ -6539,8 +6539,8 @@ packages:
     resolution: {integrity: sha512-w1+YvwmTkwt5n8yUqEH3IWZ9DsmorCZW/EQ3KYHnqEgIkOZpH54NvW6/Epq3Dzb8H0ifIeYX8PExvrNLIH5FIA==}
     engines: {node: '>=20.19'}
 
-  '@tanstack/oracles@0.0.8':
-    resolution: {integrity: sha512-T4qeNCMoXS3Avjkqxu4fRPrNvLZqcVXMw9sI4N+bC2Y0iFw2MGH7RPNktZChDvEhhVWTD7xmFP01/7LATlOmdw==}
+  '@tanstack/oracles@0.0.9':
+    resolution: {integrity: sha512-tOtLbKKrCsSumHrDR4Crl3KKA13JYkjVJn6g+ASIuqkG5YzyEneu53JdF5m1Eh3W2jN8N8B1nmdaACtxvRguRw==}
     engines: {node: '>=20'}
     hasBin: true
     peerDependencies:
@@ -18614,14 +18614,14 @@ snapshots:
       - supports-color
       - typescript
 
-  '@tanstack/eslint-plugin-oracles@0.0.2(@tanstack/oracles@0.0.8(fast-check@4.11.0)(vitest@5.1.2))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))':
+  '@tanstack/eslint-plugin-oracles@0.0.2(@tanstack/oracles@0.0.9(fast-check@4.11.0)(vitest@5.1.2))(eslint@9.39.5(jiti@2.7.0)(supports-color@10.2.2))':
     dependencies:
-      '@tanstack/oracles': 0.0.8(fast-check@4.11.0)(vitest@5.1.2)
+      '@tanstack/oracles': 0.0.9(fast-check@4.11.0)(vitest@5.1.2)
       eslint: 9.39.5(jiti@2.7.0)(supports-color@10.2.2)
 
   '@tanstack/history@1.162.5': {}
 
-  '@tanstack/oracles@0.0.8(fast-check@4.11.0)(vitest@5.1.2)':
+  '@tanstack/oracles@0.0.9(fast-check@4.11.0)(vitest@5.1.2)':
     dependencies:
       fast-check: 4.11.0
       vitest: 5.1.2(@types/node@25.9.13)(@vitest/coverage-istanbul@5.1.2)(@vitest/ui@5.1.2)(jsdom@27.4.0(@noble/hashes@2.5.0)(supports-color@10.2.2))(vite@8.4.2(@types/node@25.9.13)(esbuild@0.28.2)(jiti@2.7.0)(sass@1.90.0)(terser@5.51.4)(tsx@4.23.15)(yaml@2.9.1))

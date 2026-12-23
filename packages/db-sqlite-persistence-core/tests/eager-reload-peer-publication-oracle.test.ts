@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the promise that an eager reload keeps its established
+ * public rows until a coherent replacement applies, checked on the public
+ * Collection against peer commits that overtake the captured SQLite baseline.
+ * It owns `src/persisted.ts#PersistedCollectionRuntime.onCoordinatorMessage`.
+ *
+ * ```ts
+ * collection.utils.reload() while a peer commit overtakes the captured baseline // → the public rows may skip ahead to the later durable result
+ *                                                                               // → the older baseline never rewinds them
+ * ```
+ *
  * Reload keeps its established public rows until a coherent replacement
  * applies. A peer commit that overtakes the captured SQLite baseline can
  * advance the public Collection, but the earlier baseline cannot rewind it.

@@ -1,3 +1,39 @@
+/**
+ * This oracle owns Query Collection's mutation confirmation and post-handler
+ * refetch boundary, checked on the Collection rows, the source rows and each
+ * receipt at every held cut. It owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.update(1, draft) // → handler settlement starts no implicit request
+ *                             // → the accepted confirmation (refetch or direct write) decides the source rows, whether the handler fulfills or rejects
+ * collection.utils.refetch()  // → settles only after its rows apply, when the handler already exited by fulfillment or rejection
+ *                             // → its later waiter observes the complete confirmed snapshot
+ * ```
+ *
+ * - Mutation confirmation: handler settlement starts no implicit request;
+ *   accepted confirmation decides source rows independently of handler
+ *   fulfillment or rejection. Authority:
+ *   docs/collections/query-collection.md#controlling-refetch-behavior; the
+ *   optimistic-history acceptance and settlement law; the first-RC explicit
+ *   confirmation decision.
+ * - Post-handler barrier: handler exit restores the normal public-refetch
+ *   application barrier after either fulfillment or rejection; the later
+ *   waiter observes the complete confirmed snapshot. Authority:
+ *   docs/collections/query-collection.md#explicit-refetch-inside-a-handler and
+ *   the core applied-receipt law.
+ *
+ * The shared mutation-confirmation model predicts rows and work at each held
+ * cut, and a call ledger predicts post-handler receipt settlement. The driver
+ * runs a real QueryClient and Query Collection (behind the persisted wrapper
+ * for the post-handler law), inserts, updates or deletes one row, and
+ * confirms it through no request, `utils.refetch()` or
+ * `utils.writeUpsert`/`utils.writeDelete`.
+ *
+ * Limits: one handler, one edited row and an optional untouched peer; legal
+ * no/refetch/write confirmation and discarded legacy returns; one later local
+ * persisted refetch with durable application held after the Query fetch. No
+ * provider framing, concurrent handlers or native SQLite fault.
+ */
 import fc from 'fast-check'
 import { createCollection } from '@tanstack/db'
 import { afterEach, vi } from 'vitest'

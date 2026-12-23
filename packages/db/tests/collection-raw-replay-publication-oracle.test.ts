@@ -1,3 +1,16 @@
+/**
+ * This oracle owns the raw publication promise of the October 30 decision for
+ * direct Collection reads and full subscriber folds during replay, checked at
+ * every applied source transaction and on the replay's outcome. It owns
+ * `src/collection/changes.ts`, `src/collection/state.ts` and
+ * `src/collection/subscription.ts`.
+ *
+ * ```ts
+ * begin(); truncate(); write(row); commit() while a replay load is pending // → direct reads and the full subscriber fold show every applied transaction
+ * the replay load fails                                                    // → rejects the pending replacement with the load's own error and reports it once
+ * a fresh subscriber afterwards                                            // → sees the whole source
+ * ```
+ */
 import { expect } from 'vitest'
 import { createCollection } from '../src/collection/index'
 import { createDeferred } from '../src/deferred'

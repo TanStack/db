@@ -1,4 +1,21 @@
 /**
+ * This oracle owns `rxdbCollectionOptions`'s promise as an eager live source,
+ * checked on the Collection's status, rows, field values, change events and
+ * health at every publication checkpoint. It owns
+ * `src/rxdb.ts#rxdbCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(rxdbCollectionOptions({ rxCollection })).preload() // → fulfills with status 'ready' and the rows of the first complete result
+ *                                                                     // → rejects with the failure value and status 'error', when the source fails before ready
+ *                                                                     // → each committed RxDB change publishes one whole state; folding the change events gives the rows
+ *                                                                     // → a terminal failure after ready keeps status 'ready' and the rows, and reports the failure as the health cause
+ * collection.cleanup()                                                // → releases each provider resource exactly once
+ * ```
+ *
+ * `db-adapter-conformance/src/eager-live-source-oracle.ts` states the laws;
+ * `eager-live-source-oracle-suite.ts` supplies the campaign, and this file
+ * supplies only the RxDB driver in `conformance-driver.ts`.
+ *
  * The shared eager-source model independently judges the original status,
  * health, rows, field values, event-fold and every publication checkpoint.
  * RxDB uses the controlled RxCollection with real RxSchema/query matcher

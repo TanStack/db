@@ -1,15 +1,14 @@
-import { describe } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-import { MODULES } from './hash-identity-values.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-
 /**
  * # Is a hidden property invisible to equality whatever its name?
+ *
+ * This oracle owns D2 value identity for objects that differ only in a
+ * non-enumerable own property, checked on what `equalHashValues` and `hash`
+ * return. It owns `hash` and `equalHashValues` in `src/hashing/hash.ts`.
+ *
+ * ```ts
+ * equalHashValues(left, right) // → true, and true with the sides swapped, when only a hidden property differs
+ * hash(left)                   // → the same digest as hash(right), when only a hidden property differs
+ * ```
  *
  * D2 value identity reads the enumerable own properties of an object and
  * nothing else (rule 9 in hash-identity-oracle.property.test.ts): a
@@ -45,6 +44,15 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * property per side. Nested objects and hidden symbol keys stay with the main
  * grammar.
  */
+import { describe } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+import { MODULES } from './hash-identity-values.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 
 type Field = { k: `num`; v: number } | { k: `str`; v: string }
 type HiddenHistory = {

@@ -1,4 +1,16 @@
 // @vitest-environment node
+/**
+ * This oracle owns, on Chromium OPFS Browser coordinators, the
+ * follower-rotation receiving promise of
+ * `follower-rotation-receiving-oracle.ts`, checked on the follower's rows, load
+ * settlement and claims. It owns `src/browser-coordinator.ts` and
+ * `src/browser-persistence.ts`.
+ *
+ * ```ts
+ * a fresh follower generation after cache rotation // → holds elected-owner notices until every retained demand reacquires
+ * demand retirement under real SQLite contention   // → leaves the live claim valid; the remaining demand applies the later owner write
+ * ```
+ */
 import { resolve } from 'node:path'
 import { fc } from '@fast-check/vitest'
 import { afterAll, beforeAll } from 'vitest'

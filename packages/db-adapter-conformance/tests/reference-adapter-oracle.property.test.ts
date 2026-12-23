@@ -1,3 +1,43 @@
+/**
+ * # The eager live-source oracle on a conforming adapter
+ *
+ * This oracle owns the shared eager live-source check's promise to accept a
+ * conforming adapter and to reject each hostile mutant with the law it
+ * breaks, checked on the reference adapter's Collection at every shared
+ * checkpoint. It owns
+ * `src/eager-live-source-oracle.ts#checkEagerLiveSourceHistory`.
+ *
+ * ```ts
+ * checkEagerLiveSourceHistory(referenceDriver(), history)       // → fulfills, for every generated history
+ * checkEagerLiveSourceHistory(referenceDriver(mutant), history) // → rejects with a ConformanceViolation naming the law that mutant breaks
+ * collection.preload()                                          // → fulfills when the first complete delivery applies; the rows equal it
+ *                                                               // → rejects with the provider failure and status 'error', when it fails before the first ready
+ * collection.health.error.cause                                 // → the provider failure, with status 'ready' and the rows kept, when it fails after the first ready
+ * ```
+ *
+ * The shared oracle in `src/eager-live-source-oracle.ts` states the laws, the
+ * model, the history grammar, and the check. This file supplies one production
+ * driver: the reference push adapter in `reference-adapter.ts`, which declares
+ * every optional capability the oracle checks. A green run here shows that
+ * the check accepts a conforming adapter. It says nothing about a published
+ * adapter; each one needs its own driver.
+ *
+ * - **Campaigns.** The same property, grammar, and run budget run with a
+ *   fixed seed and without one (ORC-007). A path replay runs only the
+ *   requested history. Five constructed histories per recipe retain generated
+ *   rows and a generated suffix, preserving the minimum five witnesses per
+ *   declared state (ORC-015).
+ * - **Calibration.** Hostile mutants of the reference adapter each break one
+ *   law, and the fixed campaign must reject each with that law (ORC-006).
+ * - **Grammar controls (ORC-004).** Known witnesses from the Neon and
+ *   TrailBase suites are rebuilt as histories and replayed through the check
+ *   (reconstruction). Nearby invalid histories are skipped without moving the
+ *   model (exclusion). Removing each step kind loses the declared state that
+ *   only it reaches (ablation). Range: keys 1..5 and three titles let batches
+ *   revisit keys and complete deliveries omit held keys; histories hold up to
+ *   12 steps after a startup burst of up to three batches; waits look 0..2 txids ahead, so an off-by-one boundary is
+ *   reachable on both sides.
+ */
 import { describe, expect } from 'vitest'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
@@ -25,33 +65,6 @@ import type {
   GrammarDomain,
 } from '../src'
 import type { ReferenceMutant } from './reference-adapter'
-
-/**
- * # The eager live-source oracle on a conforming adapter
- *
- * The shared oracle in `src/eager-live-source-oracle.ts` states the laws, the
- * model, the history grammar, and the check. This file supplies one production
- * driver: the reference push adapter in `reference-adapter.ts`, which declares
- * every optional capability the oracle checks. A green run here shows that
- * the check accepts a conforming adapter. It says nothing about a published
- * adapter; each one needs its own driver.
- *
- * - **Campaigns.** The same property, grammar, and run budget run with a
- *   fixed seed and without one (ORC-007). A path replay runs only the
- *   requested history. Five constructed histories per recipe retain generated
- *   rows and a generated suffix, preserving the minimum five witnesses per
- *   declared state (ORC-015).
- * - **Calibration.** Hostile mutants of the reference adapter each break one
- *   law, and the fixed campaign must reject each with that law (ORC-006).
- * - **Grammar controls (ORC-004).** Known witnesses from the Neon and
- *   TrailBase suites are rebuilt as histories and replayed through the check
- *   (reconstruction). Nearby invalid histories are skipped without moving the
- *   model (exclusion). Removing each step kind loses the declared state that
- *   only it reaches (ablation). Range: keys 1..5 and three titles let batches
- *   revisit keys and complete deliveries omit held keys; histories hold up to
- *   12 steps after a startup burst of up to three batches; waits look 0..2 txids ahead, so an off-by-one boundary is
- *   reachable on both sides.
- */
 
 describe(`eager live-source oracle campaigns`, () => {
   const property = `adapter-conformance.eager-live-source.reference`
@@ -103,6 +116,11 @@ describe(`eager live-source oracle campaigns`, () => {
       [`drops-nulls`, `FID-1 (values)`],
       [`loses-negative-zero`, `FID-1 (values)`],
       [`typed-booleans-as-numbers`, `FID-1 (values)`],
+      [`unreadable-getter`, `ROW-READ (rows)`],
+      [`unreadable-proxy`, `ROW-READ (rows)`],
+      [`unreadable-callable-proxy`, `ROW-READ (rows)`],
+      [`unreadable-unprintable`, `ROW-READ (rows)`],
+      [`unreadable-before-delete`, `ROW-READ (publication)`],
       [`commits-malformed-prefix`, `PUB-4 (rows)`],
       [`ignores-malformed`, `PUB-4 (status)`],
       [`relabels-inserts`, `PUB-2 (change events)`],
@@ -123,6 +141,21 @@ describe(`eager live-source oracle campaigns`, () => {
           law,
           driver: eagerLiveSourceOracleDriver(referenceDriver(name)),
         })),
+        {
+          // The live upsert of `a` drops the `note` of its loaded row, so
+          // core's row comparison stops at the key count and publishes the
+          // replaced row as `previousValue` without reading it. Where the
+          // fields before `meta` agree, that comparison reads the replaced
+          // row first and the commit throws, so this history is bound.
+          name: `unreadable-before-update`,
+          law: `ROW-READ (publication)`,
+          history: {
+            constructed: `whole rows and a complete batch, witness 1`,
+          },
+          driver: eagerLiveSourceOracleDriver(
+            referenceDriver(`unreadable-before-update`),
+          ),
+        },
         {
           name: `a constructed history with missing reach observations`,
           law: `constructed reach`,

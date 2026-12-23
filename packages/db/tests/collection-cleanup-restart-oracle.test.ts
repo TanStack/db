@@ -1,39 +1,19 @@
-import { describe, expect, vi } from 'vitest'
-import {
-  BasicIndex,
-  createCollection,
-  createEffect,
-  createLiveQueryCollection,
-  eq,
-} from '../src'
-import { createDeferred } from '../src/deferred'
-import { Query } from '../src/query/builder/index.js'
-import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
-import { differs, oracleProperty, pass, violation } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import {
-  dependentCleanupCells,
-  holds,
-} from './collection-cleanup-restart-grammar-oracle.js'
-import { flushPromises } from './utils'
-import {
-  cleanupError,
-  withOracleCleanup,
-} from './collection-cleanup-restart-support.js'
-import type {
-  DependentCleanupCell,
-  DependentEnd,
-} from './collection-cleanup-restart-grammar-oracle.js'
-import type { CollectionDependent, SyncConfig } from '../src/types'
-import type { Observation, Verdict } from './oracle-config.js'
-import type { Row } from './collection-cleanup-restart-support.js'
-
 /**
  * # When does cleanup become observable?
+ *
+ * This oracle owns the promise of when a Collection's cleanup becomes
+ * observable, checked on its status, subscribers, dependents and cleanup
+ * promise at cleanup start, at terminal publication and at settlement. It
+ * owns `CollectionImpl.cleanup`, `src/collection/lifecycle.ts`,
+ * `src/query/pooled-live-query.ts` and `createEffect`.
+ *
+ * ```ts
+ * collection.cleanup()                     // → rejects while a live query or Effect reads the Collection
+ * collection.cleanup({ dependents: true }) // → ends every dependent, then settles once all ends and the cleanup settled
+ *                                          // → rejects with one of the failures, when any end or the cleanup failed
+ * collection.status                        // → the prior status at cleanup start; 'cleaned-up' only after adapter cleanup settles
+ * collection.preload()                     // → starts a new sync run only after terminal publication
+ * ```
  *
  * Authority comes from the public `Collection.cleanup()` contract and the
  * cleanup and cleanup-start terms in the contributing glossary. Public cleanup
@@ -107,6 +87,39 @@ import type { Row } from './collection-cleanup-restart-support.js'
  * model. This suite does not establish full demand/replay histories, transport
  * shutdown, persistence-wrapper behavior, or general row-publication laws.
  */
+import { describe, expect, vi } from 'vitest'
+import {
+  BasicIndex,
+  createCollection,
+  createEffect,
+  createLiveQueryCollection,
+  eq,
+} from '../src'
+import { createDeferred } from '../src/deferred'
+import { Query } from '../src/query/builder/index.js'
+import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import {
+  dependentCleanupCells,
+  holds,
+} from './collection-cleanup-restart-grammar-oracle.js'
+import { flushPromises } from './utils'
+import {
+  cleanupError,
+  withOracleCleanup,
+} from './collection-cleanup-restart-support.js'
+import type {
+  DependentCleanupCell,
+  DependentEnd,
+} from './collection-cleanup-restart-grammar-oracle.js'
+import type { CollectionDependent, SyncConfig } from '../src/types'
+import type { Observation, Verdict } from './oracle-config.js'
+import type { Row } from './collection-cleanup-restart-support.js'
 
 type CleanupBoundary =
   `cleanup-start` | `terminal-publication` | `cleanup-settlement`

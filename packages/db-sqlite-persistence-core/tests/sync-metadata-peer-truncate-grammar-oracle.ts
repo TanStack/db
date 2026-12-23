@@ -1,6 +1,19 @@
 /**
  * # A peer's truncate or delete is judged by what storage holds
  *
+ * This oracle owns the promise that a peer's truncate or row delete is judged
+ * by what storage holds, checked on this tab's source reads
+ * (`metadata.row.get`), its rows and the stored metadata after every step. Each
+ * host that registers it names the production code it owns in its own `owns`
+ * list.
+ *
+ * ```ts
+ * a peer truncates or deletes row 1; this tab learns it by a full reload // → the reload infers only the stored objects that changed
+ *                                                                        // → a dropped row is a source delete and clears its metadata
+ * newer local metadata during an older reconciliation                    // → survives
+ * fresh named writes afterward                                           // → apply
+ * ```
+ *
  * Another tab truncates storage, or deletes row 1. This tab learns it from a
  * delivered notice, from an exact-ID reconciliation of the lost notice, or
  * from the recovery a later gap starts. A truncate's notice names no keys,

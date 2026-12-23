@@ -262,6 +262,16 @@ export class InvalidKeyError extends CollectionOperationError {
   }
 }
 
+export class CollectionChangedDuringSnapshotError extends CollectionOperationError {
+  constructor() {
+    super(
+      devBuild() && process.env.NODE_ENV !== `production`
+        ? `The Collection changed while a snapshot read it: a row the snapshot chose was deleted, or a sync write removed a key from the order it was reading. A comparator must not change the Collection it orders. A truncate listener runs while its commit is applied, so a read there can see the commit half done.`
+        : codedMessage(266),
+    )
+  }
+}
+
 export class DuplicateKeyError extends CollectionOperationError {
   constructor(key: string | number) {
     super(
@@ -324,7 +334,7 @@ export class MissingSyncRowError extends CollectionOperationError {
     super(
       devBuild() && process.env.NODE_ENV !== `production`
         ? `Cannot set row metadata for key "${key}" from sync because the row does not exist in the collection "${collectionId}". Write the row first.`
-        : codedMessage(266, { key, collectionId }),
+        : codedMessage(267, { key, collectionId }),
     )
     this.name = `MissingSyncRowError`
   }

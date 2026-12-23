@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for two eager Electric tabs over Chromium OPFS with real
+ * PostgreSQL and Electric, the promise that an exact covered HTTP delivery
+ * keeps the certified result and the base its next partial update needs,
+ * checked on both tabs' rows, SQLite and pending waits. It owns
+ * `src/browser-persistence.ts`, `src/browser-coordinator.ts`,
+ * `../db-sqlite-persistence-core/src/persisted.ts` and
+ * `../electric-db-collection/src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * a covered HTTP delivery, then the next valid partial update // → applies on the peer's rows with the retained fields, also while the peer's notice is held
+ * an invalid successor at the established position            // → publishes none of its batch and fails its pending and later waits
+ * an obsolete notice, then a cold reopen                      // → the valid result survives
+ * ```
+ *
  * An exact covered Electric delivery does not retire the current source or
  * lose the base required by its next partial update. The later update applies
  * on the peer's rows even while that peer's notification is held. An invalid

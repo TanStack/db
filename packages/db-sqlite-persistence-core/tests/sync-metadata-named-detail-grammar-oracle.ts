@@ -1,6 +1,20 @@
 /**
  * # A named transaction's detail refines it; it does not author another
  *
+ * This oracle owns the promise that a withheld named peer transaction's late
+ * notice reveals it at its original position and refines the unknown read
+ * through it, without authoring it again, checked on this tab's source reads
+ * (`metadata.row.get`), its rows and the stored metadata after every step. Each
+ * host that registers it names the production code it owns in its own `owns`
+ * list.
+ *
+ * ```ts
+ * peer deletes row 1 in X with its notice withheld; this tab reconciles through X // → a held seed keeps row 1; the read infers only X's durable delete
+ * X's notice arrives after a local update N of row 1                              // → N keeps the kind and merged row it was issued with
+ * N writes no metadata                                                            // → row 1 keeps its metadata
+ * a later unknown read                                                            // → judges only the stored objects that changed (D15)
+ * ```
+ *
  * A peer deletes row 1 in transaction X, and X's notice is withheld. This tab
  * first reads storage exactly through X by reconciling it: that unknown read
  * sees only X's durable deletion (D15), and a held `DbClient` seed keeps its

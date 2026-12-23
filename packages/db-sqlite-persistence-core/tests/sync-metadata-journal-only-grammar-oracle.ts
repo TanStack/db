@@ -1,6 +1,17 @@
 /**
  * # A later write learned only from the journal governs an older notice
  *
+ * This oracle owns the promise that a later write learned only from the journal
+ * governs an older withheld notice and later seeds, checked on this tab's
+ * source reads (`metadata.row.get`), its rows and the stored metadata after
+ * every step. Each host that registers it names the production code it owns in
+ * its own `owns` list.
+ *
+ * ```ts
+ * peer metadata M withheld; a later write N reaches this tab only through the journal // → N governs M and later seeds, also when N equals what this tab reads or clears it
+ * M's late notice                                                                     // → does not author M again after N
+ * ```
+ *
  * A peer writes metadata M on row 1, and its notice is withheld. The peer
  * then writes N on row 1, and N's notice is lost. This tab learns N only
  * from the retained journal, when a later delivered notice exposes the gap.

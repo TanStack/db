@@ -1,3 +1,24 @@
+/**
+ * This oracle owns what a persisted receiver publishes for a targeted peer
+ * notice, checked on the Collection's rows around a local hold and on the
+ * storage reads that the notice starts. It owns
+ * `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`.
+ *
+ * ```ts
+ * peer targeted notice for a row accepted while collection.insert(other) persists, hint differs // → the complete durable row, after that insert settles
+ * the same notice, hint equal to the accepted row                                               // → no new row read
+ * peer targeted notice with a patch of an unseen row, while its page is loaded                  // → the row enters with every durable field
+ * peer targeted notice for an unseen row, after its page was unloaded                           // → the row stays unobserved; no read starts
+ * peer contiguous notice with only named deletes, the next adapter read held                    // → the deletes publish before that read
+ * ```
+ *
+ * Two oracles follow, each with its own comment: targeted notices for held or
+ * unseen rows, and delete-only notices up to the targeted capacity against a
+ * full reload, which publishes its durable rows only after the held read. The
+ * driver runs a real `createCollection(persistedCollectionOptions(...))` with
+ * a recording adapter and a coordinator harness that emits the peer notice,
+ * and observes `collection.base` and the adapter's read counts.
+ */
 import { fc } from '@fast-check/vitest'
 import { createCollection, whenSyncAccepted } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'

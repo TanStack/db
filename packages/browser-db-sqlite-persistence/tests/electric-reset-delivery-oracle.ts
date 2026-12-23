@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the promise that a completed subset does not finish an
+ * ordinary Electric log reset after a 409, checked on native Node and Chromium
+ * OPFS rows, load settlement and the durable reset marker. Each host that
+ * registers it names the production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * a subset load completes after a 409 reset // → the durable reset marker stays until live up-to-date
+ * a reopen before live up-to-date           // → uses a fresh log
+ * live up-to-date                           // → keeps the replacement and the applied subset rows and permits a complete continuation
+ * ```
+ *
  * A completed subset does not certify the replacement log after a 409. The
  * same SDK schedule reaches both native Node and Chromium OPFS. The subset's
  * row and load settlement demonstrate demand completion independently of the

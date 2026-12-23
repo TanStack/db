@@ -1,6 +1,18 @@
 /**
  * # An explicit metadata write equal to a seed closes it to later seeds
  *
+ * This oracle owns the promise that an explicit metadata write equal to a
+ * seed's closes the row's metadata to later seeds, checked on this tab's source
+ * reads (`metadata.row.get`), its rows and the stored metadata after every
+ * step. Each host that registers it names the production code it owns in its
+ * own `owns` list.
+ *
+ * ```ts
+ * metadata.row.set(key, m), with m equal to the seed's metadata // → closes row `key`'s metadata to later seeds
+ * metadata.row.delete(key), where the seed had no metadata      // → closes it too
+ * a later seed of the row                                       // → still updates the row's data
+ * ```
+ *
  * A hydration seed is older than every source write (D4/D5). Once this tab's
  * source explicitly writes a row's metadata, a later seed is ignored for that
  * metadata, even when the write equals the seed's value or clears metadata

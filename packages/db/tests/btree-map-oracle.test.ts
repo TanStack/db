@@ -1,3 +1,46 @@
+/**
+ * # When does the B+ tree behave like a sorted Map?
+ *
+ * This oracle owns the B+ tree's promise to behave as a Map ordered by the
+ * caller's comparator, checked on the results of its public methods after
+ * every action. It owns `src/utils/btree.ts`.
+ *
+ * ```ts
+ * tree.set(key, value)                   // → true when the key is new; then tree.get(key) returns value
+ * tree.get(missing, fallback)            // → fallback, the caller's own object
+ * tree.forRange(low, high, false, visit) // → visits each key in [low, high) once, in comparator order
+ * tree.nextHigherPair(key)               // → the closest strictly larger key with its exact payload
+ * tree.set(equalKey, value, false)       // → leaves the stored key object and payload unchanged
+ * ```
+ *
+ * The B+ tree can split, merge, collapse, and reuse private nodes. None of
+ * those shapes are public. The public contract is a Map whose traversal uses
+ * the caller's consistent comparator. The finite-key properties below use
+ * numeric order; the total-number property declares its order explicitly to
+ * include NaN in ascending and descending histories.
+ *
+ * After each action, this oracle checks four laws:
+ *
+ * 1. Point operations return the same result as the Map model.
+ * 2. A range scan returns each modeled key in `[low, high]` once in sorted
+ *    order. When `includeHigh` is false, the range is `[low, high)`. A range
+ *    with `low > high` is empty. `BTreeIndex.rangeQuery` uses arbitrary
+ *    bounds in both modes, so the oracle checks partial and boundary ranges
+ *    as well as the full scan.
+ * 3. Neighbor operations return the closest strict key and its exact payload.
+ * 4. A missing lookup returns the fallback object supplied by the caller.
+ *
+ * The model stores both the payload reference and its original value. This
+ * detects a wrong payload and later mutation of a shared payload. A key-only
+ * model would miss both faults.
+ *
+ * Generated histories vary puts, overwrites, deletes, reads, and clears. Small
+ * node sizes force structural changes. A fixed long campaign gives stable
+ * depth, while matched fixed-seed and random fast-check campaigns supply
+ * shrinkable histories. The constructor separately documents a maximum number
+ * of entries or children per node. The object-key histories check that bound,
+ * without requiring any particular packing, split or merge arrangement.
+ */
 import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { BTree } from '../src/utils/btree.js'
@@ -31,38 +74,6 @@ import type {
   TotalNumberHistory,
   TotalNumberObservation,
 } from './btree-map-oracle.js'
-
-/**
- * # When does the B+ tree behave like a sorted Map?
- *
- * The B+ tree can split, merge, collapse, and reuse private nodes. None of
- * those shapes are public. The public contract is a Map whose traversal uses
- * the caller's consistent comparator. The finite-key properties below use
- * numeric order; the total-number property declares its order explicitly to
- * include NaN in ascending and descending histories.
- *
- * After each action, this oracle checks four laws:
- *
- * 1. Point operations return the same result as the Map model.
- * 2. A range scan returns each modeled key in `[low, high]` once in sorted
- *    order. When `includeHigh` is false, the range is `[low, high)`. A range
- *    with `low > high` is empty. `BTreeIndex.rangeQuery` uses arbitrary
- *    bounds in both modes, so the oracle checks partial and boundary ranges
- *    as well as the full scan.
- * 3. Neighbor operations return the closest strict key and its exact payload.
- * 4. A missing lookup returns the fallback object supplied by the caller.
- *
- * The model stores both the payload reference and its original value. This
- * detects a wrong payload and later mutation of a shared payload. A key-only
- * model would miss both faults.
- *
- * Generated histories vary puts, overwrites, deletes, reads, and clears. Small
- * node sizes force structural changes. A fixed long campaign gives stable
- * depth, while matched fixed-seed and random fast-check campaigns supply
- * shrinkable histories. The constructor separately documents a maximum number
- * of entries or children per node. The object-key histories check that bound,
- * without requiring any particular packing, split or merge arrangement.
- */
 
 // The tree trusts its comparator to return a valid order; BTreeIndex rejects
 // invalid custom-comparator results before they reach the tree, so that law

@@ -1,3 +1,41 @@
+/**
+ * # Do raw subscriptions follow applied transactions during replay?
+ *
+ * This oracle owns replay publication for a Collection subscription under
+ * hostile timing, checked on every intermediate `subscribeChanges` batch and on
+ * the public rows, error, and readiness. It owns
+ * `src/collection/subscription.ts` and `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * begin(); truncate(); write(row); commit() // → the truncate's deletes, then each accepted partial replacement's rows, reach the callback as they apply
+ *                                           // → a later load failure retracts no applied write
+ * subscription.requestSnapshot({ where })   // → its keys are skipped by the next ordered local snapshot, when it runs during a pending replay
+ * collection.cleanup()                      // → retires the sync run; its obsolete replay work cannot publish
+ * ```
+ *
+ * The maintainer decision in
+ * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
+ * gives raw Collection subscribers each applied transaction. A truncate
+ * publishes its deletes; each accepted partial replacement publishes its rows.
+ * A later load failure does not retract those writes. Complete graph-result
+ * retention belongs to live queries, which this direct-subscription driver
+ * does not judge.
+ *
+ * Before this revision, the model retained the old callback rows until replay
+ * success, including after accepted writes and failures. The distinguishing
+ * new prediction is empty callback rows after an applied truncate, followed
+ * by the applied partial rows while sibling loads remain pending or fail.
+ * Historical stronger-law RED evidence remains in the linked decision record.
+ *
+ * Scenario records retain competing attempts, settlement order, releases,
+ * source writes, optimistic transactions, cleanup, and callback reentry.
+ * Independent keyed maps compute each applied transaction's exact batch.
+ * Real subscriptions, indexes and transactions supply observations. Load status,
+ * original errors, stale signals and exact acquisition releases remain checked.
+ * The primary lifecycle publication owner owns the broader public-read law;
+ * this driver covers its direct-subscription replay schedules and selected-key
+ * continuation. It does not establish real-provider or live-query behavior.
+ */
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -66,33 +104,6 @@ import type {
   SyncConfig,
 } from '../src/types.js'
 import type { Scheduler } from 'fast-check'
-
-/**
- * # Do raw subscriptions follow applied transactions during replay?
- *
- * The maintainer decision in
- * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
- * gives raw Collection subscribers each applied transaction. A truncate
- * publishes its deletes; each accepted partial replacement publishes its rows.
- * A later load failure does not retract those writes. Complete graph-result
- * retention belongs to live queries, which this direct-subscription driver
- * does not judge.
- *
- * Before this revision, the model retained the old callback rows until replay
- * success, including after accepted writes and failures. The distinguishing
- * new prediction is empty callback rows after an applied truncate, followed
- * by the applied partial rows while sibling loads remain pending or fail.
- * Historical stronger-law RED evidence remains in the linked decision record.
- *
- * Scenario records retain competing attempts, settlement order, releases,
- * source writes, optimistic transactions, cleanup, and callback reentry.
- * Independent keyed maps compute each applied transaction's exact batch.
- * Real subscriptions, indexes and transactions supply observations. Load status,
- * original errors, stale signals and exact acquisition releases remain checked.
- * The primary lifecycle publication owner owns the broader public-read law;
- * this driver covers its direct-subscription replay schedules and selected-key
- * continuation. It does not establish real-provider or live-query behavior.
- */
 
 type SourceWriteOrigin =
   | { type: `initial`; demandId: ReplayDemandId }

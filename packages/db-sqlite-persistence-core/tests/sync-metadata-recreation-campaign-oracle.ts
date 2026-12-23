@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the promise that a metadata write that applies after its
+ * row's delete is dropped, and a metadata-free recreation does not revive it,
+ * checked at each committed action in every receiving sync run and in durable
+ * storage. Each host that registers it names the production code it owns in its
+ * own `owns` list.
+ *
+ * ```ts
+ * begin(); write({ type: 'delete', key }); metadata.row.set(key, m); commit() // → the set is dropped (decision 23)
+ * a later metadata-free update that recreates the row                         // → revives no metadata, in any sync run or in storage
+ * a later metadata write, delete, truncate or reset                           // → decides the row's metadata
+ * ```
+ *
  * The primary session model judges metadata-free recreation at its committed
  * action cut, before any later clear can conceal a revived value. The dropped
  * write supplies no metadata in either run or in storage (decision 23), and

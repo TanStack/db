@@ -1,3 +1,103 @@
+/**
+ * This oracle owns the Browser coordinator's per-collection promises across
+ * tabs and leadership changes, checked at RPC response delivery, acquisition
+ * release, and the exact `applyCommittedTx` call. It owns
+ * `src/browser-coordinator.ts`.
+ *
+ * ```ts
+ * follower.requestEnsureRemoteSubset(collectionId, options)  // → resolves only after the leader's upstream load of that exact subset completed
+ *                                                            // → each accepted physical acquisition holds one acquisition lease, across leadership changes
+ * follower.requestReleaseRemoteSubset(collectionId, options) // → releases that acquisition lease exactly once
+ * adapter.applyCommittedTx({ kind, collectionId }, tx)       // → applied by that collection's own adapter and current owner, before and after leadership transfer
+ * ```
+ *
+ * # Coverage owner and test cards
+ *
+ * This suite owns the RFC #1659 Workstream 2 cut across
+ * BrowserCollectionCoordinator, browser persistence resolution, and the
+ * persisted sync wrapper. browser-coordinator-oracle.test.ts is still the focused RPC
+ * unit owner, and db-sqlite-persistence-core/tests/persisted-oracle.test.ts is still the
+ * single-runtime owner. Putting this history in either file would replace the
+ * other production boundary with a stub and lose the collection x tab x adapter
+ * identity question. The real SQLite witness below extends the existing browser
+ * runtime helper instead of claiming a new driver model.
+ *
+ * Routing law and source:
+ * - RFC #1659 release invariants 3, 4, and 9; BrowserCollectionCoordinator's
+ *   collectionId-bearing PersistedCollectionCoordinator API; issues #1589 and
+ *   #1753. Configuration and adapter effects for collection A cannot be handled
+ *   by collection B's adapter, before or after leadership transfer.
+ * - History grammar: two distinct collections, distinct schema versions/policies,
+ *   two tabs, reordered request delivery, local writes, and leadership transfer.
+ *   The reference is a Map keyed by (tab, collection), not the
+ *   coordinator's mutable adapter slot.
+ * - Production/checkpoint: real coordinator RPC plus Web Locks seam; compare the
+ *   adapter identity that applies each collection's transaction after both the
+ *   initial and takeover phases. The fixed witness additionally checks real
+ *   SQLite row count, registry schema, and reset epoch after merely subscribing.
+ *
+ * Wire/ack law and source:
+ * - RFC invariant 4, LoadSubsetOptions' immutable-request contract, and
+ *   LoadSubsetFn's applied-receipt contract; issue #1498. The emitted heartbeat,
+ *   RPC, and tx variants exercised by the partition below must survive
+ *   structuredClone. Subset expression/cursor/order/window semantics cross the
+ *   wire; live signal/subscription ownership stays local. A successful follower
+ *   response is permitted only after the leader's exact upstream subset load has
+ *   completed.
+ * - History grammar: a callback-bearing Subscription witness plus clone-safe
+ *   expression, limit, and offset request data. Requests and responses may be
+ *   held separately.
+ * - Production/checkpoint: BrowserCollectionCoordinator.sendRPC and the public
+ *   persisted on-demand leader collection. Record postMessage clone failures,
+ *   upstream load entry/completion, and follower settlement at response delivery.
+ *
+ * Acquisition law and source:
+ * - RFC invariant 4 and the remote-subset owner contract. Demand can survive
+ *   leadership transfer, but every accepted physical acquisition creates an
+ *   acquisition lease with one exact release obligation.
+ * - History grammar: sibling logical owners, reused and distinct request-data
+ *   objects, prefix and duplicate release, owner replacement, and leadership
+ *   transfer. `RemoteLeaseOwnerLedger` is a model-only call ledger whose active
+ *   entries represent physical acquisitions and their acquisition leases.
+ *   In the composed history, the outer Collection acquisition calls the
+ *   persisted sync adapter, which retains coordinator demand across leadership
+ *   changes. Each accepted remote-owner load establishes a separate owner-level
+ *   physical acquisition and acquisition lease. Retiring that owner releases
+ *   its lease while the outer Collection acquisition remains active.
+ * - Production/checkpoint: real coordinator ensure/release calls. Compare owner
+ *   load/unload counts, exact request-data identity, active acquisitions, and
+ *   cleanup after each release and takeover cut.
+ *
+ * Write-ownership law and source:
+ * - RFC invariants 3 and 9 and issue #1753. A sync-ingested persistent write has
+ *   the same supported-owner requirement as a local write.
+ * - History grammar: public source begin/write/commit after a modeled leadership
+ *   change.
+ * - Production/checkpoint: persistedCollectionOptions' wrapped source commit;
+ *   record collection-visible rows, adapter calls, and the owner active at the
+ *   exact applyCommittedTx call.
+ *
+ * Reach, challenge, replay, cleanup, and limits:
+ * - Green calibration tests prove structuredClone rejects a function payload,
+ *   the leader upstream fixture can really enter/complete, and the ownership
+ *   checker rejects an unowned apply. Every production-path test records a
+ *   reached checkpoint before comparing the independent ledger.
+ * - Each generated property uses the same generator, driver, observations, and
+ *   run budget in a retained fixed-seed campaign and a seedless random campaign. Replay
+ *   registers only the requested property when
+ *   TANSTACK_DB_COORDINATOR_ORACLE_{PROPERTY,SEED,PATH} are supplied together;
+ *   RUNS may adjust the shared budget. The thrown report retains the first
+ *   failing trace and final shrunk candidate.
+ * - Coordinators, Collections, and databases use failure-preserving cleanup. A
+ *   final lifecycle test proves no channel, held lock, queued lock, or delayed
+ *   delivery remains and that a fresh database name elects normally.
+ * - Known omissions: the BroadcastChannel and Web Locks seams below perform real structuredClone
+ *   and real coordinator code but are deterministic Node controls. They do not
+ *   earn real-browser, multi-context, OPFS exclusive-handle, worker, Electric,
+ *   PowerSync, or service credit. The focused Browser coordinator owner proves
+ *   bounded replay after retryable follower transport or remote-owner admission
+ *   failure, plus cancellation on release and disposal.
+ */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -126,96 +226,6 @@ browserReplayAlias(
     path: REPLAY.path,
   },
 )
-
-/*
-Coverage owner and test cards
-=============================
-
-This suite owns the RFC #1659 Workstream 2 cut across
-BrowserCollectionCoordinator, browser persistence resolution, and the
-persisted sync wrapper. browser-coordinator-oracle.test.ts is still the focused RPC
-unit owner, and db-sqlite-persistence-core/tests/persisted-oracle.test.ts is still the
-single-runtime owner. Putting this history in either file would replace the
-other production boundary with a stub and lose the collection x tab x adapter
-identity question. The real SQLite witness below extends the existing browser
-runtime helper instead of claiming a new driver model.
-
-Routing law and source:
-- RFC #1659 release invariants 3, 4, and 9; BrowserCollectionCoordinator's
-  collectionId-bearing PersistedCollectionCoordinator API; issues #1589 and
-  #1753. Configuration and adapter effects for collection A cannot be handled
-  by collection B's adapter, before or after leadership transfer.
-- History grammar: two distinct collections, distinct schema versions/policies,
-  two tabs, reordered request delivery, local writes, and leadership transfer.
-  The reference is a Map keyed by (tab, collection), not the
-  coordinator's mutable adapter slot.
-- Production/checkpoint: real coordinator RPC plus Web Locks seam; compare the
-  adapter identity that applies each collection's transaction after both the
-  initial and takeover phases. The fixed witness additionally checks real
-  SQLite row count, registry schema, and reset epoch after merely subscribing.
-
-Wire/ack law and source:
-- RFC invariant 4, LoadSubsetOptions' immutable-request contract, and
-  LoadSubsetFn's applied-receipt contract; issue #1498. The emitted heartbeat,
-  RPC, and tx variants exercised by the partition below must survive
-  structuredClone. Subset expression/cursor/order/window semantics cross the
-  wire; live signal/subscription ownership stays local. A successful follower
-  response is permitted only after the leader's exact upstream subset load has
-  completed.
-- History grammar: a callback-bearing Subscription witness plus clone-safe
-  expression, limit, and offset request data. Requests and responses may be
-  held separately.
-- Production/checkpoint: BrowserCollectionCoordinator.sendRPC and the public
-  persisted on-demand leader collection. Record postMessage clone failures,
-  upstream load entry/completion, and follower settlement at response delivery.
-
-Acquisition law and source:
-- RFC invariant 4 and the remote-subset owner contract. Demand can survive
-  leadership transfer, but every accepted physical acquisition creates an
-  acquisition lease with one exact release obligation.
-- History grammar: sibling logical owners, reused and distinct request-data
-  objects, prefix and duplicate release, owner replacement, and leadership
-  transfer. `RemoteLeaseOwnerLedger` is a model-only call ledger whose active
-  entries represent physical acquisitions and their acquisition leases.
-  In the composed history, the outer Collection acquisition calls the
-  persisted sync adapter, which retains coordinator demand across leadership
-  changes. Each accepted remote-owner load establishes a separate owner-level
-  physical acquisition and acquisition lease. Retiring that owner releases
-  its lease while the outer Collection acquisition remains active.
-- Production/checkpoint: real coordinator ensure/release calls. Compare owner
-  load/unload counts, exact request-data identity, active acquisitions, and
-  cleanup after each release and takeover cut.
-
-Write-ownership law and source:
-- RFC invariants 3 and 9 and issue #1753. A sync-ingested persistent write has
-  the same supported-owner requirement as a local write.
-- History grammar: public source begin/write/commit after a modeled leadership
-  change.
-- Production/checkpoint: persistedCollectionOptions' wrapped source commit;
-  record collection-visible rows, adapter calls, and the owner active at the
-  exact applyCommittedTx call.
-
-Reach, challenge, replay, cleanup, and limits:
-- Green calibration tests prove structuredClone rejects a function payload,
-  the leader upstream fixture can really enter/complete, and the ownership
-  checker rejects an unowned apply. Every production-path test records a
-  reached checkpoint before comparing the independent ledger.
-- Each generated property uses the same generator, driver, observations, and
-  run budget in a retained fixed-seed campaign and a seedless random campaign. Replay
-  registers only the requested property when
-  TANSTACK_DB_COORDINATOR_ORACLE_{PROPERTY,SEED,PATH} are supplied together;
-  RUNS may adjust the shared budget. The thrown report retains the first
-  failing trace and final shrunk candidate.
-- Coordinators, Collections, and databases use failure-preserving cleanup. A
-  final lifecycle test proves no channel, held lock, queued lock, or delayed
-  delivery remains and that a fresh database name elects normally.
-- Known omissions: the BroadcastChannel and Web Locks seams below perform real structuredClone
-  and real coordinator code but are deterministic Node controls. They do not
-  earn real-browser, multi-context, OPFS exclusive-handle, worker, Electric,
-  PowerSync, or service credit. The focused Browser coordinator owner proves
-  bounded replay after retryable follower transport or remote-owner admission
-  failure, plus cancellation on release and disposal.
-*/
 
 // Each test starts with a fresh controlled fixture and ends by proving that
 // nothing it started is still live. A driver whose history runs more than once

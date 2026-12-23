@@ -1,78 +1,23 @@
-import { isDeepStrictEqual } from 'node:util'
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
-import {
-  OrderedLoaderInvariantError,
-  OrderedSourceLoader,
-} from '../../src/query/live/ordered-source-loader.js'
-import { PropRef } from '../../src/query/ir.js'
-import { getActivePublicationContext } from '../../src/scheduler.js'
-import {
-  captureMicrotaskErrors,
-  captureUnhandledRejections,
-  flushPromises,
-} from '../utils.js'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from '../oracle-config.js'
-import { createCollection } from '../../src/collection/index.js'
-import { createLiveQueryCollection } from '../../src/query/index.js'
-import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { createEffect } from '../../src/query/effect.js'
-import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
-import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import {
-  compareAt,
-  observeComparison,
-  recordedComparison,
-  rejectAt,
-} from './ordered-comparison-oracle.js'
-import {
-  checkNativeReplayListenerFulfillment,
-  checkRetirementProgress,
-  enteredNativeReadTurnover,
-  enteredNativeReplayListenerState,
-  nativeReplayListenerState,
-  prefixHasLaterAppliedCoverage,
-} from './ordered-source-loader-state-model-oracle.js'
-import { receiveNativeReplayListenerOrder } from './ordered-replay-result-order-driver.js'
-import { receiveNativeReadTurnover } from './ordered-native-read-turnover-driver.js'
-import { receiveFullSourceRetryReplay } from './ordered-full-source-replay-driver.js'
-import {
-  createDeferred,
-  createOrderByInfo,
-  fakeOrderedLoaderSubscription,
-} from './ordered-source-loader-support.js'
-import type { NativeReadTurnoverOmission } from './ordered-native-read-turnover-driver.js'
-import type {
-  NativeReadTurnoverHistory,
-  NativeReplayListenerHistory,
-  PrefixAcquisitionScope,
-} from './ordered-source-loader-state-model-oracle.js'
-import type { NativeReplayListenerOmission } from './ordered-replay-result-order-driver.js'
-import type { DeltaEvent } from '../../src/query/effect.js'
-import type { Observation, Verdict } from '../oracle-property.js'
-import type { FullSourceRetryReplayHistory } from './ordered-full-source-replay-driver.js'
-import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
-import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
-import type {
-  Observed,
-  RequestOptions,
-} from './ordered-source-loader-state-support.js'
-
-// The leading order value that a tie request asks for: its `where` is
-// `eq(rank, value)`. Other requests have no tie value.
-function tieValue(options: RequestOptions): unknown {
-  const where = options.where as
-    { name?: string; args?: Array<{ value?: unknown }> } | undefined
-  return where?.name === `eq` ? where.args?.[1]?.value : undefined
-}
-
 /**
  * # Request authority under generated settlement orders
+ *
+ * This oracle owns the ordered source loader's request authority: which reads
+ * it issues, holds and releases while requests settle in any order around
+ * ordering invalidations, reports, truncates and window moves, checked on a
+ * ledger of the requests a subscription observes. It owns
+ * `src/query/live/ordered-source-loader.ts`; its real-Subscription receivers
+ * also own `subscription.ts`, `collection-subscriber.ts`,
+ * `collection-config-builder.ts`, `ordered-snapshots.ts`, `sync.ts`,
+ * `btree-index.ts`, `compiler/index.ts`, `createCollection`,
+ * `createLiveQueryCollection` and `createEffect`.
+ *
+ * ```ts
+ * loader.invalidateSourceOrdering() // → at most one repair chain per ordering epoch and no full-source read, when loading is quiet and a bounded repair is available
+ * loader.loadMore()                 // → a read, when loading is quiet, unless a full-source read covers the source
+ *                                   // → the newest request's participant, when the call leaves that request in flight
+ * loader.revalidateLoadedCoverage() // → no request, when a held full-source read since the last truncate covers the source
+ * loader.dispose()                  // → no later request and no release, even as earlier requests settle
+ * ```
  *
  * ## Contract
  *
@@ -361,6 +306,79 @@ function tieValue(options: RequestOptions): unknown {
  * settlement then starts the replacement; a hung or failed obsolete step
  * is not judged by it.
  */
+import { isDeepStrictEqual } from 'node:util'
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
+import {
+  OrderedLoaderInvariantError,
+  OrderedSourceLoader,
+} from '../../src/query/live/ordered-source-loader.js'
+import { PropRef } from '../../src/query/ir.js'
+import { getActivePublicationContext } from '../../src/scheduler.js'
+import {
+  captureMicrotaskErrors,
+  captureUnhandledRejections,
+  flushPromises,
+} from '../utils.js'
+import {
+  isGeneratedOracleCampaign,
+  oracleProperty,
+  oracleReplayRequested,
+} from '../oracle-config.js'
+import { createCollection } from '../../src/collection/index.js'
+import { createLiveQueryCollection } from '../../src/query/index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { createEffect } from '../../src/query/effect.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
+import { withHistoryCleanup } from '../optimistic-history-oracle.js'
+import {
+  compareAt,
+  observeComparison,
+  recordedComparison,
+  rejectAt,
+} from './ordered-comparison-oracle.js'
+import {
+  checkNativeReplayListenerFulfillment,
+  checkRetirementProgress,
+  enteredNativeReadTurnover,
+  enteredNativeReplayListenerState,
+  nativeReplayListenerState,
+  prefixHasLaterAppliedCoverage,
+} from './ordered-source-loader-state-model-oracle.js'
+import { receiveNativeReplayListenerOrder } from './ordered-replay-result-order-driver.js'
+import { receiveNativeReadTurnover } from './ordered-native-read-turnover-driver.js'
+import { receiveFullSourceRetryReplay } from './ordered-full-source-replay-driver.js'
+import {
+  createDeferred,
+  createOrderByInfo,
+  fakeOrderedLoaderSubscription,
+} from './ordered-source-loader-support.js'
+import type { NativeReadTurnoverOmission } from './ordered-native-read-turnover-driver.js'
+import type {
+  NativeReadTurnoverHistory,
+  NativeReplayListenerHistory,
+  PrefixAcquisitionScope,
+} from './ordered-source-loader-state-model-oracle.js'
+import type { NativeReplayListenerOmission } from './ordered-replay-result-order-driver.js'
+import type { DeltaEvent } from '../../src/query/effect.js'
+import type { Observation, Verdict } from '../oracle-property.js'
+import type { FullSourceRetryReplayHistory } from './ordered-full-source-replay-driver.js'
+import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
+import type {
+  Observed,
+  RequestOptions,
+} from './ordered-source-loader-state-support.js'
+
+// The leading order value that a tie request asks for: its `where` is
+// `eq(rank, value)`. Other requests have no tie value.
+function tieValue(options: RequestOptions): unknown {
+  const where = options.where as
+    { name?: string; args?: Array<{ value?: unknown }> } | undefined
+  return where?.name === `eq` ? where.args?.[1]?.value : undefined
+}
+
 type LedgerRequest = {
   index: number
   issuedAt: number

@@ -1,5 +1,17 @@
 // @vitest-environment node
 /**
+ * This oracle owns the promise that a real Chromium OPFS connection answers
+ * admitted SQL in order through an access-handle handoff, checked on each
+ * request's settlement and the reopened rows. It owns
+ * `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase` and
+ * `src/opfs-worker.ts#executeSqlInWorker`.
+ *
+ * ```ts
+ * requests admitted before close // → settle in order, and close settles after them
+ * a request after close          // → rejects
+ * reopen                         // → recovers the answered writes
+ * ```
+ *
  * A real Chromium OPFS connection preserves request order through an access
  * handle handoff. The worker settles admitted SQL before close and rejects
  * later SQL. The shared model compares each settlement and the reopened rows.

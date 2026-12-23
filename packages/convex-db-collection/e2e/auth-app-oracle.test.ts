@@ -1,4 +1,16 @@
 /**
+ * This oracle owns a Convex Collection's promise under server authentication:
+ * its rows follow what each role may do, checked on the public Collection
+ * after `collection.utils.awaitSync()`. It owns
+ * `src/options.ts#createConvexOptions` and `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createCollection(convexCollectionOptions({ client, query: list })).preload() // → rejects "Not signed in" with no rows, when the client is unauthenticated
+ * client.mutation(send, { body })                                              // → the row reaches the Collection after awaitSync, when the role permits send
+ *                                                                              // → rejects "Insufficient permissions" and the rows stay unchanged, when the role is read
+ * client.mutation(remove, { messageId })                                       // → the row leaves the Collection after awaitSync, when the role is admin
+ * ```
+ *
  * Receiving witness for the official role-based Convex Auth application pinned
  * in auth-app/README.md. Its server functions define read/write/admin access.
  * The independent role table predicts which operations may change the messages:

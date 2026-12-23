@@ -1,4 +1,18 @@
 /**
+ * This oracle owns when the first actual server reader of a query claims its
+ * local `getKey`/`schema` options in a DbClient, checked on a second reader's
+ * admission and on the rows that follow. It owns
+ * `src/DbProvider.tsx#DbProvider`, `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery(first)              // → claims first's local options, when a server render reads it first, without an explicit preload
+ * useLiveSuspenseQuery(first)      // → claims them the same way, when its source is still held
+ * client.preloadLiveQuery(second)  // → admitted or rejected by the shared declaration law; readiness does not defer a rejection
+ *                                  // → a retry gets the same answer, and the original rows stay
+ * createLiveQueryObserver(view).getSnapshot() // → complete rows, then the later source update
+ * ```
+ *
  * Local option claims must begin when an actual server reader first establishes
  * a reusable result, without explicit query preload or transported hydration.
  * Authority: the shared cache-declaration law and SSR guide's rendered-view law.

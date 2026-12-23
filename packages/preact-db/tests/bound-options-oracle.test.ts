@@ -1,4 +1,14 @@
 /**
+ * This oracle owns how Preact's `useLiveQuery` binds inline `getKey` and
+ * `schema` options, checked at Preact commit after each native act flush. It
+ * owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ query, getKey, schema })     // → the same Collection and option references across ordinary rerenders
+ * source.utils.write({ type: `update`, value }) // → the bound rows stay live
+ * useLiveQuery({ query, queryKey: [revision], getKey }) // → a new Collection with the new options and keys, when query identity changes
+ * ```
+ *
  * Preact receives the shared inline-option binding law through its real hook.
  * The finite grammar varies each configured option and query/key identity.
  * Three ordinary rerenders, a source publication and identity replacement are

@@ -649,5 +649,6 @@
   "holdAtFailure": "aF",
   "holdRows": "aG",
   "failReplay": "aN",
-  "reloadPublicCollection": "bL"
+  "reloadPublicCollection": "bL",
+  "syncedOrderCheck": "dc"
 }

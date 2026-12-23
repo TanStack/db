@@ -1,4 +1,22 @@
 // @vitest-environment node
+/**
+ * This oracle owns, on native Node with the installed Electric SDK, the
+ * Electric source-delivery laws of
+ * `source-progress-seed-continuation-oracle.ts`,
+ * `electric-prefix-authority-oracle.ts`, checked on the Collection's rows,
+ * health, waits and durable continuation after each delivery. It owns
+ * `src/browser-persistence.ts`,
+ * `../db-sqlite-persistence-core/src/persisted.ts` and
+ * `../electric-db-collection/src/electric.ts#electricCollectionOptions`. Each
+ * module states its law, authority and limits.
+ *
+ * ```ts
+ * a partial source write over a hydration seed, then a compatible token // → certifies the provider's complete row, not the merged seed
+ *                                                                       // → the applied source write decides the public and durable rows
+ * a stale SDK callback after raw physical loss of a reinserted row      // → is not recorded as a source deletion
+ * a consistent control                                                  // → keeps its complete source result
+ * ```
+ */
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'

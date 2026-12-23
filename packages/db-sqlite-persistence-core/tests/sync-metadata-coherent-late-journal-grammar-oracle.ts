@@ -1,6 +1,18 @@
 /**
  * # A late named journal applies a later write at its own position
  *
+ * This oracle owns the promise that a write learned only from the retained
+ * journal applies at its original position, checked on this tab's source reads
+ * (`metadata.row.get`), its rows and the stored metadata after every step. Each
+ * host that registers it names the production code it owns in its own `owns`
+ * list.
+ *
+ * ```ts
+ * a coherent read finds peer write M in storage                                          // → infers M; M's late notice keeps it
+ * a later peer write N loses its notice, and a later delivered write exposes the journal // → N applies at its original position after M, also a named clear or a write equal to what this tab reads
+ * an older peer write O between M and N, delivered after the journal                     // → cannot undo N
+ * ```
+ *
  * A coherent unknown read R happens to read storage after M, so it infers M
  * (D15). M's withheld notice then completes, and M stays. A later peer write
  * N on the same row loses its notice; this tab learns N only from the

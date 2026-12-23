@@ -1,10 +1,10 @@
 /**
  * # A stale descriptor's local mutation cannot write a newer schema
  *
- * This oracle owns the persistence promise for an optimistic local mutation
- * of a local-only persisted Collection whose schema descriptor a later
- * factory resolution has replaced, checked at the mutation's `isPersisted`
- * outcome, durable storage and a fresh Collection.
+ * This oracle owns the persistence promise for an optimistic local mutation of
+ * a local-only persisted Collection whose schema descriptor a later factory
+ * resolution has replaced, checked at the mutation's `isPersisted` outcome,
+ * durable storage and a fresh Collection.
  *
  * ```ts
  * v1.insert(row) // → rejects with PersistedCollectionDurabilityError, storage unchanged, when a newer schema reset storage

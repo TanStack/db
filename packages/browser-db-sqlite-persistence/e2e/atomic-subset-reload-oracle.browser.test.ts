@@ -1,5 +1,18 @@
 // @vitest-environment node
 /**
+ * This oracle owns, on two real Chromium OPFS connections, the promise that
+ * every full reload publishes collection metadata and both active demands from
+ * one durable revision, checked on the public rows, both demands' results and
+ * collection metadata after each reload. It owns
+ * `../db-sqlite-persistence-core/src/persisted.ts` and
+ * `../db-sqlite-persistence-core/src/sqlite-core-adapter.ts`. The law, its
+ * authority and its limits are in `atomic-subset-reload-campaign-oracle.ts`.
+ *
+ * ```ts
+ * a notice, gap or reset reloads two active demands // → both demands and collection metadata come from one durable revision, never a mix of peer commits
+ * collection.cleanup() during a reload              // → admits no further read of the ended sync run
+ * ```
+ *
  * An active-subset reload publishes one durable snapshot of both demanded
  * rows and source-facing metadata. R5-007 and the shared SQLite oracle state
  * the law and model. This receiver runs the same histories over two real

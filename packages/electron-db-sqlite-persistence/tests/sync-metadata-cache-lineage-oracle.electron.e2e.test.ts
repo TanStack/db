@@ -1,4 +1,24 @@
-/** Actual renderer/main/SQLite receiving for the shared lineage judgment. */
+/**
+ * This oracle owns, on two Electron renderer IPC adapters over one main-process
+ * SQLite host, the promise that row metadata follows the exact admitting cache
+ * claims and the current core sync run, checked on every receiver's rows and
+ * metadata after each claim, restart and write. It owns `src/renderer.ts`,
+ * `src/main.ts`, `src/electron-coordinator.ts`,
+ * `../db-sqlite-persistence-core/src/persisted.ts`,
+ * `../db-sqlite-persistence-core/src/sqlite-core-adapter.ts` and
+ * `../db-sqlite-persistence-core/src/broadcast-coordinator.ts`. The law, its
+ * authority and its limits are in
+ * `sync-metadata-cache-lineage-campaign-oracle.ts`.
+ *
+ * ```ts
+ * metadata.row.get(key) after a cache claim changes         // → follows the exact admitting claim and the current sync run
+ * a retired live claim                                      // → keeps its authority
+ * an expired claim                                          // → cannot borrow peer or head authority
+ * collection.cleanup(), then a restart on unchanged storage // → restores fresh source and hydration authority
+ * ```
+ *
+ * Actual renderer/main/SQLite receiving for the shared lineage judgment.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerMetadataCacheLineage } from '../../db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-campaign-oracle'
 import { realHostBudget } from '../../db/tests/real-host-budget'

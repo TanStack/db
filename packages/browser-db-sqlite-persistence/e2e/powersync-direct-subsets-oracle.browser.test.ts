@@ -1,5 +1,21 @@
 // @vitest-environment node
 /**
+ * This receiver owns PowerSync Direct's on-demand stream promise in real
+ * Chromium, checked on the stream cuts the page returns. It owns
+ * `powerSyncCollectionOptions` and `createSubsetHandlers` in
+ * `../powersync-direct-db-collection/src/`.
+ *
+ * ```ts
+ * createLiveQueryCollection(query) // → ready only after its subset rows apply; a failure after provider sync cannot end healthy
+ *                                  // → rejects with the authored error, peers and retry usable, when getSubscriptions throws
+ * liveQuery.cleanup()              // → a failed stream another ready query retains keeps source health unhealthy
+ *                                  // → no provider stream keeps running for the ended sync run
+ * ```
+ *
+ * `registerOnDemandStreamsConformance` in
+ * `db-adapter-conformance/tests/on-demand-streams-oracle-suite.ts` states the
+ * full law, and `on-demand-streams-oracle.ts` its model and limits.
+ *
  * Actual Chromium receives the shared on-demand stream family. The bridge
  * transports histories and raw public observations only. The Node-hosted
  * registration retains the same model, grammar, constructions, comparison,

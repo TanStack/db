@@ -1,43 +1,18 @@
-import { describe, expect } from 'vitest'
-import { createCollection } from '../src/collection/index.js'
-import { DbClient, collectionOptions } from '../src/client.js'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import {
-  compareObservedMetadata,
-  cursorKey,
-  describeNested,
-  describeWrite,
-  expectedHeldReads,
-  expectedNestedMetadata,
-  expectedProductionPathMetadata,
-  histories,
-  laterKey,
-  laterMetadata,
-  nestedHistories,
-  nestedMetadata,
-  nestedSetMetadata,
-  rebuiltHistories,
-  startMetadata,
-  writeMetadata,
-} from './collection-row-metadata-composition-model-oracle.js'
-import type {
-  EarlierWrite,
-  HeldOpen,
-  HeldReads,
-  NestedHistory,
-  ProductionPath,
-  Start,
-  Write,
-} from './collection-row-metadata-composition-model-oracle.js'
-import type { SyncConfig } from '../src/types.js'
-
 /**
  * # Which row metadata survives one sync transaction?
+ *
+ * This oracle owns the row metadata that one sync transaction leaves, checked
+ * on the Collection's row metadata after the transaction applies and on the
+ * source's metadata reads while it is held. It owns `src/collection/sync.ts`
+ * and `src/collection/state.ts`.
+ *
+ * ```ts
+ * metadata.row.set(key, b)                 // → the row's metadata is b: the last write that carries metadata wins
+ * write({ type: 'insert', value })         // → clears earlier metadata, when the key was absent
+ * write({ type: 'update', value })         // → keeps the current metadata
+ * write({ type: 'delete', key, metadata }) // → clears the metadata; so does truncate()
+ * metadata.row.get(key)                    // → what the accepted writes and the open transaction determine, held or not
+ * ```
  *
  * A sync source writes row metadata inside one transaction in three ways:
  * through `metadata.row.set` and `metadata.row.delete`, through the `metadata`
@@ -88,6 +63,43 @@ import type { SyncConfig } from '../src/types.js'
  * the hold ends. The variant does not judge a read between writes of one open
  * transaction, nested transactions, or wrapper-deferred transactions.
  */
+import { describe, expect } from 'vitest'
+import { createCollection } from '../src/collection/index.js'
+import { DbClient, collectionOptions } from '../src/client.js'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import {
+  compareObservedMetadata,
+  cursorKey,
+  describeNested,
+  describeWrite,
+  expectedHeldReads,
+  expectedNestedMetadata,
+  expectedProductionPathMetadata,
+  histories,
+  laterKey,
+  laterMetadata,
+  nestedHistories,
+  nestedMetadata,
+  nestedSetMetadata,
+  rebuiltHistories,
+  startMetadata,
+  writeMetadata,
+} from './collection-row-metadata-composition-model-oracle.js'
+import type {
+  EarlierWrite,
+  HeldOpen,
+  HeldReads,
+  NestedHistory,
+  ProductionPath,
+  Start,
+  Write,
+} from './collection-row-metadata-composition-model-oracle.js'
+import type { SyncConfig } from '../src/types.js'
 
 type Row = { id: number; v: number }
 type SyncActions = Parameters<SyncConfig<Row, number>[`sync`]>[0]

@@ -1,4 +1,18 @@
 /**
+ * This oracle owns, on two Electron renderer IPC adapters, the promise that
+ * every full reload publishes collection metadata and both active demands from
+ * one durable revision, checked on the public rows, both demands' results and
+ * collection metadata after each reload. It owns
+ * `src/renderer.ts#createResolvedRendererAdapter`,
+ * `src/main.ts#executeRequestAgainstAdapter` and
+ * `../db-sqlite-persistence-core/src/persisted.ts`. The law, its authority and
+ * its limits are in `atomic-subset-reload-campaign-oracle.ts`.
+ *
+ * ```ts
+ * a notice, gap or reset reloads two active demands // → both demands and collection metadata come from one durable revision, never a mix of peer commits
+ * collection.cleanup() during a reload              // → admits no further read of the ended sync run
+ * ```
+ *
  * Atomic active-subset reload over real Electron renderer/main IPC. Every
  * generated history uses the shared independent model and comparison. The
  * renderer sends reader and peer work to two real SQLite connections. This

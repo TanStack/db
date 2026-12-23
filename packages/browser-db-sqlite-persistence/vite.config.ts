@@ -116,7 +116,7 @@ const config = defineConfig({
         `tests/follower-rotation-node-oracle.test.ts`,
         ...adapterBrowserTests,
         `**/node_modules/**`,
-        `tests/persisted-options.test.ts`,
+        `tests/persisted-options-oracle.test.ts`,
         `tests/reload-class-oracle.test.ts`,
         `tests/opfs-page-lifecycle-oracle.test.ts`,
         `tests/opfs-request-order-oracle.test.ts`,

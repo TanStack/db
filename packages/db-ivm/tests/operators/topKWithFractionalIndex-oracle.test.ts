@@ -1,3 +1,25 @@
+/**
+ * This oracle owns the fractional top-K window's selected relation over
+ * cyclic payloads, outer-join replacements and keyed histories, checked on the
+ * accumulated output after each graph run. It owns
+ * `src/operators/topKWithFractionalIndex.ts#topKWithFractionalIndex` and
+ * `src/operators/join.ts#join`.
+ *
+ * ```ts
+ * input.pipe(topKWithFractionalIndex(comparator, { offset, limit }))         // → after graph.run(), the recomputed selected rows, unit weight, in strict index order
+ * left.pipe(join(right, 'left'), map(pick), topKWithFractionalIndex(comparator, { limit })) // → after each replacement, the window of the recomputed outer join
+ * input.sendData(new MultiSet([[[key, cyclicRow], 1]]))                       // → the window emits the same cyclicRow reference
+ * ```
+ *
+ * Fractional windows preserve the independently recomputed selected relation.
+ * The existing operator contracts require unit signed output, strict index
+ * order, payload-reference fidelity for cycles, and keyed replacement behavior.
+ * Each grammar below retains its original constructors, fixed regressions,
+ * callback observations and graph-run cuts. Cyclic payloads use three keys;
+ * outer joins use four; keyed histories use eight, including forced hash
+ * collisions. Multiple groups and downstream acquisition remain outside this
+ * owner. The ordinary examples live in topKWithFractionalIndex-examples.test.ts.
+ */
 import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
 import fc from 'fast-check'
 import * as hashing from '../../src/hashing/index.js'
@@ -15,17 +37,6 @@ import {
   topKReferences,
 } from './topk-property-oracle.js'
 import type { RowTopKFactory } from './topk-window-model-oracle.js'
-
-/**
- * Fractional windows preserve the independently recomputed selected relation.
- * The existing operator contracts require unit signed output, strict index
- * order, payload-reference fidelity for cycles, and keyed replacement behavior.
- * Each grammar below retains its original constructors, fixed regressions,
- * callback observations and graph-run cuts. Cyclic payloads use three keys;
- * outer joins use four; keyed histories use eight, including forced hash
- * collisions. Multiple groups and downstream acquisition remain outside this
- * owner. The ordinary examples live in topKWithFractionalIndex-examples.test.ts.
- */
 
 afterEach(() => vi.restoreAllMocks())
 

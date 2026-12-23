@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the promise that a successful Electric response recovers
+ * only failures that preceded its receipt, checked on Collection health and
+ * errors after each response applies. Each host that registers it names the
+ * production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * response U1 received during outage A, applied after later failures open outage B // → B stays
+ * a response U2 received after B and applied                                       // → clears B
+ * ```
+ *
  * A successful response can recover only failures that preceded its receipt.
  *
  * The December 1 "Retain the newer outage" decision separates provider response

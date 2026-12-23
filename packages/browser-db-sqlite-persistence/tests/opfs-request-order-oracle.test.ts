@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the OPFS connection's request order through the real worker
+ * module, checked on settlement values and order and on the rows a fresh
+ * connection reads after close. It owns
+ * `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * database.execute(sql) // → settles in acceptance order, with the result a sequential connection gives, also when an earlier request waits for the access handle
+ *                       // → is refused at once, when close has started
+ * database.close()      // → settles after every earlier request; answered writes survive a reopen
+ * ```
+ *
  * Node driver for the OPFS request-order oracle in `opfs-request-order-oracle.ts`.
  *
  * The public connection talks to the real worker module through a bridge

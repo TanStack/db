@@ -1,4 +1,21 @@
-/** One Electric-owned decoder judgment receives Node and Chromium paths. */
+/**
+ * This oracle owns an Electric Collection's promise for a field parser that
+ * throws, checked on its rows, publications and health after the refused
+ * response and after a valid next use, on Node and Chromium. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * electricCollectionOptions({ shapeOptions: { parser } })                       // → no row of a response publishes, when its parser throws
+ *                                                                               // → the eager sync run ends, when app onError gives up the parse error
+ *                                                                               // → a later valid answer loads, keyed by getKey on the parsed row
+ * electricCollectionOptions({ syncMode: 'on-demand', shapeOptions: { parser } }) // → only that subset load rejects, and the source stays healthy
+ * ```
+ *
+ * The decoder model and law live in `sdk-decoder-oracle.ts`. This module
+ * registers that one judgment for each host's driver.
+ *
+ * One Electric-owned decoder judgment receives Node and Chromium paths.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   decoderHistoryArb,

@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the promise that row metadata follows the exact admitting
+ * cache claims and the current core sync run, checked on every receiver's rows
+ * and metadata after each claim, restart and write. Each host that registers it
+ * names the production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * metadata.row.get(key) after a cache claim changes         // → follows the exact admitting claim and the current sync run
+ * a retired live claim                                      // → keeps its authority
+ * an expired claim                                          // → cannot borrow peer or head authority
+ * collection.cleanup(), then a restart on unchanged storage // → restores fresh source and hydration authority
+ * ```
+ *
  * Each construction splices claim/restart topology into random values and
  * repeated metadata writes. Base and constructed histories share the complete
  * account comparison. Raw authority evidence is judged before a stable public

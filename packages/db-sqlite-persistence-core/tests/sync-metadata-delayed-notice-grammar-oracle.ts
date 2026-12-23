@@ -1,6 +1,18 @@
 /**
  * # A late original notice keeps its commit order
  *
+ * This oracle owns the promise that a late original metadata notice keeps its
+ * commit order, checked on this tab's source reads (`metadata.row.get`), its
+ * rows and the stored metadata after every step. Each host that registers it
+ * names the production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * peer commits metadata M on row 2 with its notice withheld; a later effect, a baseline read, then M's notice // → a later same-key write or a known source truncate wins over M
+ *                                                                                                             // → an unrelated write or a metadata-free update keeps M
+ * an actually dropped row                                                                                     // → is a source delete: its clear governs older M and later seeds
+ * fresh named metadata afterward                                                                              // → applies
+ * ```
+ *
  * A peer commits metadata M on row 2, and its notice to this tab is withheld.
  * A later source effect follows; then this tab reads its storage baseline;
  * then M's notice is delivered. Delivery reveals M at its original position:

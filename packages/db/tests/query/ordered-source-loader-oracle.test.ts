@@ -1,9 +1,33 @@
-// Law: an explicit window that consumes a staged boundary continuation issues
-// only the immediate work that its boundary and remaining demand require. The
-// model `expectedStagedWindowTrace` states that trace for each cell of the
-// boundary-by-demand grammar `stagedWindowCases`; both live in
-// ordered-source-loader-model-oracle.ts. The remaining scenarios in this area
-// are fixed histories, owned by ordered-source-loader.test.ts.
+/**
+ * This oracle owns the immediate work of an explicit window that consumes a
+ * staged boundary continuation, checked on the requests that
+ * `loader.loadMore(n)` sends to its subscription after `loader.start()`. It
+ * owns `src/query/live/ordered-source-loader.ts`.
+ *
+ * ```ts
+ * loader.loadMore(1) // → no request and undefined, when the boundary is absent and demand is satisfied
+ *                    // → one boundary request, when the boundary is present and demand is satisfied
+ *                    // → one page request from offset 0, when the boundary is absent and demand widened
+ *                    // → a boundary request, then a page request after it, when the boundary is present and demand widened
+ * ```
+ *
+ * Law: an explicit window that consumes a staged boundary continuation issues
+ * only the immediate work that its boundary and remaining demand require. The
+ * model `expectedStagedWindowTrace` states that trace for each cell of the
+ * boundary-by-demand grammar `stagedWindowCases`; both live in
+ * ordered-source-loader-model-oracle.ts. The remaining scenarios in this area
+ * are fixed histories, owned by ordered-source-loader.test.ts.
+ *
+ * The driver starts a real `OrderedSourceLoader` over a fake subscription
+ * whose first page request applies at once, changes the window's demand,
+ * calls `loadMore(1)`, settles each later request, and compares the kinds of
+ * the requests with the model. A widened page request also carries the new
+ * limit, and, after a present boundary, the boundary's value as its lower
+ * bound.
+ *
+ * Limits: the four boundary-by-demand cells of `stagedWindowCases`; the
+ * remaining scenarios are fixed histories in ordered-source-loader.test.ts.
+ */
 import { describe, expect, vi } from 'vitest'
 import { OrderedSourceLoader } from '../../src/query/live/ordered-source-loader.js'
 import { oracleProperty } from '../oracle-config.js'

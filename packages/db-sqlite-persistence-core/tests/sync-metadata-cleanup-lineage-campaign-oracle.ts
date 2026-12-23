@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the promise that cleanup invalidates a held old recovery,
+ * and a restart on unchanged storage restores durable metadata, checked on the
+ * restarted Collection's rows and metadata after the old notice and callback
+ * arrive. Each host that registers it names the production code it owns in its
+ * own `owns` list.
+ *
+ * ```ts
+ * collection.cleanup() during a held old recovery       // → invalidates that recovery
+ * a restart of the same Collection on unchanged storage // → uses a fresh claim and restores durable metadata
+ * the old run's notice and callback arrive later        // → the restart keeps its own later rows and metadata
+ * ```
+ *
  * Construct each held boundary/role/update-mode/metadata profile with random
  * values and fresh successors. Every generated output passes the same actual
  * lifecycle qualification as the named construction. Corruptions reach the

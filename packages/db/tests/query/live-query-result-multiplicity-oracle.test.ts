@@ -1,3 +1,62 @@
+/**
+ * This oracle owns the live-query output boundary's multiplicity check: one
+ * flush of a live query's pending result changes publishes nothing when it would
+ * change one result key by more than one row. It owns the check in the flush
+ * that `CollectionConfigBuilder` builds for each sync run, in
+ * `src/query/live/collection-config-builder.ts`.
+ *
+ * ```ts
+ * // a flush whose pending output holds `b` twice and `c` once
+ * flushPendingChanges() // → throws 'a key has at most one result row'
+ * live.keys() // → ['a']: `c` is not written either
+ * live._state.pendingSyncedTransactions // → []
+ * // a flush that changes each key by at most one row
+ * flushPendingChanges() // → returns; the rows follow the one-row changes
+ * ```
+ *
+ * Why does `c`, a valid key, stay out of the result? A key has at most one
+ * result row, so one flush can add or remove at most one row for a key. A key
+ * that the flush would change by two rows means that an upstream operator broke
+ * multiplicity, and the flush has no correct row for it. Publishing `c` first and
+ * then throwing at `b` would leave a sync transaction open and the result
+ * partly advanced. The check therefore runs over the whole flush before any row
+ * is written.
+ *
+ * The pending changes count, for each key, the rows the graph inserted and the
+ * rows it retracted. No public query reaches the violation: ordering
+ * consolidates each key's batch, and materialized relations reduce by public
+ * key. The coverage map records that removing the keyed reduction left only
+ * this boundary to reject a flush that changes one key by more than one row. So
+ * the driver injects the output: it sends a multiset straight into the live
+ * query's graph input, runs the graph, and calls the flush, the same steps a
+ * graph turn takes.
+ *
+ * The law: for every flush, if some key's inserted rows minus its retracted rows
+ * is more than one in magnitude, the flush throws before writing any row; the
+ * result keeps its rows, publishes no change, and leaves no sync transaction
+ * open. Otherwise the flush applies, and each key's row follows its one-row
+ * change. The authority is the multiplicity invariant that the flush states, a
+ * key has at most one result row, and the coverage map's record of this
+ * boundary under "Row canonicalization before the result boundary".
+ *
+ * The model counts each key's entries and reads the rows from the history alone:
+ * `a` starts present with value 0, and `b` and `c` start absent. The history
+ * gives each key one entry shape: for `a`, none, a retraction, a retraction and
+ * a new row, or two retractions; for `b` and `c`, none, one new row, two new
+ * rows, or two retractions. It also gives the order of the keys and whether
+ * their entries interleave. The legal shapes keep at most one new row per key,
+ * so the row a valid key keeps is never ambiguous, and never insert a present
+ * key without retracting it, which a separate duplicate-key check rejects. The
+ * driver records whether the flush threw and its message, the rows, the changes
+ * a subscriber with the initial state received after the injection, and the
+ * open sync transactions. The check compares all of them with the model after
+ * the flush.
+ *
+ * Limits: one source Collection, one live query over it with no operators, three
+ * keys, and output injected at the graph input; it does not judge which
+ * upstream operator could break multiplicity, a flush with child (include)
+ * changes, or a reload's snapshot flush.
+ */
 import { MultiSet } from '@tanstack/db-ivm'
 import fc from 'fast-check'
 import { describe } from 'vitest'
@@ -7,66 +66,6 @@ import { getBuilderFromConfig } from '../../src/query/live/collection-registry.j
 import { oracleProperty } from '../oracle-property.js'
 import { mockSyncCollectionOptions } from '../utils.js'
 import type { Observation, Verdict } from '../oracle-property.js'
-
-/*
-This oracle owns the live-query output boundary's multiplicity check: one
-flush of a live query's pending result changes publishes nothing when it would
-change one result key by more than one row. It owns the check in the flush
-that `CollectionConfigBuilder` builds for each sync run, in
-`src/query/live/collection-config-builder.ts`.
-
-```ts
-// a flush whose pending output holds `b` twice and `c` once
-flushPendingChanges() // → throws 'a key has at most one result row'
-live.keys() // → ['a']: `c` is not written either
-live._state.pendingSyncedTransactions // → []
-// a flush that changes each key by at most one row
-flushPendingChanges() // → returns; the rows follow the one-row changes
-```
-
-Why does `c`, a valid key, stay out of the result? A key has at most one
-result row, so one flush can add or remove at most one row for a key. A key
-that the flush would change by two rows means that an upstream operator broke
-multiplicity, and the flush has no correct row for it. Publishing `c` first and
-then throwing at `b` would leave a sync transaction open and the result
-partly advanced. The check therefore runs over the whole flush before any row
-is written.
-
-The pending changes count, for each key, the rows the graph inserted and the
-rows it retracted. No public query reaches the violation: ordering
-consolidates each key's batch, and materialized relations reduce by public
-key. The coverage map records that removing the keyed reduction left only
-this boundary to reject a flush that changes one key by more than one row. So
-the driver injects the output: it sends a multiset straight into the live
-query's graph input, runs the graph, and calls the flush, the same steps a
-graph turn takes.
-
-The law: for every flush, if some key's inserted rows minus its retracted rows
-is more than one in magnitude, the flush throws before writing any row; the
-result keeps its rows, publishes no change, and leaves no sync transaction
-open. Otherwise the flush applies, and each key's row follows its one-row
-change. The authority is the multiplicity invariant that the flush states, a
-key has at most one result row, and the coverage map's record of this
-boundary under "Row canonicalization before the result boundary".
-
-The model counts each key's entries and reads the rows from the history alone:
-`a` starts present with value 0, and `b` and `c` start absent. The history
-gives each key one entry shape: for `a`, none, a retraction, a retraction and
-a new row, or two retractions; for `b` and `c`, none, one new row, two new
-rows, or two retractions. It also gives the order of the keys and whether
-their entries interleave. The legal shapes keep at most one new row per key,
-so the row a valid key keeps is never ambiguous, and never insert a present
-key without retracting it, which a separate duplicate-key check rejects. The
-driver records whether the flush threw and its message, the rows, the changes
-a subscriber with the initial state received after the injection, and the
-open sync transactions. The check compares all of them with the model after
-the flush.
-
-Limits: one source Collection, one live query over it with no operators, three
-keys, and output injected at the graph input; it does not judge which
-upstream operator could break multiplicity, a flush with child (include)
-changes, or a reload's snapshot flush.
-*/
 
 type Key = `a` | `b` | `c`
 type PresentShape = `none` | `retract` | `replace` | `retract-twice`

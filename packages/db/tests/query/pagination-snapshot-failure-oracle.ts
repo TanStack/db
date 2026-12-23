@@ -1,4 +1,18 @@
 /**
+ * This oracle owns a window move whose native local snapshot read fails after a
+ * provisional subset result, checked on the live query's rows, window, status
+ * and `utils.lastSubsetError` around `utils.setWindow(...)`. It owns
+ * `CollectionConfigBuilder.setWindow` and `recordSubsetError`,
+ * `CollectionSubscriber.loadMoreIfNeeded`,
+ * `src/query/live/ordered-source-loader.ts` and
+ * `CollectionSubscription.requestSnapshot`.
+ *
+ * ```ts
+ * live.utils.setWindow(window) // → fails with the original Error, when the following local snapshot read fails
+ *                              // → rows, window and status keep the last settled snapshot
+ * live.utils.setWindow(window) // → a later explicit retry settles with the numeric sort-and-slice window
+ * ```
+ *
  * A provisional subset result does not complete a window. If the following
  * native local snapshot read fails, that window fails with the same Error and
  * keeps its last settled public snapshot. A later explicit retry may publish

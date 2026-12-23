@@ -1,6 +1,17 @@
 /**
  * # Which adapters share one logical scheduling boundary?
  *
+ * This oracle owns the scheduling promise of SQLite core adapters over one
+ * shared driver identity, checked on the driver's query admissions while the
+ * first hydration query is held and after it is released. It owns
+ * `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * adapterA.runInHydrationScope(task); adapterB.loadCollectionMetadata(target) // → B's query is not admitted while A's hydration scope runs
+ * the same, with the identity discovered from the driver's first promise      // → A's complete hydration scope still runs first
+ * after the held query is released                                            // → every hydration and peer metadata query completes
+ * ```
+ *
  * Contract and source: the RFC #1659 driver protocol keys scheduling by the
  * exact shared driver identity. Two fresh core adapters over that identity
  * must not interleave a complete hydration scope with regular adapter work.

@@ -1,5 +1,31 @@
 // @vitest-environment node
-/** Real OPFS and Browser coordinator receiver of the existing session judgment. */
+/**
+ * This oracle owns, on real OPFS worker adapters in Chromium, the sync metadata
+ * session receiving laws of `sync-metadata-named-detail-grammar-oracle.ts`,
+ * `sync-metadata-coherent-read-grammar-oracle.ts`,
+ * `sync-metadata-coherent-late-journal-grammar-oracle.ts`,
+ * `sync-metadata-delayed-notice-grammar-oracle.ts`,
+ * `sync-metadata-peer-truncate-grammar-oracle.ts`,
+ * `sync-metadata-overlap-grammar-oracle.ts`,
+ * `sync-metadata-guarded-order-grammar-oracle.ts`,
+ * `sync-metadata-guarded-cancellation-campaign-oracle.ts`, checked on this
+ * tab's source reads (`metadata.row.get`), its rows and the stored metadata
+ * after every step. It owns `../db-sqlite-persistence-core/src/persisted.ts`,
+ * `../db-sqlite-persistence-core/src/broadcast-coordinator.ts` and
+ * `src/browser-coordinator.ts`. Each module states its law, authority and
+ * limits.
+ *
+ * ```ts
+ * peer deletes row 1 in X with its notice withheld; this tab reconciles through X     // → a held seed keeps row 1; the read infers only X's durable delete
+ * X's notice arrives after a local update N of row 1                                  // → N keeps the kind and merged row it was issued with
+ * N writes no metadata                                                                // → row 1 keeps its metadata
+ * a later unknown read                                                                // → judges only the stored objects that changed (D15)
+ * peer writes M after this tab's recovery response, before the recovery reads storage // → the metadata the read infers wins over M
+ * a read that finds only metadata this tab already knows                              // → supplies no authority against M
+ * ```
+ *
+ * Real OPFS and Browser coordinator receiver of the existing session judgment.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerOverlapGrammar } from '../../db-sqlite-persistence-core/tests/sync-metadata-overlap-grammar-oracle'
 import { registerNamedDetailGrammar } from '../../db-sqlite-persistence-core/tests/sync-metadata-named-detail-grammar-oracle'

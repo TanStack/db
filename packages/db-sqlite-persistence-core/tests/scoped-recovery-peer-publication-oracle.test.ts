@@ -1,4 +1,15 @@
-/** Real SQLite and one active source demand during scoped recovery. An
+/**
+ * This oracle owns, over real SQLite with one active source demand, the promise
+ * that scoped recovery keeps a row the current source supplied, checked on the
+ * public rows while a peer writes outside the demand. It owns
+ * `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`.
+ *
+ * ```ts
+ * a peer write outside the active demand during scoped recovery // → keeps the applied source row
+ * a notice gap                                                  // → may prompt another source answer, but the row stays until that answer exists
+ * ```
+ *
+ * Real SQLite and one active source demand during scoped recovery. An
  * off-demand peer write cannot retire a row supplied by the current source.
  * A notice gap is allowed to prompt another source answer. It cannot justify
  * losing the row before that answer exists. */

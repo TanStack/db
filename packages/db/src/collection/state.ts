@@ -1,6 +1,7 @@
 import { sameRowValue } from '../utils'
 import { SortedMap } from '../SortedMap'
 import {
+  CollectionChangedDuringSnapshotError,
   DuplicateTransactionIdError,
   SyncQueueInvariantError,
   SyncTransactionAbortedError,
@@ -392,19 +393,40 @@ export class CollectionStateManager<
   }
 
   /**
-   * Visible entries whose stored row passes `prefilter`, enriched with virtual
-   * properties. Rows that fail are never enriched.
+   * Visits the visible entries whose stored row passes `prefilter`, enriched
+   * with virtual properties. Rows that fail are never enriched.
    */
-  public *entriesPassing(
+  public visitEntriesPassing(
     prefilter: (row: object) => boolean,
-  ): IterableIterator<[TKey, WithVirtualProps<TOutput, TKey>]> {
+    visit: (key: TKey, value: WithVirtualProps<TOutput, TKey>) => void,
+  ): void {
+    const checkOrder = this.syncedOrderCheck()
     // Without optimistic state, the visible rows are the synced rows in order.
     const rows =
       this.optimisticUpserts.size === 0 && this.optimisticDeletes.size === 0
         ? this.syncedData
-        : this.entries()
-    for (const [key, row] of rows) {
-      if (prefilter(row)) yield [key, this.enrichWithVirtualProps(row, key)]
+        : this
+    for (const key of rows.keys()) {
+      // Every key that either source yields has a row.
+      const row = rows.get(key)!
+      if (prefilter(row)) visit(key, this.enrichWithVirtualProps(row, key))
+    }
+    checkOrder()
+  }
+
+  /**
+   * Returns a check for a read that iterates the synced rows. The check
+   * throws when a sync write removed a key from their order after this call:
+   * an open iterator then skipped the key after it. Only a callback of the
+   * read, such as a comparator, can write then, which `StringCollationConfig`
+   * forbids.
+   */
+  public syncedOrderCheck(): () => void {
+    const { syncedData } = this
+    const removals = syncedData.removals
+    return () => {
+      if (syncedData.removals !== removals)
+        throw new CollectionChangedDuringSnapshotError()
     }
   }
 
@@ -1265,10 +1287,7 @@ export class CollectionStateManager<
           events.push({
             type: `delete`,
             key,
-            value: this.enrichWithVirtualPropsSnapshot(
-              value,
-              this.getVirtualPropsSnapshotForState(key),
-            ),
+            value: this.enrichWithVirtualProps(value, key),
           })
         }
       }

@@ -1,4 +1,23 @@
 // @vitest-environment node
+/**
+ * This oracle owns, on Chromium OPFS with the installed Electric SDK, the
+ * Electric source-delivery laws of `electric-reset-delivery-oracle.ts`,
+ * `electric-guarded-admission-oracle.ts`, `electric-causal-outage-oracle.ts`,
+ * `electric-source-delivery-sdk-oracle.ts`, checked on the Collection's rows,
+ * health, waits and durable continuation after each delivery. It owns
+ * `src/browser-persistence.ts` and
+ * `../electric-db-collection/src/electric.ts#electricCollectionOptions`. Each
+ * module states its law, authority and limits.
+ *
+ * ```ts
+ * a subset load completes after a 409 reset                 // → the durable reset marker stays until live up-to-date
+ * a reopen before live up-to-date                           // → uses a fresh log
+ * live up-to-date                                           // → keeps the replacement and the applied subset rows and permits a complete continuation
+ * complete replica-full rows for a key the Collection lacks // → establish the key
+ * an unknown partial update at the established position     // → fails its whole callback
+ * a reported outage                                         // → stays until an up-to-date applies
+ * ```
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'
 import { receiveElectricGuardedAdmissionOPFS } from '../tests/electric-guarded-admission-receiving'

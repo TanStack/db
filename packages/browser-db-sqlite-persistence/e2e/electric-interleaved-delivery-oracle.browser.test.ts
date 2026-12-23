@@ -1,5 +1,20 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for an eager Electric Collection over Chromium OPFS with
+ * real PostgreSQL and Electric, the promise that complete source results apply
+ * in order, checked on raw publication and durable rows against rows read in
+ * PostgreSQL. It owns `src/browser-persistence.ts`,
+ * `src/browser-coordinator.ts`,
+ * `../db-sqlite-persistence-core/src/persisted.ts` and
+ * `../electric-db-collection/src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * a delayed HTTP delivery            // → keeps the established source head
+ * a delivery spanning that head      // → still applies its new writes
+ * a successor with an invalid update // → publishes none of its batch and changes no durable row
+ * recovery of missing peer notices   // → follows source publication order
+ * ```
+ *
  * An eager Electric Collection follows complete source results in order. A
  * delayed HTTP delivery preserves an established source head. A delivery
  * spanning that head still applies its new writes, and a rejected successor

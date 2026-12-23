@@ -1,4 +1,19 @@
-/** Each real host applies the same native page-admission model and check. */
+/**
+ * This oracle owns native PowerSync's promise for SQLite pages that its
+ * schema decodes or refuses, checked after the source batch, and for when a
+ * local mutation settles, checked on its settlement. It owns the production
+ * entries that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * collection.preload()                               // → earlier accepted pages stay; the refused page adds no rows
+ *                                                    // → rejects, when an initial eager page is refused
+ *                                                    // → keeps a ready source's rows with a terminal sync error, when a live page is refused
+ * collection.update(key, (row) => { row.value = 2 }) // → fulfills only after its own Collection stages the SQLite operation
+ *                                                    // → rejects, not waits, when fatal decoder refusal stops the sync run
+ * ```
+ *
+ * Each real host applies the same native page-admission model and check.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   legalNativeMutationHistory,

@@ -2,6 +2,19 @@
 /**
  * # Do Electric tabs that share one persisted database agree with the server?
  *
+ * This oracle owns the multi-tab persisted Electric promises on the Browser
+ * coordinator, checked on each tab's Collection status and public rows and
+ * the durable rows after the host is quiet, with one such Collection per tab
+ * over one database. It owns `src/browser-coordinator.ts` and
+ * `src/browser-persistence.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions(electricOptions)) // → every tab's refetch commits, none enters 'error', all show the new snapshot, when a deploy sends must-refetch
+ *                                                              // → every open tab shows the server head, once every stream catches up
+ *                                                              // → shows the durable rows its peers commit, when its own source failed
+ *                                                              // → changes status only through its own source, never through a peer's commit
+ * ```
+ *
  * Several Browser tabs open the same persisted Electric Collection. Each tab
  * runs its own Electric stream, and all of them store through one SQLite
  * database and one elected leader. Tabs coordinate only through durable

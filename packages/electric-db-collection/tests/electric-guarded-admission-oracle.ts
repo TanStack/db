@@ -1,6 +1,18 @@
 /**
  * # What survives a refused Electric source transaction?
  *
+ * This oracle owns what survives a refused Electric source transaction, checked
+ * on the Browser coordinator's actual writer outcome, the rows, health and the
+ * first load. Each host that registers it names the production code it owns in
+ * its own `owns` list.
+ *
+ * ```ts
+ * complete replica-full rows for a key the Collection lacks          // → establish the key
+ * an unknown partial update at the established position              // → fails its whole callback
+ * a reported outage                                                  // → stays until an up-to-date applies
+ * an external abort after the first transaction's acceptance rejects // → leaves no first load waiting
+ * ```
+ *
  * Complete replica-full rows can establish an absent key. An unknown partial
  * update at the established position instead fails its whole callback. A
  * reported outage stays until an up-to-date applies, including when an earlier

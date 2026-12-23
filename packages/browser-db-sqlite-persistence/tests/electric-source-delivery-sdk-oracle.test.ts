@@ -1,4 +1,23 @@
 // @vitest-environment node
+/**
+ * This oracle owns, on native Node with the installed Electric SDK, the
+ * Electric source-delivery laws of `electric-guarded-admission-oracle.ts`,
+ * `electric-causal-outage-oracle.ts`, `electric-reset-delivery-oracle.ts`,
+ * `electric-source-delivery-sdk-oracle.ts`, checked on the Collection's rows,
+ * health, waits and durable continuation after each delivery. It owns
+ * `src/browser-persistence.ts` and
+ * `../electric-db-collection/src/electric.ts#electricCollectionOptions`. Each
+ * module states its law, authority and limits.
+ *
+ * ```ts
+ * complete replica-full rows for a key the Collection lacks                        // → establish the key
+ * an unknown partial update at the established position                            // → fails its whole callback
+ * a reported outage                                                                // → stays until an up-to-date applies
+ * an external abort after the first transaction's acceptance rejects               // → leaves no first load waiting
+ * response U1 received during outage A, applied after later failures open outage B // → B stays
+ * a response U2 received after B and applied                                       // → clears B
+ * ```
+ */
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'

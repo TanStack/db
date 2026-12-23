@@ -1,4 +1,16 @@
-/** Register the guarded source-slot owner's shared judgment on a named host. */
+/**
+ * This oracle owns the promise that guarded acceptance names a complete durable
+ * source result, checked on each host's durable rows and acceptance outcome.
+ * Each host that registers it names the production code it owns in its own
+ * `owns` list.
+ *
+ * ```ts
+ * an occupied-slot allocation fault                            // → applies its unseen successor correctly or rejects before candidate acceptance
+ * an exact replay or a duplicate at the same complete position // → is idempotent
+ * ```
+ *
+ * Register the guarded source-slot owner's shared judgment on a named host.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { withRealHost } from '../../db/tests/real-host-budget'
 import {

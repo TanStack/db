@@ -211,6 +211,16 @@ getKey returned an invalid key type. Expected string or number, but got null: nu
 getKey returned an invalid key type. Expected string or number, but got object: {"id":1}. Item: {"name":"item"}
 ```
 
+<a id="error-266"></a>
+
+## Error 266: `CollectionChangedDuringSnapshotError`
+
+Development builds show the full message. For example:
+
+```text
+The Collection changed while a snapshot read it: a row the snapshot chose was deleted, or a sync write removed a key from the order it was reading. A comparator must not change the Collection it orders. A truncate listener runs while its commit is applied, so a read there can see the commit half done.
+```
+
 <a id="error-16"></a>
 
 ## Error 16: `DuplicateKeyError`
@@ -239,9 +249,9 @@ Cannot insert document with key "key-1" from sync because it already exists in t
 Cannot insert document with key "key-1" from sync because it already exists in the collection "collection-1". This collection uses a custom getKey with joined queries. Joined queries can produce multiple rows with the same key when relationships are not 1:1. Consider: (1) using a composite key in your getKey function (e.g., `${item.key1}-${item.key2}`), (2) ensuring your join produces unique rows per key, or (3) removing the custom getKey to use the default composite key behavior.
 ```
 
-<a id="error-266"></a>
+<a id="error-267"></a>
 
-## Error 266: `MissingSyncRowError`
+## Error 267: `MissingSyncRowError`
 
 Development builds show the full message. For example:
 
@@ -2260,16 +2270,6 @@ Development builds show this message, with `${...}` replaced by values:
 Live query graph failed
 ```
 
-<a id="warning-213"></a>
-
-## Warning 213: `collection/change-events.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-${collection.id ? `[${collection.id}] ` : ``}Error processing where clause, falling back to full scan:
-```
-
 <a id="error-214"></a>
 
 ## Error 214: `collection/cleanup-queue.ts`
@@ -2288,16 +2288,6 @@ Development builds show this message, with `${...}` replaced by values:
 
 ```text
 ${collection.id ? `[${collection.id}] ` : ``}Failed to create auto-index for field path "${fieldPath.join(`.`)}":
-```
-
-<a id="warning-216"></a>
-
-## Warning 216: `indexes/base-index.ts`
-
-Development builds show this message, with `${...}` replaced by values:
-
-```text
-Failed to evaluate index expression for key ${key} during removal:
 ```
 
 <a id="error-218"></a>

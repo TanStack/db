@@ -1,6 +1,17 @@
 /**
  * # A source-progress guard changes admission, not metadata's commit order
  *
+ * This oracle owns the promise that a source-progress guard changes admission,
+ * not metadata's commit order, checked on this tab's source reads
+ * (`metadata.row.get`), its rows and the stored metadata after every step. Each
+ * host that registers it names the production code it owns in its own `owns`
+ * list.
+ *
+ * ```ts
+ * peer metadata M withheld; this tab's guarded write N is accepted // → N supersedes M on the same object, or on every object when N truncates
+ * the guarded write N is refused                                   // → writes nothing; a later seed and then M decide the row
+ * ```
+ *
  * A peer's metadata write M on row 2 is withheld. This tab then commits N
  * through the host's source-progress guard while the commit's durable reply
  * is held. An accepted N supersedes M on the same object, or on every object

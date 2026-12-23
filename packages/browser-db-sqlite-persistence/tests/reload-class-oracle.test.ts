@@ -1,4 +1,17 @@
 /**
+ * This oracle owns the reload promise of Browser persistence in Node, checked
+ * on every statement each tab's connection runs and on the rows after the
+ * history's last action settles. It owns `src/browser-coordinator.ts` and
+ * `src/browser-persistence.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ persistence })).preload() // → issues no setup statement, when an earlier session completed setup
+ *                                                                         // → ends with every setup fact present and the lawful stored rows kept, when setup was partial
+ *                                                                         // → reads each registry row once, and an eager Collection's rows once per tab
+ *                                                                         // → writes no term ahead of the startup reads queued at its leader grant, unless a leader need is live
+ * collection.insert(row)                                                 // → gets its Collection's term and settles, when issued during another startup read
+ * ```
+ *
  * Node Browser driver for the reload class oracle in
  * `packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts`, which
  * owns the law, model, histories, driver loop, and comparison.

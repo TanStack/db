@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for eager Electric tabs over Chromium OPFS with real
+ * PostgreSQL, the promise that incompatible durable source progress rebuilds
+ * the source baseline, checked on the reopened tabs, SQLite, the first SDK
+ * request and status against rows read in PostgreSQL. It owns
+ * `src/browser-persistence.ts`, `src/browser-coordinator.ts`,
+ * `../db-sqlite-persistence-core/src/persisted.ts` and
+ * `../electric-db-collection/src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * reopen with incompatible durable source progress // → rebuilds a fresh source baseline
+ * an interrupted replacement                       // → keeps the cached rows and reset marker until a complete source result applies
+ * a later caller-supplied position                 // → cannot supersede that recovery
+ * ```
+ *
  * An eager Electric Collection with incompatible durable source progress
  * rebuilds the source baseline. An interrupted replacement preserves the
  * cached rows and reset marker until a complete source result applies. An

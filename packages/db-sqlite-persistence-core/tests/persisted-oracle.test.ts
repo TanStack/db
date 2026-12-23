@@ -1,3 +1,94 @@
+/**
+ * # Does persisted wrapping preserve one Collection history?
+ *
+ * This oracle owns the persisted wrapper's promise that a Collection from
+ * `persistedCollectionOptions` keeps one history: each accepted sync
+ * transaction becomes durable, stays replayable, or fails through an
+ * observable channel, checked on the public rows, source receipts, durable
+ * rows and metadata. It owns `src/persisted.ts`, `src/sqlite-core-adapter.ts`
+ * and `src/remote-subset-owner.ts`.
+ *
+ * ```ts
+ * commit()            // → its receipt fulfills once the transaction is durable and visible
+ *                     // → its receipt rejects and that sync run fail-stops, when the durability boundary rejects
+ *                     // → published once, in one coherent snapshot, when it commits during startup hydration
+ *                     // → takes precedence over an older persisted row; a persisted read delays but never revokes it
+ * truncate()          // → replaces earlier source rows, and later sync transactions apply to that replacement
+ * ```
+ *
+ * RFC #1659 invariant 7 requires each accepted sync transaction to become
+ * durable, remain replayable, or fail through an observable channel.
+ * Persistence adds a durable replica beneath an optional upstream sync source.
+ * Startup hydrates rows and metadata, buffers concurrent source work, then
+ * publishes one coherent public snapshot. Complete committed transactions
+ * route through the configured collection owner. Publication precedes
+ * durability, but a rejected durability boundary must reject its wrapped sync
+ * receipt and fail-stop that sync run without admitting a suffix.
+ * An indeterminate coordinator response can be reconciled only by a replacement
+ * leader that certifies the exact source transaction under its writer lock.
+ * The source receipt remains pending through that check, then fulfills if the
+ * transaction was already durable or was proved absent and durably applied.
+ * The Collection and its dependent live queries keep the same sync run. An
+ * uncertified outcome and other durability failures remain terminal.
+ * Accepted sync transactions from the sync adapter take precedence over older
+ * persisted rows. Reading those rows for a subset demand or a coordinator
+ * notification may delay publication, but cannot revoke acceptance. Truncate
+ * replay replaces earlier source rows; later sync transactions apply to that
+ * replacement. The queued and completed persistence reads in this file are
+ * compared with the same independent snapshot algebra.
+ * Buffered hydration transactions retain the row metadata ownership captured
+ * from their original persistence read.
+ * A source abort before core application rejects that transaction's receipt.
+ * It does not invalidate the durable baseline or an independent queued source
+ * transaction when the failed transaction made no public or durable change.
+ * Recovery reacquires active subsets, current index declarations, and a renewal
+ * timer after the source restarts.
+ * A retired source sync cannot publish new remote subset ownership.
+ *
+ * `foldDurabilityLedger` is the independent model for append-only source
+ * obligations. The recording adapter in persisted-support.ts is a plain
+ * durable-state model: Maps for rows and metadata plus ordered transaction,
+ * index, load, and reload calls. Histories cross hydration, held adapters,
+ * source FIFO ordering, independent/dependent aborts, open-transaction failure
+ * boundaries, ambient owner operations, remote subset demand, follower rotation
+ * and scoped recovery, queued startup reloads, and on-demand evidence. Tests
+ * drive the real persisted wrapper, Collection, coordinator, adapter,
+ * transactions, indexes, and local mutation path.
+ *
+ * Refinement checkpoints compare public rows, durable state, metadata, request
+ * data, sequence evidence, exact errors, and late-work fencing. Fixed hostile
+ * values challenge wire admission. Controlled failures challenge publication
+ * and durability classification. Fixed witnesses and bounded schedule tables
+ * preserve known failure paths, while omission and reordering controls
+ * challenge the model's judgment. Focused Browser and Electron suites own the
+ * multiprocess transport and host-specific replay partitions.
+ *
+ * The durability models, checks, and grammar live in
+ * persisted-durability-model-oracle.ts, and their calibrations, which run no
+ * production, in persisted-model-calibration.test.ts. The follower recovery
+ * notice and remote-demand observations live in persisted-follower-recovery-oracle.ts.
+ * The retained-demand model in follower-rotation-oracle.ts is also used by
+ * the native Node and Chromium OPFS receivers.
+ *
+ * Known omissions: driver SQL behavior, native host ownership, and the shared
+ * conformance portfolio have separate owners. This file proves the role
+ * partition for non-single-process remote demand: an ownerless elected node
+ * does not route, while a follower may route to the elected owner's registered
+ * source. During scoped recovery a follower takes a current-generation commit
+ * notice from the elected owner as source evidence and publishes its demanded
+ * durable rows; a notice from any other sender still requests a refetch. Native
+ * SQLite hosts, live Electric service behavior, adapter cancellation, and the
+ * open B2-failure/E4 schedule remain separate evidence.
+ *
+ * Fixed scenarios that once lived in this file are ordinary tests in
+ * persisted.test.ts, persisted-startup.test.ts, persisted-subset.test.ts,
+ * persisted-source-receipts.test.ts, persisted-hydration-queue.test.ts,
+ * persisted-reload-metadata.test.ts, persisted-demand.test.ts,
+ * persisted-follower-indexes.test.ts, persisted-cache-claims.test.ts,
+ * persisted-reset-startup.test.ts, persisted-hydration-scope.test.ts,
+ * persisted-reconciliation.test.ts, and persisted-cleanup.test.ts. They keep
+ * their titles and literal expectations and are not oracle evidence.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
@@ -469,83 +560,6 @@ oracleProperty<ValidationLifetime, unknown>({
       expected,
     ) ?? pass,
 })
-
-/**
- * # Does persisted wrapping preserve one Collection history?
- *
- * RFC #1659 invariant 7 requires each accepted sync transaction to become
- * durable, remain replayable, or fail through an observable channel.
- * Persistence adds a durable replica beneath an optional upstream sync source.
- * Startup hydrates rows and metadata, buffers concurrent source work, then
- * publishes one coherent public snapshot. Complete committed transactions
- * route through the configured collection owner. Publication precedes
- * durability, but a rejected durability boundary must reject its wrapped sync
- * receipt and fail-stop that sync run without admitting a suffix.
- * An indeterminate coordinator response can be reconciled only by a replacement
- * leader that certifies the exact source transaction under its writer lock.
- * The source receipt remains pending through that check, then fulfills if the
- * transaction was already durable or was proved absent and durably applied.
- * The Collection and its dependent live queries keep the same sync run. An
- * uncertified outcome and other durability failures remain terminal.
- * Accepted sync transactions from the sync adapter take precedence over older
- * persisted rows. Reading those rows for a subset demand or a coordinator
- * notification may delay publication, but cannot revoke acceptance. Truncate
- * replay replaces earlier source rows; later sync transactions apply to that
- * replacement. The queued and completed persistence reads in this file are
- * compared with the same independent snapshot algebra.
- * Buffered hydration transactions retain the row metadata ownership captured
- * from their original persistence read.
- * A source abort before core application rejects that transaction's receipt.
- * It does not invalidate the durable baseline or an independent queued source
- * transaction when the failed transaction made no public or durable change.
- * Recovery reacquires active subsets, current index declarations, and a renewal
- * timer after the source restarts.
- * A retired source sync cannot publish new remote subset ownership.
- *
- * `foldDurabilityLedger` is the independent model for append-only source
- * obligations. The recording adapter in persisted-support.ts is a plain
- * durable-state model: Maps for rows and metadata plus ordered transaction,
- * index, load, and reload calls. Histories cross hydration, held adapters,
- * source FIFO ordering, independent/dependent aborts, open-transaction failure
- * boundaries, ambient owner operations, remote subset demand, follower rotation
- * and scoped recovery, queued startup reloads, and on-demand evidence. Tests
- * drive the real persisted wrapper, Collection, coordinator, adapter,
- * transactions, indexes, and local mutation path.
- *
- * Refinement checkpoints compare public rows, durable state, metadata, request
- * data, sequence evidence, exact errors, and late-work fencing. Fixed hostile
- * values challenge wire admission. Controlled failures challenge publication
- * and durability classification. Fixed witnesses and bounded schedule tables
- * preserve known failure paths, while omission and reordering controls
- * challenge the model's judgment. Focused Browser and Electron suites own the
- * multiprocess transport and host-specific replay partitions.
- *
- * The durability models, checks, and grammar live in
- * persisted-durability-model-oracle.ts, and their calibrations, which run no
- * production, in persisted-model-calibration.test.ts. The follower recovery
- * notice and remote-demand observations live in persisted-follower-recovery-oracle.ts.
- * The retained-demand model in follower-rotation-oracle.ts is also used by
- * the native Node and Chromium OPFS receivers.
- *
- * Known omissions: driver SQL behavior, native host ownership, and the shared
- * conformance portfolio have separate owners. This file proves the role
- * partition for non-single-process remote demand: an ownerless elected node
- * does not route, while a follower may route to the elected owner's registered
- * source. During scoped recovery a follower takes a current-generation commit
- * notice from the elected owner as source evidence and publishes its demanded
- * durable rows; a notice from any other sender still requests a refetch. Native
- * SQLite hosts, live Electric service behavior, adapter cancellation, and the
- * open B2-failure/E4 schedule remain separate evidence.
- *
- * Fixed scenarios that once lived in this file are ordinary tests in
- * persisted.test.ts, persisted-startup.test.ts, persisted-subset.test.ts,
- * persisted-source-receipts.test.ts, persisted-hydration-queue.test.ts,
- * persisted-reload-metadata.test.ts, persisted-demand.test.ts,
- * persisted-follower-indexes.test.ts, persisted-cache-claims.test.ts,
- * persisted-reset-startup.test.ts, persisted-hydration-scope.test.ts,
- * persisted-reconciliation.test.ts, and persisted-cleanup.test.ts. They keep
- * their titles and literal expectations and are not oracle evidence.
- */
 
 let generatedOwnershipHistoryId = 0
 

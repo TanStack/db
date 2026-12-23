@@ -1,5 +1,24 @@
 // @vitest-environment node
-/** Actual Chromium receives the same model, cursor grammar and comparison. */
+/**
+ * This oracle owns, for the direct PowerSync adapter in Chromium over
+ * worker/OPFS storage, the promise that only an exact cursor demand that
+ * applied and was durably saved can settle offline after reopen. It owns
+ * `powerSyncCollectionOptions`, `createSubsetHandlers` and the core
+ * `persisted.ts`.
+ *
+ * ```ts
+ * subscription.requestLimitedSnapshot({ orderBy, limit: 2, minValues })
+ *   // → after storage reopen, settles offline when this exact cursor demand applied and was durably saved
+ *   // → with a changed cursor, gets no coverage from those rows, even when they match
+ *   // → after a first confirmed source checkpoint replaced the cache, follows its failed upstream
+ *   // → a fresh SDK's initial empty listener does not replace the cache
+ * ```
+ *
+ * Actual Chromium receives the same model, cursor grammar and comparison.
+ * `powersync-direct-db-collection/tests/cursor-persisted-demand-oracle-suite.ts`
+ * states the law and its limits. This receiver adds the installed SDK in
+ * Chromium over controlled HTTP with closed and reopened worker/OPFS storage.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerCursorPersistedDemand } from '../../powersync-direct-db-collection/tests/cursor-persisted-demand-oracle-suite'
 import {

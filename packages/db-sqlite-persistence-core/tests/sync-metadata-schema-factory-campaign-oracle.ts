@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the promise that a Collection keeps its originating
+ * schema-bound adapter after another Collection resolves the same logical ID,
+ * and its stale durable operations cannot change current-schema data, checked
+ * on the current-schema rows and on each operation's outcome. Each host that
+ * registers it names the production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * a stale Collection reads, writes directly or applies source work after a newer schema resolution // → rejects without changing current-schema data
+ * same-schema source work                                                                          // → becomes completely durable, or rejects with the named durability failure and admits no suffix
+ * ```
+ *
  * Actual-factory histories cross same/new schema with a current source/direct
  * write and a retained descriptor's read/direct/source operation. Removing any
  * axis loses either the stale route, the live stale source, or its same-schema

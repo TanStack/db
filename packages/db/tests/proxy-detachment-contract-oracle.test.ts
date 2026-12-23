@@ -1,6 +1,18 @@
 /**
  * # What crosses the draft-to-stored-row boundary by value?
  *
+ * This oracle owns the promise that a value assigned to a draft is stored by
+ * value, checked on the change record of `withChangeTracking` and on fresh
+ * reads of the row that `collection.update` stores. It owns `src/proxy.ts`.
+ *
+ * ```ts
+ * collection.update(1, (draft) => { draft.payload = value })        // → the stored row holds a detached snapshot; a later change to value does not reach it
+ * collection.update(1, (draft) => { draft.items = cyclicValue })    // → a detached cyclic snapshot of the same shape; the original row is unchanged
+ * collection.update(1, (draft) => { draft.model = instance })       // → the stored row keeps that class instance by reference
+ * withChangeTracking(row, (draft) => { draft['__proto__'] = v })    // → '__proto__' stays an own data property; no prototype changes
+ * withChangeTracking(row, (draft) => { draft.tags = reorderedSet }) // → a change, even with the same members
+ * ```
+ *
  * Plain objects, arrays, Maps, Sets, URLs, Dates, regular expressions, typed arrays,
  * and their cycles become detached snapshots. Later caller mutation must not
  * rewrite the stored row. Arbitrary class instances are the explicit exception:

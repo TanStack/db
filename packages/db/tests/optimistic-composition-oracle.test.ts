@@ -1,21 +1,16 @@
-import { describe, expect } from 'vitest'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import { stripVirtualProps } from './utils.js'
-import {
-  initial,
-  orders,
-  pendingTransaction,
-  source,
-} from './optimistic-composition-fixture.js'
-import type { Row } from './optimistic-composition-fixture.js'
-
 /**
  * Which row does a key show while several optimistic transactions cover it?
+ *
+ * This oracle owns the row a key shows while several optimistic transactions
+ * cover it, checked on `collection.get(key)` after each mutation and after one
+ * member rolls back. It owns `CollectionStateManager.recomputeOptimisticState`
+ * and `src/transactions.ts`.
+ *
+ * ```ts
+ * tx.mutate(() => collection.update(1, patch))
+ * collection.get(1)                         // → the snapshot of the newest pending or persisting transaction
+ * tx.rollback({ isSecondaryRollback: true }) // → the newest remaining snapshot, or the synced row when none is live
+ * ```
  *
  * Contract: each pending or persisting transaction records a whole-row
  * snapshot when it mutates. The visible row is the snapshot of the newest
@@ -41,6 +36,21 @@ import type { Row } from './optimistic-composition-fixture.js'
  * Limits: this file owns one key and simple row snapshots. Generated
  * multi-key settlement histories belong to `optimistic-history-oracle.ts`.
  */
+import { describe, expect } from 'vitest'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import { stripVirtualProps } from './utils.js'
+import {
+  initial,
+  orders,
+  pendingTransaction,
+  source,
+} from './optimistic-composition-fixture.js'
+import type { Row } from './optimistic-composition-fixture.js'
 
 const cases = orders.flatMap((order) =>
   ([`pending`, `persisting`] as const).flatMap((phase) =>

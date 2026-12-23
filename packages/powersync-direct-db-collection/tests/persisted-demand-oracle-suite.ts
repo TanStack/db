@@ -1,4 +1,18 @@
 /**
+ * This oracle owns, for the direct PowerSync adapter, the promise that only an
+ * exact on-demand load that applied and saved its rows can become ready on
+ * them after SQLite close and reopen, checked on the query's settlement and
+ * the durable rows at each cut. It owns the production entries each receiving
+ * host passes as `owns`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).where(({ row }) => eq(row.group, 'a'))).preload()
+ *   // → after reopen, ready on the saved rows when its own wait passes or its upstream fails, if this exact load reached applied settlement and saved its rows
+ *   // → gets no such coverage from rows of an incomplete, failed, overlapping or never-loaded demand
+ *   // → a source delete, or a replaced row of a limited window, ends that coverage
+ *   // → coverage ends when the first successful nonempty stream load replaces the saved cache; a fresh SDK's empty listener, a failed load or an empty subscription mapper cannot replace it
+ * ```
+ *
  * The Direct receiving paths reuse the primary persisted-demand model/checker.
  * This bounded enumeration crosses all first-run premises with three offline
  * schedules. Its public cuts distinguish exact coverage from overlapping rows,

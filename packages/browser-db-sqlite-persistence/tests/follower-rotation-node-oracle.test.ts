@@ -1,4 +1,18 @@
 // @vitest-environment node
+/**
+ * This oracle owns, on native Node Browser coordinators over real SQLite, the
+ * follower-rotation receiving promise of
+ * `follower-rotation-receiving-oracle.ts`: a fresh follower holds elected-owner
+ * notices until retained demands reacquire, checked on the follower's rows and
+ * load settlement. It owns `src/browser-coordinator.ts` and
+ * `src/browser-persistence.ts`.
+ *
+ * ```ts
+ * a fresh follower generation after cache rotation // → holds elected-owner notices until every retained demand reacquires
+ * the resulting revisions                          // → apply before crossing loads settle
+ * a retired transport                              // → is not waited for
+ * ```
+ */
 import { recordAssertionJudgment } from '../../db/tests/oracle-assertion-adapter'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {

@@ -1,3 +1,14 @@
+/**
+ * This oracle owns, for a Query Collection, the raw publication promise of the
+ * October 30 decision, checked on raw reads, full-state subscribers and a live
+ * query while both replay acquisitions are pending or one later rejects. It
+ * owns `src/query.ts`.
+ *
+ * ```ts
+ * a refetch's replacement rows apply while both replay acquisitions are pending // → raw reads and full-state subscribers show every applied transaction
+ * one acquisition later rejects                                                 // → retracts no applied write
+ * ```
+ */
 import { QueryClient } from '@tanstack/query-core'
 import {
   IR,

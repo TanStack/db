@@ -1,15 +1,17 @@
-import { describe, expect } from 'vitest'
-import { oracleProperty } from '../oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
-import { countEntries, withSpaceFixture } from './includes-space-helpers.js'
-import type { AdapterState } from './includes-space-helpers.js'
-
 /**
  * # Does nested Collection materialization retain only reachable facades?
+ *
+ * This oracle owns the facade count of a nested Collection-valued include,
+ * checked on the facades the bucket facade adapter constructs and retains once
+ * `live.preload()` settles. It owns `createCollection`,
+ * `createLiveQueryCollection`, `localOnlyCollectionOptions`, the B-tree index
+ * and `src/query/live/bucket-facade-adapter.ts`.
+ *
+ * ```ts
+ * live.preload() // → exactly one facade per reachable bucket: roots + branches + twigs
+ *                // → the same count with zero, one or ten leaves per twig
+ *                // → no retired facade retained
+ * ```
  *
  * The nested-materialization contract in ARCHITECTURE.md gives one Collection
  * facade to each active bucket and releases retired buckets. Its space law
@@ -31,6 +33,16 @@ import type { AdapterState } from './includes-space-helpers.js'
  * bounded space invariant for this fixed topology, not a general heap measure.
  * It does not measure retained D2 rows, demand, or route churn.
  */
+
+import { describe, expect } from 'vitest'
+import { oracleProperty } from '../oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter.js'
+import { countEntries, withSpaceFixture } from './includes-space-helpers.js'
+import type { AdapterState } from './includes-space-helpers.js'
 
 // The space law counts one facade for each reachable bucket: each root, the two
 // branches under it, and the five twigs under each branch. Leaves change row

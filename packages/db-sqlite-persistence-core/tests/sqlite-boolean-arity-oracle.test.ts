@@ -1,21 +1,19 @@
 // @vitest-environment node
-import { fc } from '@fast-check/vitest'
-import { expect, vi } from 'vitest'
-import { IR } from '@tanstack/db'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { SQLiteCorePersistenceAdapter } from '../src'
-import { CountingDriver } from './sqlite-boolean-arity-support'
-import type { Read } from './sqlite-boolean-arity-support'
-import type { TransportedLoadSubsetOptions } from '../src'
-
 /**
  * # Boolean arity at the SQLite persistence boundary
+ *
+ * This oracle owns which rows a SQLite subset read returns for AND/OR
+ * predicates of every arity, and the raw rows it reads to get them, checked
+ * when `loadSubset` returns. It owns
+ * `src/sqlite-core-adapter.ts#SQLiteCorePersistenceAdapter.loadSubset`.
+ *
+ * ```ts
+ * adapter.loadSubset(target, { where: and() })      // → every row: empty AND is true
+ * adapter.loadSubset(target, { where: or() })       // → no row: empty OR is false
+ * adapter.loadSubset(target, { where: and(a, b) })  // → the rows the three-valued law selects; only strict true/false operands decide
+ * adapter.loadSubset(target, { where: selective })  // → SQL WHERE returns exactly the selected raw rows, when SQL supports it
+ * adapter.loadSubset(target, { where: received })   // → the same rows before any authoring builder runs on the receiver
+ * ```
  *
  * Contract: at `loadSubset` return, public rows refine the current core
  * evaluator's three-valued AND/OR law: empty AND is true, empty OR is false,
@@ -72,6 +70,20 @@ import type { TransportedLoadSubsetOptions } from '../src'
  * depth beyond the fixed 80-level work witness, or unbounded arity claim.
  * Raw-row work and the one named-index plan are not elapsed-time assertions.
  */
+import { fc } from '@fast-check/vitest'
+import { expect, vi } from 'vitest'
+import { IR } from '@tanstack/db'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import { SQLiteCorePersistenceAdapter } from '../src'
+import { CountingDriver } from './sqlite-boolean-arity-support'
+import type { Read } from './sqlite-boolean-arity-support'
+import type { TransportedLoadSubsetOptions } from '../src'
 
 type Atom =
   | 'first'

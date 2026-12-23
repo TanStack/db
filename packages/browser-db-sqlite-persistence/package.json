@@ -24,7 +24,7 @@
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
-    "test:oracles": "vitest --run --coverage.enabled=false tests/shared-driver-fairness-oracle.test.ts tests/host-quiescence-oracle.test.ts tests/opfs-page-lifecycle-oracle.test.ts tests/opfs-open-outcome-oracle.test.ts tests/opfs-worker-diagnostics-oracle.test.ts tests/opfs-request-order-oracle.test.ts tests/per-collection-coordinator-oracle.test.ts tests/follower-rotation-node-oracle.test.ts tests/electric-source-delivery-sdk-oracle.test.ts tests/persisted-options.test.ts",
+    "test:oracles": "vitest --run --coverage.enabled=false tests/shared-driver-fairness-oracle.test.ts tests/host-quiescence-oracle.test.ts tests/opfs-page-lifecycle-oracle.test.ts tests/opfs-open-outcome-oracle.test.ts tests/opfs-worker-diagnostics-oracle.test.ts tests/opfs-request-order-oracle.test.ts tests/per-collection-coordinator-oracle.test.ts tests/persisted-options-oracle.test.ts tests/follower-rotation-node-oracle.test.ts tests/electric-source-delivery-sdk-oracle.test.ts",
     "test:oracles:adapters-browser": "vitest --run --config vitest.adapter-oracles.config.ts",
     "test:oracles:electric-browser": "vitest --run --config vitest.electric-oracles.config.ts",
     "test:oracles:adapters-browser:all": "s=0; pnpm run test:oracles:adapters-browser || s=1; pnpm --filter @tanstack/query-db-collection test:oracles:browser || s=1; pnpm --filter @tanstack/trailbase-db-collection test:oracles:browser || s=1; exit $s",

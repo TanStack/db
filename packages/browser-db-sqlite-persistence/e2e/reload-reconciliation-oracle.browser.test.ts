@@ -1,5 +1,23 @@
 // @vitest-environment node
-/** Real Chromium/OPFS receives the reload owner's same source-history judgment. */
+/**
+ * This oracle owns, on real OPFS worker adapters in Chromium, the promise that
+ * reconciling an already public source result rereads no rows, while an earlier
+ * or later peer write still reaches the source and its live query, checked on
+ * the public source, a live query over it, and the reads the reload makes. It
+ * owns
+ * `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,
+ * `../db-sqlite-persistence-core/src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`
+ * and `src/browser-coordinator.ts`. The law, its authority and its limits are
+ * in `reload-reconciliation-campaign-oracle.ts`.
+ *
+ * ```ts
+ * collection.utils.reload() while the source result is already public // → rereads no rows
+ * a peer write before or after the reload, its notice delayed         // → reaches the public source and the live query
+ * an election disposed during its writer-lock wait                    // → reserves no durable term; its live neighbour reserves once after release
+ * ```
+ *
+ * Real Chromium/OPFS receives the reload owner's same source-history judgment.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { reloadWriterWaitOptions } from '../../db-sqlite-persistence-core/tests/reload-writer-wait-campaign-oracle'
 import { reloadReconciliationOptions } from '../../db-sqlite-persistence-core/tests/reload-reconciliation-campaign-oracle'

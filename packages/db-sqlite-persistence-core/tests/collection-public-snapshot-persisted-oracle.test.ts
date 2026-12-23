@@ -1,3 +1,14 @@
+/**
+ * This oracle owns, for a persisted Collection, the raw publication promise of
+ * the October 30 decision: a full raw subscriber fold agrees with direct reads
+ * at each applied source transaction, checked during held or failed replay. It
+ * owns `src/persisted.ts`.
+ *
+ * ```ts
+ * begin(); truncate(); write(row); commit() during a held replay // → direct reads and the subscriber fold both show the applied rows
+ * a replay load that later fails                                 // → retracts no applied write
+ * ```
+ */
 import { createCollection } from '@tanstack/db'
 import { expect, vi } from 'vitest'
 import {

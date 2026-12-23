@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the promise that a compatible source progress token after a
+ * partial successor certifies the complete provider materialization, checked on
+ * the public row and the atomic durable tuple after the write applies. Each
+ * host that registers it names the production code it owns in its own `owns`
+ * list.
+ *
+ * ```ts
+ * a partial source write over a hydration seed, then a compatible token // → certifies the provider's complete row, not the merged seed
+ *                                                                       // → the applied source write decides the public and durable rows
+ * ```
+ *
  * A source progress token identifies one complete provider materialization
  * (glossary, source progress token; November25 source-publication decision).
  * D13 permits a different hydration seed to remain visible at restore. D17

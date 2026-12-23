@@ -1,6 +1,18 @@
 /**
  * # A coherent unknown read governs older withheld metadata
  *
+ * This oracle owns the promise that a named peer write that commits between a
+ * recovery's response and its storage read yields to the metadata that read
+ * infers, checked on this tab's source reads (`metadata.row.get`), its rows and
+ * the stored metadata after every step. Each host that registers it names the
+ * production code it owns in its own `owns` list.
+ *
+ * ```ts
+ * peer writes M after this tab's recovery response, before the recovery reads storage // → the metadata the read infers wins over M
+ * a read that finds only metadata this tab already knows                              // → supplies no authority against M
+ * M's withheld notice arrives later                                                   // → reveals M at its original position
+ * ```
+ *
  * An unknown read establishes only changed objects, at the position where it
  * actually reads storage (D15/D18). A named peer write M that commits after
  * this tab's recovery response was requested, but before that recovery

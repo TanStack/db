@@ -104,11 +104,11 @@ const packageJobs = {
     pkg(sqliteCore, `tests/persisted-demand-coverage-campaign-oracle.test.ts`),
     pkg(sqliteCore),
     pkg(sqliteCore, `tests/sync-metadata-missing-row-oracle.test.ts`),
-    pkg(sqliteCore, `tests/persisted-options.test.ts`),
+    pkg(sqliteCore, `tests/persisted-options-oracle.test.ts`),
   ],
   'sqlite-adapters': [
     pkg(browserSqlite, `tests/multi-tab-electric-oracle.test.ts`),
-    pkg(browserSqlite, `tests/persisted-options.test.ts`),
+    pkg(browserSqlite, `tests/persisted-options-oracle.test.ts`),
     pkg(browserSqlite),
     pkg(`@tanstack/electron-db-sqlite-persistence`),
     pkg(`@tanstack/tauri-db-sqlite-persistence`),

@@ -1,3 +1,34 @@
+/**
+ * This oracle owns what a sync run of a `DbClient` Collection reads back
+ * through its sync metadata API, and which rows consumers see, checked after
+ * every sync action. It owns `src/client.ts` and `src/collection/sync.ts`.
+ *
+ * ```ts
+ * metadata.row.get(key)               // → the session's newest write to it, accepted or open; the innermost open transaction's write wins
+ * metadata.collection.list(`gc:`)     // → the session's current value for every key under the prefix
+ * commit()                            // → a receipt that settles when its transaction applies
+ * collection.base.get(key)            // → each sync transaction's writes all at once, when it applies
+ * client.hydrate({ collections })     // → a seed that a committed source write to the same object outranks
+ * ```
+ *
+ * Core driver for the sync metadata session oracle. The contract, model,
+ * grammar, and comparison live in `sync-metadata-session-oracle.ts`.
+ *
+ * The production path is a `DbClient` Collection with a real sync function.
+ * Each action calls the sync API that the sync function received. The hold is
+ * a persisting optimistic insert of a fresh fixture key (1000 and up), which
+ * no source action or truncate names; `release` resolves its mutation
+ * function. A seed is `DbClient.hydrate` with one row and its
+ * metadata. Cancel is `commit(signal)` with an aborted signal.
+ *
+ * Checkpoint: after each action returns, the driver reads `metadata.row.get`
+ * for rows 1 and 2, `metadata.collection.get` for each collection key,
+ * `metadata.collection.list()` and `list('gc:')` sorted by key, and
+ * `collection.base` for rows 1 and 2. A final checkpoint follows release of
+ * any hold, cancellation of any open transaction, and every receipt. After
+ * cleanup, the core histories also read the ended sync run's source view and
+ * write through it once (see `staleRunMismatch`).
+ */
 import { afterEach, beforeEach, describe, expect } from 'vitest'
 import { DbClient, collectionOptions } from '../src/client.js'
 import { DuplicateKeySyncError } from '../src/errors.js'
@@ -40,26 +71,6 @@ import type {
   SessionMismatch,
 } from './sync-metadata-session-oracle.js'
 import type { SyncConfig } from '../src/types.js'
-
-/**
- * Core driver for the sync metadata session oracle. The contract, model,
- * grammar, and comparison live in `sync-metadata-session-oracle.ts`.
- *
- * The production path is a `DbClient` Collection with a real sync function.
- * Each action calls the sync API that the sync function received. The hold is
- * a persisting optimistic insert of a fresh fixture key (1000 and up), which
- * no source action or truncate names; `release` resolves its mutation
- * function. A seed is `DbClient.hydrate` with one row and its
- * metadata. Cancel is `commit(signal)` with an aborted signal.
- *
- * Checkpoint: after each action returns, the driver reads `metadata.row.get`
- * for rows 1 and 2, `metadata.collection.get` for each collection key,
- * `metadata.collection.list()` and `list('gc:')` sorted by key, and
- * `collection.base` for rows 1 and 2. A final checkpoint follows release of
- * any hold, cancellation of any open transaction, and every receipt. After
- * cleanup, the core histories also read the ended sync run's source view and
- * write through it once (see `staleRunMismatch`).
- */
 
 type Row = { id: number; v: unknown }
 type SyncActions = Parameters<SyncConfig<Row, number>[`sync`]>[0]

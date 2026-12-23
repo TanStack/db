@@ -1,3 +1,28 @@
+/**
+ * # Who owns a Collection subscription's demand and acquisition?
+ *
+ * This oracle owns a direct subscription's demand and acquisition lifecycle,
+ * checked on the exact trace of loads, unloads, returned results, readiness
+ * and reported errors after each command of a real on-demand Collection. It
+ * owns `src/collection/subscription.ts` and
+ * `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * subscription.requestSnapshot({ where })                       // → its promise settles only with its own acquisition attempt's outcome
+ *                                                               // → settling after unsubscribe() changes no terminal observation
+ * collection.cleanup(); subscription.requestSnapshot({ where }) // → settles from the next sync run's evidence
+ * collection.reload()                                           // → serves a request parked behind a failed first load
+ * subscription.releaseSnapshot(whereA, whereB)                  // → one demand change: the replay is judged once, after it
+ * ```
+ *
+ * The file has two parts. The first drives focused cases of the lifecycle
+ * grammar: a demand created while its Collection is cleaned up, and a demand
+ * parked behind a failed first load across a reload. The second, under "Does
+ * the runtime follow the subscription lifecycle grammar?", gives generated
+ * command histories of the shared grammar in
+ * `collection-subscription-lifecycle-grammar-oracle.ts` to a real on-demand
+ * Collection and states the ownership, caller-outcome and demand-change laws.
+ */
 import { fc } from '@fast-check/vitest'
 import { afterAll, beforeEach, describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'

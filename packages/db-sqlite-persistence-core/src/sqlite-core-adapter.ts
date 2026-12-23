@@ -1,8 +1,8 @@
 import {
   IR,
   SYNC_SOURCE_POSITION_CHANGED,
-  compareTemporalValues,
   compileSingleRowExpression,
+  makeComparator,
   safeRandomUUID,
   toBooleanPredicate,
 } from '@tanstack/db'
@@ -12,6 +12,7 @@ import {
   PersistedCollectionDurabilityError,
 } from './errors'
 import { isValidCommittedTxAnchor } from './committed-tx-anchor'
+import { projectNumber } from './remote-subset-wire'
 import {
   SQLITE_DRIVER_SHARED_LOGICAL_SCHEDULING_KEY,
   createPersistedTableName,
@@ -348,9 +349,6 @@ const persistedTaggedValueTypes = new Set<PersistedTaggedValueType>([
   `Temporal.PlainDate`,
 ])
 
-const orderByObjectIds = new WeakMap<object, number>()
-let nextOrderByObjectId = 1
-
 function isDuplicateColumnAddError(
   error: unknown,
   columnName: string,
@@ -603,94 +601,6 @@ function compileRowExpressionEvaluator(
     )
   }
   return baseEvaluator
-}
-
-function getOrderByObjectId(value: object): number {
-  const existing = orderByObjectIds.get(value)
-  if (existing !== undefined) {
-    return existing
-  }
-
-  const nextId = nextOrderByObjectId
-  nextOrderByObjectId++
-  orderByObjectIds.set(value, nextId)
-  return nextId
-}
-
-function compareOrderByValues(
-  left: unknown,
-  right: unknown,
-  compareOptions: IR.OrderByClause[`compareOptions`],
-): number {
-  if (left == null && right == null) {
-    return 0
-  }
-  if (left == null) {
-    return compareOptions.nulls === `first` ? -1 : 1
-  }
-  if (right == null) {
-    return compareOptions.nulls === `first` ? 1 : -1
-  }
-
-  if (typeof left === `string` && typeof right === `string`) {
-    if (compareOptions.stringSort === `custom`) {
-      return compareOptions.compare(left, right)
-    }
-    if (compareOptions.stringSort === `locale`) {
-      return left.localeCompare(
-        right,
-        compareOptions.locale,
-        compareOptions.localeOptions,
-      )
-    }
-    if (left < right) {
-      return -1
-    }
-    if (left > right) {
-      return 1
-    }
-    return 0
-  }
-
-  if (Array.isArray(left) && Array.isArray(right)) {
-    const maxIndex = Math.min(left.length, right.length)
-    for (let index = 0; index < maxIndex; index++) {
-      const comparison = compareOrderByValues(
-        left[index],
-        right[index],
-        compareOptions,
-      )
-      if (comparison !== 0) {
-        return comparison
-      }
-    }
-    return left.length - right.length
-  }
-
-  if (left instanceof Date && right instanceof Date) {
-    return left.getTime() - right.getTime()
-  }
-
-  if (sqliteTemporalKind(left) && sqliteTemporalKind(right)) {
-    return compareTemporalValues(left, right)
-  }
-
-  const leftIsObject = typeof left === `object`
-  const rightIsObject = typeof right === `object`
-  if (leftIsObject || rightIsObject) {
-    if (leftIsObject && rightIsObject) {
-      return getOrderByObjectId(left) - getOrderByObjectId(right)
-    }
-    return leftIsObject ? 1 : -1
-  }
-
-  if (left < right) {
-    return -1
-  }
-  if (left > right) {
-    return 1
-  }
-  return 0
 }
 
 function createJsonPath(path: Array<string>): string | null {
@@ -1533,6 +1443,17 @@ function compileSafeSqlPrefilter(
   return undefined
 }
 
+// Core orders two plain objects by runtime identity, which each read assigns
+// anew to the rows it decodes. One shared object stands for every plain
+// object, so two of them tie and the next clause or the storage key orders
+// them; a plain object keeps its place among the other classes.
+const PLAIN_OBJECT = {}
+function tieValue(value: unknown): unknown {
+  return value != null && Object.getPrototypeOf(value) === Object.prototype
+    ? PLAIN_OBJECT
+    : value
+}
+
 function compileOrderByClauses(
   orderBy: IR.OrderBy | undefined,
 ): CompiledSqlFragment {
@@ -2282,6 +2203,9 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       metadata?: unknown
     }>
   > {
+    const { limit } = options
+    // A direct read admits the limits that the coordinator wire admits.
+    if (limit !== undefined) projectNumber(limit, `options.limit`)
     const access = resolvePersistedStorageTarget(
       target,
       ctx?.cacheGenerationClaimId,
@@ -3791,23 +3715,60 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
   ): Promise<Array<InMemoryRow<string | number, Record<string, unknown>>>> {
     // Ordinary loads and atomic resume snapshots select the same cursor
     // window, using the transaction driver that owns their row certificate.
-    if (options.cursor) {
-      const whereCurrentOptions: LoadSubsetOptions = {
-        where: options.where
-          ? new IR.Func(`and`, [options.where, options.cursor.whereCurrent])
-          : options.cursor.whereCurrent,
-        orderBy: options.orderBy,
-      }
-      const whereFromOptions: LoadSubsetOptions = {
-        where: options.where
-          ? new IR.Func(`and`, [options.where, options.cursor.whereFrom])
-          : options.cursor.whereFrom,
-        orderBy: options.orderBy,
-        limit: options.limit,
-      }
+    const { cursor, limit } = options
+    const boundary = cursor?.boundary
+    if (
+      cursor &&
+      `boundary` in cursor &&
+      (typeof boundary !== `object` || boundary instanceof Date)
+    ) {
+      // Core's cursor names its boundary, so the page is the boundary's tie
+      // on the first clause and the first `limit` rows after it, by the
+      // order's own comparator. The cursor predicates compare values of
+      // different kinds as WHERE does (`'1' > 2` is false), not in order.
+      // Core sends no cursor for an object other than a Date, which the
+      // comparator may order by identity; a caller that sends one built
+      // the predicates from it, so they select its page below. So do the
+      // predicates of a null boundary: the nullish rows, then the others.
+      const { expression, compareOptions } = options.orderBy![0]!
+      const read = compileRowExpressionEvaluator(expression)
+      const compare = makeComparator(compareOptions)
+      let after = limit ?? Infinity
+      return (
+        await this.loadSubsetInternal(
+          tableMapping,
+          { where: options.where, orderBy: options.orderBy },
+          driver,
+        )
+      ).filter((row) => {
+        const sign = compare(read(row.value), boundary)
+        return sign >= 0 && (sign === 0 || after-- > 0)
+      })
+    }
+    if (cursor) {
+      // A cursor without a boundary that core sends, as a caller can build
+      // one: every whereCurrent row and the first `limit` whereFrom rows.
       const [whereCurrentRows, whereFromRows] = await Promise.all([
-        this.loadSubsetInternal(tableMapping, whereCurrentOptions, driver),
-        this.loadSubsetInternal(tableMapping, whereFromOptions, driver),
+        this.loadSubsetInternal(
+          tableMapping,
+          {
+            where: options.where
+              ? new IR.Func(`and`, [options.where, cursor.whereCurrent])
+              : cursor.whereCurrent,
+          },
+          driver,
+        ),
+        this.loadSubsetInternal(
+          tableMapping,
+          {
+            where: options.where
+              ? new IR.Func(`and`, [options.where, cursor.whereFrom])
+              : cursor.whereFrom,
+            orderBy: options.orderBy,
+            limit,
+          },
+          driver,
+        ),
       ])
       const mergedRows = new Map<
         string,
@@ -3823,12 +3784,13 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
     const collectionTableSql = quoteIdentifier(tableMapping.tableName)
     // Compile even when SQL cannot safely prefilter: invalid bindings must
     // reject before the in-memory fallback reads rows.
-    const whereCompiled = options.where
-      ? compileSqlExpression(options.where)
-      : { supported: false, sql: ``, params: [] as Array<SqliteSupportedValue> }
-    const safePrefilter = options.where
-      ? compileSafeSqlPrefilter(options.where, whereCompiled)
-      : undefined
+    const safePrefilter =
+      options.where &&
+      compileSafeSqlPrefilter(
+        options.where,
+        compileSqlExpression(options.where),
+      )
+
     const orderByCompiled = compileOrderByClauses(options.orderBy)
 
     const queryParams: Array<SqliteSupportedValue> = []
@@ -3839,6 +3801,8 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       queryParams.push(...safePrefilter.params)
     }
 
+    // SQLite orders through the persisted expression indexes; the in-memory
+    // order still decides the result (see applyInMemoryOrderBy).
     if (options.orderBy && orderByCompiled.supported) {
       sql = `${sql} ORDER BY ${orderByCompiled.sql}, key ASC`
       queryParams.push(...orderByCompiled.params)
@@ -3883,42 +3847,41 @@ export class SQLiteCorePersistenceAdapter implements PersistenceAdapter {
       return rows
     }
 
+    // The core comparator decides every place, so a stored column whose
+    // SQLite order differs (Dates as ISO text, non-finite numbers as NULL)
+    // still reads in the order a live query uses.
     const compiledClauses = orderBy.map((clause) => ({
       evaluator: compileRowExpressionEvaluator(clause.expression),
-      compareOptions: clause.compareOptions,
+      compare: makeComparator(clause.compareOptions),
     }))
 
-    const ordered = [...rows]
-    ordered.sort((left, right) => {
-      for (const clause of compiledClauses) {
-        const leftValue = clause.evaluator(left.value)
-        const rightValue = clause.evaluator(right.value)
-
-        const comparison = compareOrderByValues(
-          leftValue,
-          rightValue,
-          clause.compareOptions,
-        )
-
-        if (comparison !== 0) {
-          return clause.compareOptions.direction === `desc`
-            ? comparison * -1
-            : comparison
+    // Rows that every clause ties come back in storage-key order (UTF-16 code
+    // units), so offset pages neither repeat nor skip a tied row. The default
+    // sort ranks the distinct storage keys without a comparator call, and one
+    // sort over the rows in their read order takes that rank as its last
+    // term: rows that SQL already returned in clause order cost about one
+    // collation call each.
+    const storageKeys = rows.map((row) => encodePersistedStorageKey(row.key))
+    const rank = new Map([...storageKeys].sort().map((key, i) => [key, i]))
+    return rows
+      .map(
+        (row, i) =>
+          [
+            row,
+            rank.get(storageKeys[i]!)!,
+            compiledClauses.map((clause) =>
+              tieValue(clause.evaluator(row.value)),
+            ),
+          ] as const,
+      )
+      .sort((a, b) => {
+        for (let i = 0; i < compiledClauses.length; i++) {
+          const cmp = compiledClauses[i]!.compare(a[2][i], b[2][i])
+          if (cmp) return cmp
         }
-      }
-
-      const leftKey = encodePersistedStorageKey(left.key)
-      const rightKey = encodePersistedStorageKey(right.key)
-      if (leftKey < rightKey) {
-        return -1
-      }
-      if (leftKey > rightKey) {
-        return 1
-      }
-      return 0
-    })
-
-    return ordered
+        return a[1] - b[1]
+      })
+      .map((entry) => entry[0])
   }
 
   private applyInMemoryPagination(
