@@ -3294,9 +3294,10 @@ type TieOrderHistory = {
 type TieOrderCut = { visible: number | null; view: number | null }
 const tieWinnerState = `tie winner decided by the replay order`
 const tieFreeState = `tie-free baseline`
+const tieOutOfOrderState = `older transaction writes after a newer one has written`
 const tieOrderCheckpoints = [
-  `after z write`,
-  `after a write`,
+  `after first write`,
+  `after second write`,
   `after z writes again`,
   `after unrelated sync`,
 ] as const
@@ -3304,8 +3305,8 @@ const tieOrderCheckpoints = [
 oracleProperty<
   TieOrderHistory,
   {
-    afterZ: number
-    allowedAfterA: Array<number>
+    afterFirst: number
+    allowedAfterSecond: Array<number>
     allowedAfterZAgain: Array<number>
   }
 >({
@@ -3313,7 +3314,7 @@ oracleProperty<
   law: {
     statement: `For every pair of pending transactions that write one row, the visible row after each write is one of their values, the later-created transaction's value when creation times differ, and an unrelated sync commit leaves the visible row and every subscriber view unchanged.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: the visible value of a row written by two pending transactions follows transaction start time, not edit time; the most recently started pending writer wins. Sorting guide, which requires a unique final term for ties.`,
-    limits: `Two pending transactions on one row, one repeated write by the first transaction, one unrelated sync write, one standalone collection and DbClient-bound collections, with the clock frozen at one instant or advanced by one millisecond. The choice between two tied transactions is not fixed by this law.`,
+    limits: `Two pending transactions on one row, either created in order or with the newer one writing before the older one first writes, one repeated write by the first transaction, one unrelated sync write, one standalone collection and DbClient-bound collections, with the clock frozen at one instant or advanced by one millisecond. The choice between two tied transactions is not fixed by this law.`,
   },
   owns: [
     `src/collection/state.ts#CollectionStateManager.trackTransaction`,
@@ -3326,13 +3327,14 @@ oracleProperty<
       claimBound: fc.boolean(),
       sameMillisecond: fc.boolean(),
       aIdFirst: fc.boolean(),
+      newerWritesFirst: fc.boolean(),
       zWritesAgain: fc.boolean(),
       seedA: fc.integer({ min: 1, max: 50 }),
       seedZ: fc.integer({ min: 101, max: 140 }),
     }),
     runs: 40,
     fixedSeeds: [20261222],
-    states: [tieWinnerState, tieFreeState],
+    states: [tieWinnerState, tieFreeState, tieOutOfOrderState],
     constructed: [
       {
         name: `a tied second write joins the same scope`,
@@ -3356,6 +3358,17 @@ oracleProperty<
         }),
       },
       {
+        name: `a newer transaction writes before the older one first writes`,
+        enters: [tieOutOfOrderState],
+        build: (base: TieOrderHistory): TieOrderHistory => ({
+          ...base,
+          claimBound: true,
+          sameMillisecond: false,
+          newerWritesFirst: true,
+          zWritesAgain: false,
+        }),
+      },
+      {
         name: `a later second write has no tie`,
         enters: [tieFreeState],
         build: (base: TieOrderHistory): TieOrderHistory => ({
@@ -3372,10 +3385,14 @@ oracleProperty<
     const tied = history.claimBound && history.sameMillisecond
     const zAgain = history.seedZ + 2
     return {
-      // The later-created write wins. A tie in creation time and scope
-      // sequence leaves the winner to the replay order.
-      afterZ: history.seedZ,
-      allowedAfterA: tied ? [history.seedA, history.seedZ] : [history.seedA],
+      // The first writer is the only pending writer at its checkpoint, so
+      // its value is visible. The later-created write wins once both have
+      // written. A tie in creation time and scope sequence leaves the winner
+      // to the replay order.
+      afterFirst: history.newerWritesFirst ? history.seedA : history.seedZ,
+      allowedAfterSecond: tied
+        ? [history.seedA, history.seedZ]
+        : [history.seedA],
       allowedAfterZAgain: tied
         ? [history.seedA, history.zWritesAgain ? zAgain : history.seedZ]
         : [history.seedA],
@@ -3452,6 +3469,9 @@ oracleProperty<
         }),
       )
     try {
+      // The older transaction z is created first. It writes at once, unless
+      // the newer transaction a writes first (`newerWritesFirst`): then z's
+      // write is the second one, and a stale pointer would flip the row back.
       const z = createTransaction({
         id: `tx-m`,
         autoCommit: false,
@@ -3460,15 +3480,19 @@ oracleProperty<
       open.push(z)
       void z.when(`settled`).catch(() => undefined)
       const zBound = boundSource(`z`)
-      z.mutate(() => {
-        zBound.update(9, (draft: { id: number; v: number }) => {
-          draft.v = 1
+      const writeZ = () =>
+        z.mutate(() => {
+          zBound.update(9, (draft: { id: number; v: number }) => {
+            draft.v = 1
+          })
+          std.update(1, (draft) => {
+            draft.v = history.seedZ
+          })
         })
-        std.update(1, (draft) => {
-          draft.v = history.seedZ
-        })
-      })
-      observe(tieOrderCheckpoints[0], cut())
+      if (!history.newerWritesFirst) {
+        writeZ()
+        observe(tieOrderCheckpoints[0], cut())
+      }
 
       if (!history.sameMillisecond)
         vi.setSystemTime(new Date(`2026-12-22T00:00:00.001Z`))
@@ -3490,10 +3514,15 @@ oracleProperty<
           draft.v = history.seedA
         })
       })
+      if (history.newerWritesFirst) {
+        observe(tieOrderCheckpoints[0], cut())
+        writeZ()
+      }
       observe(
         `reach`,
         a.compareCreatedAt(z) === 0 ? tieWinnerState : tieFreeState,
       )
+      if (history.newerWritesFirst) observe(`reach`, tieOutOfOrderState)
       observe(tieOrderCheckpoints[1], cut())
 
       if (history.zWritesAgain) {
@@ -3520,10 +3549,9 @@ oracleProperty<
       observations.find(({ checkpoint }) => checkpoint === name)?.value as
         | TieOrderCut
         | undefined
-    const [afterZ, afterA, afterZAgain, afterSync] = tieOrderCheckpoints.map(
-      cutAt,
-    )
-    if (!afterZ || !afterA || !afterZAgain || !afterSync)
+    const [afterFirst, afterSecond, afterZAgain, afterSync] =
+      tieOrderCheckpoints.map(cutAt)
+    if (!afterFirst || !afterSecond || !afterZAgain || !afterSync)
       return violation(`result.state`, `missing tie-order checkpoint`, `tie order`)
     for (const [name, observed] of tieOrderCheckpoints.map(
       (name) => [name, cutAt(name)!] as const,
@@ -3535,16 +3563,16 @@ oracleProperty<
           `tie order`,
         )
     }
-    if (afterZ.visible !== expected.afterZ)
+    if (afterFirst.visible !== expected.afterFirst)
       return violation(
         tieOrderCheckpoints[0],
-        `visible row ${afterZ.visible}, expected ${expected.afterZ}`,
+        `visible row ${afterFirst.visible}, expected ${expected.afterFirst}`,
         `tie order`,
       )
-    if (!expected.allowedAfterA.includes(afterA.visible as number))
+    if (!expected.allowedAfterSecond.includes(afterSecond.visible as number))
       return violation(
         tieOrderCheckpoints[1],
-        `visible row ${afterA.visible} is not a value of a pending writer`,
+        `visible row ${afterSecond.visible} is not a value of a pending writer`,
         `tie order`,
       )
     if (!expected.allowedAfterZAgain.includes(afterZAgain.visible as number))
