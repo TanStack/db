@@ -547,3 +547,29 @@ reviewed head; all owned production inputs remain unchanged:
 222244117ed1711c582c8fb019476ffedc81a63a56431c61150462c250d79a8e  scripts/package-checks/esm-artifact-oracle.test.js
 d8ff54b6d608419c2b9978ad4edf0bb4b10616a7065ec970bc3b10099521c3d6  scripts/package-checks/package-test-receipt-oracle.test.js
 ```
+
+## Release-range follow-up
+
+CodeRabbit architecture review `6486939275` covered
+`62b479fefccc8b167ba7eafd1029439129eba8e3`. It identified a real migration
+hazard: an older adapter's CommonJS build can accept the new core's peer range
+and fail when it requires that core. The reviewed major changeset does not
+exclude this combination during the RC window.
+
+`CONTRIBUTING.md`'s Changesets policy explicitly advances a candidate for either
+a minor or major change; stable packages keep ordinary semver. A read-only
+Changesets plan passed through the actual `versionForRcRelease` function yields
+core `1.0.0-rc.2`, Query Collection `2.0.0` and Offline Transactions `2.0.0`.
+Both older adapter manifests' `^1.0.0-rc.0` peers accept that core according to
+semver. A scratch CommonJS adapter using the exact current core export map
+fails with `ERR_PACKAGE_PATH_NOT_EXPORTED`. This is a loader/range probe, not
+an installation of an older published adapter.
+
+The adopted RC version policy and the requested CJS retirement permit this
+breaking candidate. A new core major line or continued CJS compatibility would
+change those decisions. They are not introduced here. The installation guide
+and changeset now require a coordinated package upgrade, or pinning the previous
+compatible dependency set while keeping older CommonJS builds. Dependency
+resolution alone does not enforce that migration. This records an accepted
+release-design consequence, not a new compatibility guarantee or a repaired
+runtime defect. The executable inputs and validated reports above are unchanged.

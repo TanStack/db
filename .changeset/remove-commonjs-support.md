@@ -27,4 +27,6 @@
 
 Ship ECMAScript modules only and remove CommonJS builds and runtime `require` exports. Use `import` or dynamic `import()` to load TanStack DB packages.
 
+Upgrade core, framework bindings, and Collection adapters together. Older adapter CommonJS builds can accept the new core's prerelease peer range but fail to load it; pin a compatible older dependency set if those builds must remain.
+
 `@tanstack/db` now uses its declared `@tanstack/pacer-lite` dependency instead of an inlined copy.

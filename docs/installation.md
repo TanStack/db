@@ -7,6 +7,8 @@ Each supported framework comes with its own package. Each framework package re-e
 
 All TanStack DB packages are ESM-only. Use `import` to load them. For direct Node.js use from a CommonJS application, load `@tanstack/db` with dynamic `import()` instead of `require()`.
 
+Upgrade core, framework bindings, and Collection adapters together when moving from a CommonJS-capable release. Older adapter CommonJS builds can accept the new core's prerelease peer range and then fail when they require it. If you need to retain those builds, pin a compatible older core and keep that dependency set locked.
+
 ## React
 
 ```sh
