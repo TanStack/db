@@ -485,3 +485,65 @@ rejects omitted/duplicate files, ordinary-file failures, exclusions, skips,
 nondeterminism and incomplete typechecks. The second report's artifact
 comparison rejects JavaScript require exports and CJS JavaScript, declaration
 and directory output; its clean ESM constructions pass.
+
+## CodeRabbit receiving-fixture follow-up
+
+CodeRabbit review `6486599848` covered
+`4babb820db8a7e0c00f7fd19b9e7eee83ec317cb`. Both controlled command fixtures
+included `/usr/bin` and `/bin` in their child `PATH`. A host installation of
+pnpm there could defeat the missing-tool histories. A focused probe placed a
+harmless pnpm sentinel in a relocated host search directory: both real commands
+selected it and exited 17. Searching only the fixture directory instead gave
+ENOENT and status 1. This is command-selection evidence, not an installation
+into the host's system directories or product RED evidence.
+
+Both production drivers now search only their controlled binary directory.
+The artifact fixture supplies Node, tar and gzip explicitly. Its first isolated
+Linux run omitted gzip, which tar requires, and failed 46 of 76 artifact
+registrations in provisional report `8ee1a06b3a53`. A direct tar probe confirmed
+the missing gzip error. That setup failure is excluded from product evidence.
+No production code, model, law, history, calibration or run budget changed.
+
+- **Law:** reuse the complete-receipt and ESM-distribution laws, with the
+  existing controlled-tool premise. The change repairs that premise.
+- **Reach:** the final normal run enters `tool missing` and `missing packer`
+  in five constructed histories per fixed and fresh random campaign. Each
+  existing construction still reaches its required state.
+- **Before:** the ambient-tool probe above distinguishes command selection.
+  There is no new product RED claim because production is unchanged.
+- **GREEN:** `node scripts/check-package-checks.mjs` passes all 76 artifact
+  and 77 receipt registrations in normal report `07dfe9e48cfa`, after its
+  explicit strict checked-JavaScript compilation. Lint, formatting and the
+  unit-test ratchet pass.
+- **Mutant:** full gap report `d0b3f07746ef`, seed 20261223, kills all 113
+  automatic mutants with zero gaps, exclusions or nondeterminism. All 113
+  stable keys killed in `e0d557440956` remain killed, with no removed or new
+  keys. No timeout supplies a kill; evidence reuse is zero.
+- **Limits:** these remain POSIX controlled-tool receivers. The probe relocated
+  the host search directory instead of modifying `/usr/bin`. The distribution
+  policy checks runtime JavaScript require conditions, `cjs/` directories and
+  `.cjs`/`.cts` files; it does not classify arbitrary `.js` contents. The
+  coverage map now states those exact forms.
+
+The installation guidance also now distinguishes the Svelte toolchain from
+direct Node access. Dynamically importing the actual Svelte package in a
+scratch Node consumer gives `ERR_PACKAGE_PATH_NOT_EXPORTED`, because its runtime
+export uses the `svelte` condition. Direct Node guidance names `@tanstack/db`.
+No package export or product promise changed.
+
+The prior ORC-001–016 audit continues to apply to the unchanged laws, models,
+histories and checks. This follow-up repairs the controlled-tool premise
+(ORC-005/014) and repeats generated reach and sensitivity evidence
+(ORC-006/007/015). Cleanup remains in each production driver's `finally`
+(ORC-010); no model state or second formulation was introduced
+(ORC-008/011). The earlier design-grammar analysis remains applicable to the
+unchanged models and histories. The four follow-up items
+(three review findings and the discovered gzip dependency) are resolved.
+
+The following digests identify the executable follow-up inputs on top of the
+reviewed head; all owned production inputs remain unchanged:
+
+```text
+222244117ed1711c582c8fb019476ffedc81a63a56431c61150462c250d79a8e  scripts/package-checks/esm-artifact-oracle.test.js
+d8ff54b6d608419c2b9978ad4edf0bb4b10616a7065ec970bc3b10099521c3d6  scripts/package-checks/package-test-receipt-oracle.test.js
+```

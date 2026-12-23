@@ -123,6 +123,7 @@ function runArtifact(history, observe) {
   mkdirSync(scratch)
   symlinkSync(process.execPath, join(bin, 'node'))
   symlinkSync('/usr/bin/tar', join(bin, 'tar'))
+  symlinkSync('/usr/bin/gzip', join(bin, 'gzip'))
   /** @param {string} file @param {string} text */
   const write = (file, text) => {
     const path = join(directory, file)
@@ -236,7 +237,8 @@ else fs.copyFileSync(process.env.ARTIFACT_ARCHIVE, process.argv[process.argv.ind
         timeout: 30000,
         env: {
           ...process.env,
-          PATH: bin + ':/usr/bin:/bin',
+          // Supply tar's gzip helper too; pnpm exists only when authored.
+          PATH: bin,
           TMPDIR: scratch,
           TMP: scratch,
           TEMP: scratch,

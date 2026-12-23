@@ -7142,8 +7142,10 @@ the validation boundary. `package-test-receipt-oracle.test.js` owns
 `scripts/check-indexed-db-package.mjs` and `scripts/run-oracle-checks.mjs`:
 only complete, clean gap receipts and required typechecks permit success.
 `esm-artifact-oracle.test.js` owns `scripts/check-built-package.mjs`: packed
-JavaScript distributions reject runtime require exports and CommonJS output,
-while JSON assets remain legal. Its controlled packer delivers real tar bytes
+JavaScript distributions reject runtime JavaScript require exports, `cjs/`
+directories, and `.cjs`/`.cts` output, while JSON assets remain legal. These
+checks inspect paths and export metadata; they do not classify arbitrary `.js`
+contents. Its controlled packer delivers real tar bytes
 to the actual checker and real publint/ATTW tools. Generated histories cross
 array/nested exports, blocked paths, a missing export map, invalid module fields
 and declarations, tool failures/signals/launch errors, input preservation and

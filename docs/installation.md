@@ -5,7 +5,7 @@ id: installation
 
 Each supported framework comes with its own package. Each framework package re-exports everything from the core `@tanstack/db` package.
 
-All TanStack DB packages are ESM-only. Use `import` to load them. In a CommonJS application, use dynamic `import()` instead of `require()`.
+All TanStack DB packages are ESM-only. Use `import` to load them. For direct Node.js use from a CommonJS application, load `@tanstack/db` with dynamic `import()` instead of `require()`.
 
 ## React
 
@@ -34,6 +34,8 @@ npm install @tanstack/solid-db
 ```sh
 npm install @tanstack/svelte-db
 ```
+
+The Svelte package requires a Svelte-aware toolchain. Dynamic `import()` alone does not make it loadable directly in Node.js; use `@tanstack/db` for direct Node.js access.
 
 ## Vue
 

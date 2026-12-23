@@ -30,7 +30,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import fc from 'fast-check'
@@ -225,8 +225,8 @@ process.exit(delivered.status)
       timeout: 10000,
       env: {
         ...process.env,
-        PATH:
-          join(directory, 'bin') + delimiter + '/usr/bin' + delimiter + '/bin',
+        // The missing-tool history must not discover a host pnpm installation.
+        PATH: join(directory, 'bin'),
         PACKAGE_RECEIPT_INPUT: JSON.stringify(receiptOf(history)),
         PACKAGE_RECEIPT_MARKER: marker,
       },
