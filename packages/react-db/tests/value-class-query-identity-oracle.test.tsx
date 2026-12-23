@@ -1,5 +1,13 @@
 /**
- * # Does useLiveQuery keep one live query for equal value-class captures?
+ * This oracle owns the Collection and rows that `useLiveQuery` returns after a
+ * rerender whose query or `queryKey` captures a fresh instance of a class with
+ * `toJSON()`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row }).where(({ row }) => eq(row.ref, new RecordId(`a`)))) // → the same Collection on each rerender
+ * // The next render captures new RecordId(`b`):
+ * useLiveQuery((q) => q.from({ row }).where(({ row }) => eq(row.ref, new RecordId(`b`)))) // → a new Collection with the rows of `b`
+ * ```
  *
  * Law and source: a class instance that defines `toJSON()` and is not a
  * built-in value is a value. Query identity, `eq` and range predicates read
