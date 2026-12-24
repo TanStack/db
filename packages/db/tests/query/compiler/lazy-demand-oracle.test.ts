@@ -327,7 +327,7 @@ describe(`compiled lazy demand oracle`, () => {
     id: `lazy-demand.compiled-presence`,
     law: {
       statement: `Public compileQuery setDemand callbacks observe the exact active non-null join keys across single- and multi-delta batches even when the callback mutates its received Set.`,
-      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md "Demand plane" (the current demanded parameter set of active buckets) and "Identity" (a tuple with a nullish component contributes no keyed lazy demand).`,
       limits: `Single-column left/right equi-joins with up to 4 active rows and string keys a/b/c or null. No undefined, numeric, Date or other key classes, or SubsetDemandController network scheduling.`,
     },
     owns: [`src/query/compiler/joins.ts`],
@@ -1444,7 +1444,7 @@ describe(`compiled lazy demand oracle`, () => {
     id: `lazy-demand.eager-delta-work`,
     law: {
       statement: `For every eager left join (live-query or Effect, preloaded or post-subscribe), mutating k rows' join keys requests only the newly demanded keys, non-key updates and removal-only deletes trigger zero joined snapshot reads, and compound joins with value-equal distinct Date keys coalesce same-batch secondary updates and retain demand while any equal key remains active.`,
-      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work) and Identity (equality tokens), approved by maintainer (2026-12-14).`,
+      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 10 (Initial demand: lazy-demand growth loads only uncovered keys) for the requested-keys sentence, Law 12 (Work) for the zero-read sentence, and Identity (equality tokens), approved by maintainer (2026-12-14).`,
       limits: `Eager collections of 30..60 rows with BTreeIndex on the joined key, single-column 1:1 author join with limit(10), and a compound Date+tag left join; does not cover on-demand network scheduling.`,
     },
     owns: [
