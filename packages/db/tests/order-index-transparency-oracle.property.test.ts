@@ -4,8 +4,10 @@
  * An ordered `currentStateAsChanges` read takes its keys from an orderBy index
  * when one exists, and from a sort of the live rows when none does. The two
  * routes must return the same keys. This oracle owns that promise for a
- * single-column numeric orderBy with a BTree ascending index or a ReverseIndex
- * descending index. It is checked on the keys that
+ * single-column numeric orderBy over a BTree index in either physical
+ * direction, read in either direction. A read whose direction differs from
+ * the index's physical direction is served by a ReverseIndex; a read that
+ * matches it walks the BTree natively. It is checked on the keys that
  * `collection.currentStateAsChanges({ where, orderBy, limit })` returns.
  *
  * ```ts
@@ -20,8 +22,8 @@
  * them. No limit returns all rows. A limit is a PostgreSQL window count
  * (the `snapshot-limit-window-count` changeset): a fraction rounds to the
  * nearest integer with halves away from zero, and a limit that rounds below
- * zero, `NaN` or an infinity throws `RangeError` before any row is read, on
- * both routes.
+ * zero, `NaN`, an infinity, or 2^63 or more throws `RangeError` before any
+ * row is read, on both routes.
  *
  * Each history builds two collections with the same rows and the same group
  * index. Only one has the orderBy index. The driver reads both, and the check
@@ -43,6 +45,8 @@ const keyOf = (row: Row) => `r${row.priority}`
 type Transparency = {
   rows: Array<Row>
   direction: `asc` | `desc`
+  /** The physical direction of the BTree index on `priority`. */
+  indexDirection: `asc` | `desc`
   whereGroup: `x` | null
   limit: number | undefined
 }
@@ -53,11 +57,13 @@ type Read = Array<string | number> | { threw: string }
 type Reads = {
   indexed: Read
   unindexed: Read
+  /** Row reads each route served during the read, after the setup. */
+  rowReads: { indexed: number; unindexed: number }
 }
 
 const limitArb = fc.oneof(
   fc.constant(undefined),
-  fc.constantFrom(Number.NaN, -1, Number.POSITIVE_INFINITY),
+  fc.constantFrom(Number.NaN, -1, Number.POSITIVE_INFINITY, 2 ** 63),
   fc.constantFrom(0, 0.4, 1.5, 2.5, 3.49),
   fc.integer({ min: 1, max: 8 }),
 )
@@ -73,6 +79,7 @@ const rowsArb: fc.Arbitrary<Array<Row>> = fc.uniqueArray(
 const transparencyArb: fc.Arbitrary<Transparency> = fc.record({
   rows: rowsArb,
   direction: fc.constantFrom(`asc` as const, `desc` as const),
+  indexDirection: fc.constantFrom(`asc` as const, `desc` as const),
   whereGroup: fc.constantFrom(null, `x` as const),
   limit: limitArb,
 })
@@ -82,16 +89,17 @@ const fixedRows: Array<Row> = Array.from({ length: 12 }, (_, i) => ({
   group: i % 3 === 0 ? (`x` as const) : (`y` as const),
 }))
 
-// The model's own window count: halves round away from zero, and a count that
-// is not a finite number at or above -0.5 is refused.
+// The model's own window count: halves round away from zero. A limit that is
+// not finite, that rounds below zero, or that rounds to 2^63 or more is refused.
 const takePrefix = <K>(
   keys: Array<K>,
   limit: number | undefined,
 ): Array<K> | { threw: string } => {
   if (limit === undefined) return keys
-  if (!(Number.isFinite(limit) && limit > -0.5)) return { threw: `RangeError` }
-  const count = limit < 0 ? 0 : Math.floor(limit + 0.5)
-  return keys.slice(0, count)
+  if (!Number.isFinite(limit) || limit <= -0.5) return { threw: `RangeError` }
+  const rounded = limit < 0 ? Math.ceil(limit - 0.5) : Math.floor(limit + 0.5)
+  if (rounded >= 2 ** 63) return { threw: `RangeError` }
+  return keys.slice(0, Math.max(rounded, 0))
 }
 
 function build(id: string, history: Transparency, indexed: boolean) {
@@ -107,7 +115,7 @@ function build(id: string, history: Transparency, indexed: boolean) {
   options.utils.commit()
   collection.createIndex((row) => row.group, { indexType: BTreeIndex })
   if (indexed) {
-    if (history.direction === `asc`) {
+    if (history.indexDirection === `asc`) {
       collection.createIndex((row) => row.priority, {
         indexType: BTreeIndex,
       })
@@ -121,10 +129,37 @@ function build(id: string, history: Transparency, indexed: boolean) {
   return collection
 }
 
+/** Counts the row reads that a collection serves from this call on. */
+function countRowReads(collection: ReturnType<typeof build>): () => number {
+  let reads = 0
+  const get = collection.get.bind(collection)
+  collection.get = (key) => {
+    reads++
+    return get(key)
+  }
+  const entries = collection.entries.bind(collection)
+  collection.entries = () => {
+    reads++
+    return entries()
+  }
+  const values = collection.values.bind(collection)
+  collection.values = () => {
+    reads++
+    return values()
+  }
+  const has = collection.has.bind(collection)
+  collection.has = (key) => {
+    reads++
+    return has(key)
+  }
+  return () => reads
+}
+
 function readKeys(
   collection: ReturnType<typeof build>,
   history: Transparency,
-): Read {
+): { read: Read; rowReads: number } {
+  const rowReads = countRowReads(collection)
   const where: BasicExpression<boolean> | undefined =
     history.whereGroup === null
       ? undefined
@@ -146,20 +181,30 @@ function readKeys(
       ...(history.limit === undefined ? {} : { limit: history.limit }),
     })
   } catch (error) {
-    return { threw: error instanceof Error ? error.name : String(error) }
+    return {
+      read: { threw: error instanceof Error ? error.name : String(error) },
+      rowReads: rowReads(),
+    }
   }
-  return changes === undefined ? [] : changes.map((change) => change.key)
+  return {
+    read: changes === undefined ? [] : changes.map((change) => change.key),
+    rowReads: rowReads(),
+  }
 }
 
 describe(`Ordering index transparency oracle`, () => {
   oracleProperty<Transparency, { keys: Read }>({
     id: `order-index.transparency`,
     law: {
-      statement: `For every ordered currentStateAsChanges read on a collection with a BTree ascending or ReverseIndex descending orderBy index, the returned keys equal the keys the same read returns without that index: the first limit live rows matching the where clause in the requested direction, where the limit is a window count: a fraction rounds with halves away from zero, no limit returns every row, and a limit that rounds below zero, NaN or an infinity throws RangeError on both routes.`,
-      authority: `Index transparency for ordered reads: cursor.selective-ordered-snapshot (cursor-oracle.property.test.ts) states that an index preserves ordered-read results. The limit rule is the window count of currentStateAsChanges (changeset snapshot-limit-window-count, #2571).`,
-      limits: `Single numeric orderBy with nulls first, 1..40 rows with distinct priorities in -30..30, an optional eq filter on group, and limits undefined, NaN, -1, Infinity, 0, 0.4, 1.5, 2.5, 3.49 or 1..8. Tie order is outside this law. Index use is not probed; the reach states rely on the public path taking the indexed route for these shapes.`,
+      statement: `For every ordered currentStateAsChanges read on a collection with a BTree orderBy index in either physical direction, the returned keys equal the keys the same read returns without that index: the first limit live rows matching the where clause in the requested direction, where the limit is a window count: a fraction rounds with halves away from zero, no limit returns every row, and a limit that rounds below zero, NaN, an infinity, or 2^63 or more throws RangeError before any row is read, on both routes.`,
+      authority: `Index transparency for ordered reads: cursor.selective-ordered-snapshot (cursor-oracle.property.test.ts) states that an index preserves ordered-read results. The limit rule is the window count of currentStateAsChanges (changeset snapshot-limit-window-count, #2571) as documented on CurrentStateAsChangesOptions.limit in packages/db/src/types.ts, which names 2^63 as a rejected count.`,
+      limits: `Single numeric orderBy with nulls first, 1..40 rows with distinct priorities in -30..30, an optional eq filter on group, a BTree index in either physical direction (a read against the other direction is served by a ReverseIndex), and limits undefined, NaN, -1, Infinity, 2^63, 0, 0.4, 1.5, 2.5, 3.49 or 1..8. Tie order is outside this law. Index use is not probed; the reach states rely on the public path taking the route the plan names for these shapes, checked by the mutant on findIndexForField.`,
     },
-    owns: [`src/collection/change-events.ts`, `src/indexes/btree-index.ts`],
+    owns: [
+      `src/collection/change-events.ts`,
+      `src/indexes/btree-index.ts`,
+      `src/utils/index-optimization.ts#findIndexForField`,
+    ],
     histories: {
       arbitrary: transparencyArb,
       runs: 40,
@@ -170,6 +215,8 @@ describe(`Ordering index transparency oracle`, () => {
         `indexed fractional limit`,
         `indexed filtered limit`,
         `indexed descending limit`,
+        `reverse index descending limit`,
+        `window count at 2^63`,
       ],
       constructed: [
         {
@@ -179,6 +226,7 @@ describe(`Ordering index transparency oracle`, () => {
             ...base,
             rows: fixedRows,
             direction: `asc`,
+            indexDirection: `asc`,
             whereGroup: null,
             limit: Number.NaN,
           }),
@@ -190,6 +238,7 @@ describe(`Ordering index transparency oracle`, () => {
             ...base,
             rows: fixedRows,
             direction: `asc`,
+            indexDirection: `asc`,
             whereGroup: null,
             limit: 0,
           }),
@@ -201,6 +250,7 @@ describe(`Ordering index transparency oracle`, () => {
             ...base,
             rows: fixedRows,
             direction: `asc`,
+            indexDirection: `asc`,
             whereGroup: null,
             limit: 2.5,
           }),
@@ -212,6 +262,7 @@ describe(`Ordering index transparency oracle`, () => {
             ...base,
             rows: fixedRows,
             direction: `asc`,
+            indexDirection: `asc`,
             whereGroup: `x`,
             limit: 2,
           }),
@@ -223,8 +274,33 @@ describe(`Ordering index transparency oracle`, () => {
             ...base,
             rows: fixedRows,
             direction: `desc`,
+            indexDirection: `desc`,
             whereGroup: null,
             limit: 3,
+          }),
+        },
+        {
+          name: `reverse index descending limit`,
+          enters: [`reverse index descending limit`],
+          build: (base): Transparency => ({
+            ...base,
+            rows: fixedRows,
+            direction: `desc`,
+            indexDirection: `asc`,
+            whereGroup: null,
+            limit: 3,
+          }),
+        },
+        {
+          name: `window count at 2^63`,
+          enters: [`window count at 2^63`],
+          build: (base): Transparency => ({
+            ...base,
+            rows: fixedRows,
+            direction: `asc`,
+            indexDirection: `asc`,
+            whereGroup: null,
+            limit: 2 ** 63,
           }),
         },
       ],
@@ -248,8 +324,11 @@ describe(`Ordering index transparency oracle`, () => {
       if (history.limit === 2.5) observe(`reach`, `indexed fractional limit`)
       if (history.whereGroup !== null && history.limit === 2)
         observe(`reach`, `indexed filtered limit`)
-      if (history.direction === `desc`)
+      if (history.direction === `desc` && history.indexDirection === `desc`)
         observe(`reach`, `indexed descending limit`)
+      if (history.direction === `desc` && history.indexDirection === `asc`)
+        observe(`reach`, `reverse index descending limit`)
+      if (history.limit === 2 ** 63) observe(`reach`, `window count at 2^63`)
       const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`
       const indexed = readKeys(
         build(`transparency-indexed-${token}`, history, true),
@@ -259,7 +338,11 @@ describe(`Ordering index transparency oracle`, () => {
         build(`transparency-scan-${token}`, history, false),
         history,
       )
-      observe(`result`, { indexed, unindexed } satisfies Reads)
+      observe(`result`, {
+        indexed: indexed.read,
+        unindexed: unindexed.read,
+        rowReads: { indexed: indexed.rowReads, unindexed: unindexed.rowReads },
+      } satisfies Reads)
     },
     check: (_history, trace, expected) => {
       const entry = trace.find((item) => item.checkpoint === `result`)
@@ -280,6 +363,16 @@ describe(`Ordering index transparency oracle`, () => {
           `unindexed ordered read`,
         )
       }
+      if (
+        !Array.isArray(expected.keys) &&
+        (actual.rowReads.indexed !== 0 || actual.rowReads.unindexed !== 0)
+      ) {
+        return violation(
+          `result.rowReads`,
+          `expected no row read before RangeError, indexed route read ${actual.rowReads.indexed} rows and unindexed route read ${actual.rowReads.unindexed}`,
+          `invalid limit reads no row`,
+        )
+      }
       return pass
     },
     calibrations: [
@@ -293,6 +386,23 @@ describe(`Ordering index transparency oracle`, () => {
               ? {
                   ...entry,
                   value: { ...(entry.value as Reads), indexed: [`r-4`] },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an invalid-limit read that reads a row before throwing`,
+        history: { constructed: `indexed NaN limit` },
+        law: `invalid limit reads no row`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as Reads),
+                    rowReads: { indexed: 1, unindexed: 0 },
+                  },
                 }
               : entry,
           ),
