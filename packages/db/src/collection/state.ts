@@ -1429,7 +1429,8 @@ export class CollectionStateManager<
           for (const transaction of this.transactions.values()) {
             if (
               transaction.state === `completed` ||
-              transaction.state === `failed`
+              transaction.state === `failed` ||
+              this.discardedTransactions.has(transaction)
             )
               continue
             for (const mutation of transaction.mutations)

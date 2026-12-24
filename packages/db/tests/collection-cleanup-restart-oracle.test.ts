@@ -1321,14 +1321,19 @@ describe(`Collection cleanup admission oracle`, () => {
    * (docs/guides/error-handling.md, cleanup section). Explicit cleanup clears rows
    * even while a handler persists (docs/guides/mutations.md). A transaction that
    * cleanup discarded still sits in the Collection's transaction map, so a later
-   * truncating sync must not let its mutations keep a key local. The history
-   * reaches that path: after the fresh start, a local write on the key completes,
-   * and then a truncating sync prunes the attribution of keys with no live write.
+   * truncating sync must not let its mutations keep a key local. Two paths reach
+   * that map: a discarded insert that is still pending, and one whose handler is
+   * still persisting. In the persisting path, a truncate listener rolls back the
+   * fresh write while the discarded persisting insert is still held.
    * The statement is docs-settled, not a maintainer decision; the maintainer may
    * veto it in review.
    */
-  type DiscardedAttributionHistory = { sourceValue: number }
+  type DiscardedAttributionHistory = {
+    sourceValue: number
+    persistingDiscarded: boolean
+  }
   const discardedAttributionState = `source write after a discarded insert, a fresh start, and a truncating commit`
+  const persistingAttributionState = `source write after a persisting discarded insert, a rolled-back fresh write, and a truncating commit`
 
   oracleProperty<
     DiscardedAttributionHistory,
@@ -1341,23 +1346,39 @@ describe(`Collection cleanup admission oracle`, () => {
     law: {
       statement: `After cleanup, a fresh start publishes a source write as a new Collection would: $origin remote, even for a key whose optimistic insert was discarded.`,
       authority: `Docs-settled (maintainer veto in PR review): docs/guides/error-handling.md, cleanup section: "Cleanup discards all of its state, so the next preload() or subscriber starts it fresh, as a new Collection would"; docs/guides/mutations.md: "Explicit cleanup() still clears rows even while a handler persists".`,
-      limits: `One key, one optimistic insert discarded by cleanup, a fresh start by preload(), one completed local write on the same key, one truncating sync with one source insert. Subscribers instead of preload, and writes that fail, are not covered.`,
+      limits: `One key. A discarded insert that is either still pending or still persisting, one fresh start by preload(), one fresh write on the same key that either completes or a truncate listener rolls back, and one truncating sync with one source insert. Subscribers instead of preload, and failed writes, are not covered.`,
     },
     owns: [
       `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
     ],
     histories: {
-      arbitrary: fc.record({ sourceValue: fc.integer({ min: 1, max: 50 }) }),
+      arbitrary: fc.record({
+        sourceValue: fc.integer({ min: 1, max: 50 }),
+        persistingDiscarded: fc.boolean(),
+      }),
       runs: 25,
       fixedSeeds: [20261224],
-      states: [discardedAttributionState],
+      states: [discardedAttributionState, persistingAttributionState],
       constructed: [
         {
           name: `a source write after a discarded insert, a fresh start, and a truncating commit`,
           enters: [discardedAttributionState],
           build: (
             base: DiscardedAttributionHistory,
-          ): DiscardedAttributionHistory => base,
+          ): DiscardedAttributionHistory => ({
+            ...base,
+            persistingDiscarded: false,
+          }),
+        },
+        {
+          name: `a source write after a persisting discarded insert, a rolled-back fresh write, and a truncating commit`,
+          enters: [persistingAttributionState],
+          build: (
+            base: DiscardedAttributionHistory,
+          ): DiscardedAttributionHistory => ({
+            ...base,
+            persistingDiscarded: true,
+          }),
         },
       ],
     },
@@ -1376,7 +1397,7 @@ describe(`Collection cleanup admission oracle`, () => {
       let markReady!: () => void
       let truncate!: () => void
       const col = createCollection<{ id: number; v: number }, number>({
-        id: `cleanup-discarded-attribution-${history.sourceValue}`,
+        id: `cleanup-discarded-attribution-${history.sourceValue}-${history.persistingDiscarded}`,
         getKey: (row) => row.id,
         startSync: true,
         autoIndex: `off`,
@@ -1400,6 +1421,10 @@ describe(`Collection cleanup admission oracle`, () => {
         v: number | null
         origin: unknown
       }> = []
+      let truncateEvents = 0
+      col.on(`truncate`, () => {
+        truncateEvents++
+      })
       const sub = col.subscribeChanges((changes) => {
         for (const change of changes) {
           if (change.key !== 201) continue
@@ -1410,27 +1435,39 @@ describe(`Collection cleanup admission oracle`, () => {
           })
         }
       })
+      // A held handler keeps the discarded insert persisting, so cleanup leaves
+      // it in the transaction map while its handler is still running.
+      const held = createDeferred<void>()
       const discarded = createTransaction({
         autoCommit: false,
-        mutationFn: async () => {},
+        mutationFn: async () => {
+          await held.promise
+        },
       })
       void discarded.when(`settled`).catch(() => undefined)
       discarded.mutate(() => {
         col.insert({ id: 201, v: 10 })
       })
-      const local = createTransaction({
+      const fresh = createTransaction({
         autoCommit: false,
         mutationFn: async () => {},
       })
-      void local.when(`settled`).catch(() => undefined)
+      void fresh.when(`settled`).catch(() => undefined)
+      let persisting: Promise<unknown> | undefined
       try {
+        if (history.persistingDiscarded) persisting = discarded.commit()
+        void persisting?.catch(() => undefined)
         await col.cleanup()
         const ready = col.preload()
         await flushPromises()
-        local.mutate(() => {
+        if (history.persistingDiscarded)
+          col.on(`truncate`, () => {
+            if (fresh.state === `pending`) fresh.rollback()
+          })
+        fresh.mutate(() => {
           col.insert({ id: 201, v: 20 })
         })
-        await local.commit()
+        if (!history.persistingDiscarded) await fresh.commit()
         published.length = 0
         begin()
         truncate()
@@ -1438,13 +1475,23 @@ describe(`Collection cleanup admission oracle`, () => {
         commit()
         markReady()
         await ready
-        observe(`reach`, discardedAttributionState)
+        if (truncateEvents > 0)
+          observe(
+            `reach`,
+            history.persistingDiscarded
+              ? persistingAttributionState
+              : discardedAttributionState,
+          )
         observe(`visible origin for key 201`, col.get(201)?.$origin)
-        observe(`published for key 201`, published.slice())
+        // The truncate listener's rollback publishes a delete for the fresh write
+        // during the same commit. The source insert is the last event.
+        observe(`published for key 201`, published.slice(-1))
       } finally {
+        held.resolve()
         sub.unsubscribe()
-        for (const tx of [discarded, local])
+        for (const tx of [discarded, fresh])
           if (tx.state === `pending`) tx.rollback()
+        await persisting?.catch(() => undefined)
         await col.cleanup().catch(() => undefined)
       }
     },
@@ -1475,6 +1522,31 @@ describe(`Collection cleanup admission oracle`, () => {
         name: `rejects a fresh-start source write published as local after a discarded insert`,
         history: {
           constructed: `a source write after a discarded insert, a fresh start, and a truncating commit`,
+        },
+        law: `cleanup discarded attribution`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `published for key 201`
+              ? {
+                  ...entry,
+                  value: (
+                    entry.value as Array<{
+                      type: string
+                      v: number | null
+                      origin: unknown
+                    }>
+                  ).map((event) => ({
+                    ...event,
+                    origin: `local`,
+                  })),
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a persisting discarded insert whose source write is published as local`,
+        history: {
+          constructed: `a source write after a persisting discarded insert, a rolled-back fresh write, and a truncating commit`,
         },
         law: `cleanup discarded attribution`,
         corrupt: (trace) =>
