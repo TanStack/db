@@ -39,8 +39,8 @@ export type DemandUpdate = {
  * Keeps lazy subset requests aligned with the current relation of demanded
  * keys. For on-demand sources, growth loads only new keys and churn replaces
  * fragmented coverage after the replacement applies, keeping prior coverage
- * live in the meantime, except that a segment holding a removed key releases
- * at once (ARCHITECTURE, "Demand grouping and ownership"). For eager
+ * live in the meantime. While the query is in error, a segment holding a removed
+ * key releases at once (ARCHITECTURE, "Demand grouping and ownership"). For eager
  * non-deferred sources (all rows local), newly added keys are snapshotted
  * directly without retaining segment churn.
  */
@@ -94,6 +94,7 @@ export class SubsetDemandController {
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
     delta?: LazyDemandDelta,
+    releaseRemoved = false,
   ): DemandUpdate {
     const previous = this.states.get(plan.id)
     const unchangedByRef =
@@ -169,19 +170,33 @@ export class SubsetDemandController {
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
-    // A removed key releases its demand at once: a segment that still holds
-    // it goes now, and its other keys are requested again.
     const removedKeys = previous
       ? [...previous.keys.keys()].filter((key) => !nextKeys.has(key))
       : []
-    // A kept segment's keys are all previous keys, so it still intersects
-    // `nextKeys` unless it holds a removed key: that one test is enough.
+    // While the query is in error, a removed key releases its demand at once:
+    // a segment that still holds it goes now, and its other keys are requested
+    // again, so a restart does not acquire it (maintainer decision,
+    // 2026-12-23). Otherwise a segment that still intersects the demand keeps
+    // its acquisition (ARCHITECTURE, lazy-demand contraction).
     const segments = (previous?.segments ?? []).filter(
       (segment) =>
         segment.state !== `failed` &&
+        intersects(segment.keys, nextKeys) &&
         (!segment.replaces || equalKeySets(segment.keys, nextKeys)) &&
-        !removedKeys.some((key) => segment.keys.has(key)),
+        !(releaseRemoved && removedKeys.some((key) => segment.keys.has(key))),
     )
+    // A kept segment that holds a removed key keeps its acquisition; its logical
+    // request narrows to the current keys, so a replay or reload loads only them.
+    for (const segment of segments) {
+      if (!removedKeys.some((key) => segment.keys.has(key))) continue
+      const kept = new Map(
+        [...segment.keys].filter(([key]) => nextKeys.has(key)),
+      )
+      const where = inArray(new PropRef(plan.path), [...kept.values()])
+      subscription.narrowSnapshot(segment.where, where)
+      segment.keys = kept
+      segment.where = where
+    }
     const retired = (previous?.segments ?? []).filter(
       (segment) => !segments.includes(segment),
     )

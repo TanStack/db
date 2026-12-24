@@ -6018,6 +6018,7 @@ async function runErrorOrderMatrix(
   for (const direction of [`asc`, `desc`] as const) {
     for (const joined of [false, `some`, `none`, `inner`] as const) {
       for (const limit of [1, 2, 3] as const) {
+        for (const offset of [0, 1] as const) {
         for (const markers of [false, true]) {
           for (const newest of [false, true]) {
             const observed = await checkOrderedReplay(
@@ -6026,7 +6027,7 @@ async function runErrorOrderMatrix(
                 markers
                   ? { type: `truncateMarkers` }
                   : { type: `truncate`, armAfterStart: false },
-                { type: `window`, offset: 0, limit },
+                { type: `window`, offset, limit },
                 { type: `settle`, ok: false, newest },
                 {
                   type: `settle`,
@@ -6051,6 +6052,7 @@ async function runErrorOrderMatrix(
               if (observed[state] > 0) record(state)
             }
           }
+        }
         }
       }
     }

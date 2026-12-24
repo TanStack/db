@@ -882,9 +882,13 @@ Lazy join demand follows the query's parent keys even while the query is in
 error after its first child load failed (maintainer decision, 2026-12-23). A
 parent added then creates its child demand: the request is made, and a later
 sync-run restart acquires it. A parent removed releases the demand that holds
-its key at once, even in error, so the restart does not acquire it; a segment
-that holds other keys is requested again for them. The query publishes no rows
-while in error, and a crashed query runs no graph.
+its key at once, so the restart does not acquire it; a segment that holds
+other keys is requested again for them. This applies only while the query is in
+error. After readiness a partial shrink keeps its intersecting acquisition, as
+the contraction paragraph below states, without a new request or an unload; its
+logical request then narrows to the current keys, so a replay or reload loads
+only those keys and not the removed parent's. The query publishes no rows while
+in error, and a crashed query runs no graph.
 
 ### Cleanup, restart, and detached waiters
 

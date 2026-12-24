@@ -1528,6 +1528,20 @@ export class CollectionSubscription
   }
 
   /**
+   * Logical demand for `where` now requests `next`: a replay or a reload loads
+   * only `next`'s keys. The active acquisition is unchanged until it is released,
+   * so a partial shrink keeps its coverage without a new request.
+   */
+  narrowSnapshot(where: BasicExpression<boolean>, next: BasicExpression<boolean>): void {
+    const demand = this.subsetDemands.find((candidate) =>
+      this.requestedWhere(candidate, where),
+    )
+    if (!demand) return
+    const requestOptions = { ...demand.requestOptions, where: next }
+    this.requestedSubsetWhere.set(requestOptions, next)
+    demand.requestOptions = requestOptions
+  }
+  /**
    * @internal The snapshot for `where` replaces those for `replaced` for
    * their owner, which releases them once it applies. Until then they keep
    * their older work in the replay.

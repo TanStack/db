@@ -251,7 +251,14 @@ export class CollectionSubscriber<
         else this.collectionConfigBuilder.clearFailedRequest(request)
       },
     ))
-    const update = demand.setDemand(subscription, plan, keys, delta)
+    const update = demand.setDemand(
+      subscription,
+      plan,
+      keys,
+      delta,
+      this.collectionConfigBuilder.liveQueryCollection?._lifecycle.status ===
+        `error`,
+    )
     if (!update.changed) return
 
     if (update.empty) {
