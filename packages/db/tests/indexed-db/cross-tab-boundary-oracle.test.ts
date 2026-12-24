@@ -1,4 +1,17 @@
 /**
+ * This oracle owns what a receiving IndexedDB Collection shows when another
+ * tab's Collection on the same store writes, checked on the receiver's rows,
+ * statuses, and publications through a real provider. It owns
+ * `createCollection`, `createIndexedDB`, and `indexedDBCollectionOptions`.
+ *
+ * ```ts
+ * writer.delete(0); writer.insert(after) // → the receiver's row is `after` whole, without the omitted field
+ * writer.utils.importData(rows)          // → the receiver publishes one replacement of the old rows, never a union
+ * peer.update(0, draft)                  // → admitted while the deletion has not reached the peer; throws after it
+ * receiver.cleanup(); receiver.preload() // → an obsolete read's success or failure changes nothing; rows and statuses follow the new run
+ * receiver.status                        // → 'error' with its rows kept, when its read aborts after the first ready; a sibling survives
+ * ```
+ *
  * Distinguishing receiving histories for the cross-tab contract. Each history
  * has independent authored before/after values and a real provider boundary.
  * The omission history uses delete/reinsert via public APIs, so a partial-row

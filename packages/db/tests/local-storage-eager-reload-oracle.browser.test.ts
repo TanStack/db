@@ -1,5 +1,23 @@
 // @vitest-environment node
 /**
+ * This receiver owns `localStorageCollectionOptions` over Chromium's native
+ * localStorage, for the shared eager-reload law and the write-order law,
+ * checked on the raw observations the page returns. It owns
+ * `src/local-storage.ts#localStorageCollectionOptions` and, through the
+ * write-order registration, `src/local-storage.ts`.
+ *
+ * ```ts
+ * collection.reload()
+ *   // → before the new sync run enters, the previous public rows
+ *   // → after it, exactly the complete stored snapshot's rows and values
+ * collection.update(`a`, draft) // → when accepted, settles only after every earlier write is decided
+ * ```
+ *
+ * The full laws live in
+ * `packages/db-adapter-conformance/tests/eager-reload-oracle.ts` and
+ * `local-storage-write-order-oracle.ts`; this file adds the native browser
+ * host and its page entry.
+ *
  * Actual Chromium localStorage receives the exact generated eager-reload law
  * and replacement controls used by the custom-Storage receiver. The native
  * page returns raw observations; the shared owner judges them. This proves

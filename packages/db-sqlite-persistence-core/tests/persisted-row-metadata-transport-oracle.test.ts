@@ -1,12 +1,27 @@
+/**
+ * This oracle owns the row metadata that a persisted commit carries in its
+ * durable replay, checked on what `getPersistedTxRowMetadataMutations(tx)`
+ * returns. It owns `src/persisted.ts#deleteRowMetadataMutation` and
+ * `src/persisted.ts#getPersistedTxRowMetadataMutations`.
+ *
+ * ```ts
+ * getPersistedTxRowMetadataMutations({ mutations, rowMetadataMutations })
+ * // → each typed key's effective metadata write: `set` with its value, or `delete`
+ * // → no write for a key whose row was deleted after its inline write
+ * // → the explicit `rowMetadataMutations` write for any key it names
+ * // → keys `1` and `'1'` stay distinct
+ * ```
+ *
+ * A commit's row metadata travels with its durable replay. An inline write
+ * before a row delete is gone. An explicit metadata write is later than the
+ * batch's inline writes, including one on a row that no longer exists.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import { getPersistedTxRowMetadataMutations } from '../src'
 import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
 import type { PersistedRowMetadataMutation, PersistedTx } from '../src'
 
-// A commit's row metadata travels with its durable replay. An inline write
-// before a row delete is gone. An explicit metadata write is later than the
-// batch's inline writes, including one on a row that no longer exists.
 const keys = [1, `1`, `other`] as const
 const commands = [`set`, `clear`, `plain`, `delete row`] as const
 type Key = (typeof keys)[number]

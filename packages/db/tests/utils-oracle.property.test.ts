@@ -1,3 +1,37 @@
+/**
+ * This oracle owns the value equality of `deepEquals` and of `sameRowValue`,
+ * the equality that Collection change events use, checked on the boolean
+ * each returns for generated pairs in both argument orders. It owns
+ * `src/utils.ts`.
+ *
+ * ```ts
+ * deepEquals(value, copyOf(value))                     // → true, for primitives, arrays, records, dates, regexes, typed bytes and Temporal values
+ * deepEquals(value, copyWithOneLeafChanged)            // → false
+ * deepEquals(new Date(ms), ms)                         // → false in both orders, as for a Date and its ISO text or a RegExp and its source
+ * deepEquals(Temporal.Duration.from({ seconds: 1 }), Temporal.Duration.from({ milliseconds: 1000 })) // → false
+ * sameRowValue(new Point(1), { a: 1 })                 // → false: row equality keeps record prototypes
+ * ```
+ *
+ * The `deepEquals` API contract in `../src/utils.ts`, reinforced by the
+ * established examples in `utils.test.ts`, promises generic value equality.
+ * `sameRowValue` additionally preserves record prototypes and signed zero for
+ * Collection change events. This oracle checks bounded equality and
+ * inequality laws for those classes, not general graph isomorphism.
+ * Independent value constructors exercise reflexivity, symmetry, copied
+ * structure, and changed-leaf inequality for primitives, arrays, records,
+ * dates, regexes, typed bytes, and selected Temporal types. Named cross-type
+ * pairs remain unequal, even when a primitive displays or encodes a Date or
+ * RegExp value. Published #1519 keeps equivalent Temporal.Duration forms
+ * distinct for query `eq`. The `deepEquals` API and #1901's change-message
+ * reconstruction law carry that field distinction to Collection events: a
+ * changed public Duration row cannot be suppressed because its display text
+ * matches. Separate bounded graph laws construct corresponding rings and
+ * acyclic copies without reusing the production walk.
+ *
+ * Arbitrary different cycle topologies are outside this model. Naming that
+ * exclusion matters: more random examples cannot establish semantics the
+ * reference relation does not define.
+ */
 import { runInNewContext } from 'node:vm'
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
@@ -30,27 +64,6 @@ import {
 } from './sparse-array-value-oracle.js'
 import type { Verdict } from './oracle-property.js'
 
-/**
- * The `deepEquals` API contract in `../src/utils.ts`, reinforced by the
- * established examples in `utils.test.ts`, promises generic value equality.
- * `sameRowValue` additionally preserves record prototypes and signed zero for
- * Collection change events. This oracle checks bounded equality and
- * inequality laws for those classes, not general graph isomorphism.
- * Independent value constructors exercise reflexivity, symmetry, copied
- * structure, and changed-leaf inequality for primitives, arrays, records,
- * dates, regexes, typed bytes, and selected Temporal types. Named cross-type
- * pairs remain unequal, even when a primitive displays or encodes a Date or
- * RegExp value. Published #1519 keeps equivalent Temporal.Duration forms
- * distinct for query `eq`. The `deepEquals` API and #1901's change-message
- * reconstruction law carry that field distinction to Collection events: a
- * changed public Duration row cannot be suppressed because its display text
- * matches. Separate bounded graph laws construct corresponding rings and
- * acyclic copies without reusing the production walk.
- *
- * Arbitrary different cycle topologies are outside this model. Naming that
- * exclusion matters: more random examples cannot establish semantics the
- * reference relation does not define.
- */
 // Every generated law below uses the same property in a fixed and a fresh
 // campaign. Set TANSTACK_DB_ORACLE_PROPERTY to `utils.<number>` from the test
 // label, with TANSTACK_DB_ORACLE_SEED, TANSTACK_DB_ORACLE_PATH, and the reported

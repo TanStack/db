@@ -1,3 +1,27 @@
+/**
+ * This oracle owns what a derived live-query Collection publishes while an
+ * optimistic delete hides one of its rows, checked on its rows and its
+ * downstream's rows after each synced batch and after the transaction settles.
+ * It owns `createCollection`, `createLiveQueryCollection` and
+ * `createTransaction`.
+ *
+ * ```ts
+ * tx.mutate(() => derived.delete(1))
+ * sync.commit()             // → true; derived and its downstream publish nothing while tx is pending
+ * await tx.when(`settled`)  // → derived and downstream hold the source's committed rows, acknowledged or rolled back
+ * ```
+ *
+ * Law: while an optimistic delete hides a derived row, synced batches for the
+ * source are queued in the derived collection and publish nothing until the
+ * transaction settles. After settlement, the derived collection and its
+ * downstream hold the source's committed rows, whatever the batches'
+ * membership deltas and whether the delete was acknowledged or rolled back.
+ * Membership lookups run only for batches that carry an update. The check
+ * (checkFlushHistory) judges generated queue histories and compares the output
+ * with the source rows it wrote. The model predicts the final rows of the
+ * parameter grid. Unit tests for the same subsystem are in
+ * derived-delete-reconciliation.test.ts.
+ */
 import fc from 'fast-check'
 import { describe, expect, vi } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -13,17 +37,6 @@ import {
 } from '../oracle-assertion-adapter.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { SyncConfig } from '../../src/types.js'
-
-// Law: while an optimistic delete hides a derived row, synced batches for the
-// source are queued in the derived collection and publish nothing until the
-// transaction settles. After settlement, the derived collection and its
-// downstream hold the source's committed rows, whatever the batches'
-// membership deltas and whether the delete was acknowledged or rolled back.
-// Membership lookups run only for batches that carry an update. The check
-// (checkFlushHistory) judges generated queue histories and compares the output
-// with the source rows it wrote. The model predicts the final rows of the
-// parameter grid. Unit tests for the same subsystem are in
-// derived-delete-reconciliation.test.ts.
 
 type Row = { id: number; value: number }
 type WritePhase = `initial` | `update` | `insert`

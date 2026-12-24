@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This oracle owns, on native PowerSync over real browser SQLite, the promise
+ * that cleanup owns a sync run's held initial receipt: the Collection ends
+ * empty and cleaned up, and no rejected receipt continuation escapes. It owns
+ * `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * await collection.cleanup()
+ *   // → status 'cleaned-up' with no rows, whether the initial receipt was still held or had applied
+ *   // → no detached rejection escapes from the receipt's continuation, also after a storage failure
+ * ```
+ *
+ * `powersync-direct-db-collection/tests/initial-receipt-oracle.ts` states the
+ * law, and `initial-receipt-oracle-suite.ts` registers it for every host.
+ *
  * Chromium worker/OPFS supplies actual deferred acceptance and detached-error
  * events for native PowerSync's real browser SQLite startup. Shared registration
  * retains the original receipt grammar, model, comparison and calibrations.

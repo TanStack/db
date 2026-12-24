@@ -1,5 +1,27 @@
 // @vitest-environment node
-/** Real Chromium receives the primary covered-demand law over static bytes. */
+/**
+ * This receiver owns lazy join demand across a source replay as real Chromium
+ * runs it, checked on the live query's rows, publications, health and the
+ * source's `loadSubset` requests that the page records. It owns
+ * `src/query/live/subset-demand-controller.ts`,
+ * `src/query/live/collection-subscriber.ts`,
+ * `CollectionConfigBuilder.setWindow`, `src/collection/lifecycle.ts` and
+ * `src/collection/health-tree.ts`.
+ *
+ * ```ts
+ * children.reload()                              // → once it succeeds, a parent update that changes no join key starts no load
+ *                                                // → after it fails, an unchanged parent update retries the key that never loaded
+ * query.utils.setWindow({ offset: 0, limit: 2 }) // → waits for lazy demand that replay recovery started
+ * source.reload()                                // → health keeps the retired problem until the new run reports
+ * ```
+ *
+ * `source-health-covered-demand-oracle.ts` states the full laws, model and
+ * check. This receiver adds the browser host: it bundles
+ * `e2e/source-health-covered-demand.ts` with esbuild, serves the bytes from a
+ * static host, and runs them in headless Chromium.
+ *
+ * Real Chromium receives the primary covered-demand law over static bytes.
+ */
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'

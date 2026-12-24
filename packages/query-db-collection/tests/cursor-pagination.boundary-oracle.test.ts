@@ -1,4 +1,33 @@
 // @vitest-environment jsdom
+/**
+ * # Do browser-facing readers release the right cursor work?
+ *
+ * This oracle owns the cursor pager's reader and nested-query boundaries,
+ * checked on the QueryCollection preload at its settlement and on the reader
+ * at its abort settlement. It owns `src/cursor-pagination.ts#createCursorPager`
+ * and `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()     // → rejects with an AbortError, when queryClient.cancelQueries cancels the held nested page
+ *                          // → fulfills with only replacement rows, when queryClient.refetchQueries replaces it
+ * pager.read({}, signal)   // → rejects with the abort reason, when signal aborts; Query's shared transport stays active
+ * ```
+ *
+ * Contract authority: cursor-pagination/README.md, "Contract before
+ * implementation," and the exported createCursorPager API. QueryClient
+ * cancellation rejects a nested QueryCollection preload. A silent replacement
+ * may fulfill it only with replacement rows. Reader abort rejects that reader
+ * with its reason and leaves Query's shared transport active. Query's configured
+ * retry policy applies to both initial and growth Query fetches.
+ *
+ * Each generated size from one to four creates two pages, so the held second
+ * page is always reachable; size zero cannot enter that history. The independent
+ * outcome rules above judge QueryClient and QueryCollection at preload
+ * settlement, and the reader at abort settlement. Controlled fetchPage calls
+ * supply the held response; these histories do not establish behavior of a
+ * changing HTTP endpoint. The window, cache, publication, and manual-write
+ * owners check their separate boundaries.
+ */
 import { createCollection } from '@tanstack/db'
 import fc from 'fast-check'
 import { describe, vi } from 'vitest'
@@ -16,25 +45,6 @@ import {
   tick,
 } from './cursor-pagination-boundary-support.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-
-/**
- * # Do browser-facing readers release the right cursor work?
- *
- * Contract authority: cursor-pagination/README.md, "Contract before
- * implementation," and the exported createCursorPager API. QueryClient
- * cancellation rejects a nested QueryCollection preload. A silent replacement
- * may fulfill it only with replacement rows. Reader abort rejects that reader
- * with its reason and leaves Query's shared transport active. Query's configured
- * retry policy applies to both initial and growth Query fetches.
- *
- * Each generated size from one to four creates two pages, so the held second
- * page is always reachable; size zero cannot enter that history. The independent
- * outcome rules above judge QueryClient and QueryCollection at preload
- * settlement, and the reader at abort settlement. Controlled fetchPage calls
- * supply the held response; these histories do not establish behavior of a
- * changing HTTP endpoint. The window, cache, publication, and manual-write
- * owners check their separate boundaries.
- */
 
 const fixedSeed = 1_779_013
 

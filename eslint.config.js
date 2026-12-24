@@ -1,7 +1,6 @@
 import { tanstackConfig } from '@tanstack/eslint-config'
 import oraclePlugin from '@tanstack/eslint-plugin-oracles'
 import {
-  lawBlockPendingConfig,
   oracleLintSettings,
   registrationExceptionConfig,
 } from './scripts/oracle-lint-settings.mjs'
@@ -81,9 +80,6 @@ export default [
   { settings: oracleLintSettings },
   oraclePlugin.configs.recommended,
   oraclePlugin.configs.production,
-  // oracle/law-block stays off until each package has its law blocks: see
-  // scripts/oracle-lint-settings.mjs.
-  lawBlockPendingConfig,
   // The reviewed exception list: see scripts/oracle-lint-settings.mjs.
   registrationExceptionConfig,
   // Receiving witnesses for runtimes that are not Vitest on Node (maintainer

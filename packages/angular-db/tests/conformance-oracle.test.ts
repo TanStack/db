@@ -1,4 +1,18 @@
 /**
+ * This oracle owns Angular's `injectLiveQuery` under the shared binding laws:
+ * its rows, status, retention, pooling, query identity, result shape and
+ * window moves, checked at each settled Angular cut through the conformance
+ * driver. It owns `src/index.ts#injectLiveQuery`.
+ *
+ * ```ts
+ * const result = injectLiveQuery((q) => q.from({ items }).orderBy(({ items }) => items.age))
+ * result.data()                                                  // → its live-query Collection's rows, in its order, after each settled change
+ * injectLiveQuery(() => null).status()                           // → 'disabled', with data, state and collection undefined
+ * injectLiveQuery({ query, pool: pooledLiveQueries })            // → one source subscription shared with the other pooled bindings
+ * injectLiveQuery((q) => q.from({ items }).groupBy(team).select(...)) // → QueryCompilationError, then no rows
+ * destroy()                                                      // → the adapter-owned Collection, with gcTime 1, has no subscriber and retires
+ * ```
+ *
  * Angular receiving driver for the shared conformance oracles. Each oracle's
  * law, history grammar, model, and check live in its shared module under
  * packages/db/tests/conformance/; this file supplies Angular's conformance

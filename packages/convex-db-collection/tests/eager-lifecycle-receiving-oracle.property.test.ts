@@ -1,4 +1,15 @@
 /**
+ * This oracle owns a Convex Collection's health and resource promise after
+ * ready, checked on its health frame after each server result and on the
+ * query listeners after `cleanup()`. It owns
+ * `src/options.ts#createConvexOptions` and `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * createCollection(convexCollectionOptions({ client, query })).preload() // → each distinct QueryFailed after ready stays in failureReason until a valid result
+ *                                                                        // → a valid QueryUpdated result clears them, with changed or unchanged rows
+ * collection.cleanup()                                                   // → releases each adapter-owned query listener once, and leaves the client open
+ * ```
+ *
  * Convex receives the strengthened shared health/resource judgment through its
  * installed SDK. Distinct QueryFailed transitions remain open until a valid
  * QueryUpdated result, including an unchanged-row result, clears the frame.

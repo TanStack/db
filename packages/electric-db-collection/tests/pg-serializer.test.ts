@@ -1,11 +1,9 @@
-import { fc } from '@fast-check/vitest'
 import { describe, expect, it } from 'vitest'
 import { serialize } from '../src/pg-serializer'
 import {
   parseFiniteArray,
   parseFiniteNumber,
 } from './pg-serializer-finite-decoder'
-import { serializerProp } from './pg-serializer-property-support'
 
 describe(`pg-serializer`, () => {
   describe(`serialize`, () => {
@@ -132,16 +130,6 @@ describe(`pg-serializer`, () => {
 })
 
 describe(`pg-serializer property-based tests`, () => {
-  describe(`null/undefined serialization`, () => {
-    serializerProp(
-      `pg-serializer.nullish-empty`,
-      [fc.constantFrom(null, undefined)],
-      { owns: [`src/pg-serializer.ts#serialize`] },
-    )(`null and undefined both serialize to empty string`, (val) => {
-      expect(serialize(val)).toBe(``)
-    })
-  })
-
   describe(`date serialization`, () => {
     it.each([
       [new Date(`0000-01-01T00:00:00.000Z`), `0000-01-01T00:00:00.000Z`],

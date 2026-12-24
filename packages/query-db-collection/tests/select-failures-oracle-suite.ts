@@ -1,4 +1,16 @@
 /**
+ * This oracle owns a Query Collection's promise for a `select` that throws
+ * after the Collection is ready, checked on its rows, status and
+ * `health.failureReason` after each fetch settles. It owns the production
+ * entry that each caller passes as `owns`: `queryCollectionOptions`, plain,
+ * on Node SQLite and on Chromium OPFS.
+ *
+ * ```ts
+ * collection.utils.refetch() // → health.failureReason lists each Query's latest error, when select throws after ready
+ *                            // → the ready rows and the observed Queries stay
+ *                            // → a later valid result recovers in the same sync run
+ * ```
+ *
  * Result application is a second receiving boundary for the same error-value
  * law. Query's documented Errors contract makes a post-ready select refusal a
  * retryable failureReason. The observed Queries and their last valid rows stay;

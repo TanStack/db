@@ -1,4 +1,19 @@
 /**
+ * This oracle owns a binding's promise about output indexing: the
+ * `autoIndex` and `defaultIndexType` of a hook config set the hook's own
+ * live-query Collection and leave the source untouched, read after each
+ * framework driver's settled flush cut. Each framework's conformance oracle
+ * file registers it and owns the hook that driver mounts.
+ *
+ * ```ts
+ * useLiveQuery({ query }).collection.config                 // → autoIndex 'off', no defaultIndexType, when both are unset or omitted
+ * useLiveQuery({ query, autoIndex: 'eager', defaultIndexType: BTreeIndex })
+ *                                                           // → exactly one BTreeIndex, on age, once a downstream query filters age
+ * useLiveQuery({ query, defaultIndexType: BasicIndex })     // → no automatic index; a manual index is still permitted
+ * useLiveQuery({ query, autoIndex: 'eager' })               // → mount throws naming defaultIndexType; nothing reads the source
+ * source.config, source.indexes                             // → unchanged by any hook config
+ * ```
+ *
  * Hook configuration applies indexing settings to the output live-query
  * Collection. It changes no source Collection settings. This is the explicit
  * output-indexing API decision for #2292 (2026-10-30), using CollectionConfig's

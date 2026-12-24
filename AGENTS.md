@@ -35,7 +35,7 @@ oracle guide below and a small [instrument library](docs/contributing/instrument
 that is also available for other design work. Select instruments as needed;
 routine work does not require a full instrument sequence.
 
-<!-- BEGIN @tanstack/oracles (template 4) -->
+<!-- BEGIN @tanstack/oracles (template 9) -->
 
 ## Oracle tests
 
@@ -74,14 +74,20 @@ optimization project.
   never the code's algorithm, even when the docs describe that algorithm.
   Give each law a calibration: a wrong answer the check must reject.
 - **Run the oracles only through the gap check, never Vitest alone.** It
-  prints each test file's result first, then each gap as it is judged, and
+  prints each owner file's result first, then each gap as it is judged, and
   ends with one `oracle-gaps: done` line. A run
-  can take minutes: start it in the background with output to a log at a
-  path of its own (never a fixed path under `/tmp`), and read the new lines
-  every few seconds, acting on a failure first. Stop a
-  run only by the process ID you recorded, never by name.
-- **Green is not done.** A gap is a change to the owned code that no law
-  notices. There are no equivalent mutants: never call one equivalent.
+  can take minutes: run it in the background with `oracle-gaps start` (it
+  prints the run's pid and its own log's path) and wait with `oracle-gaps
+watch --log <path> --pid <n>`, which blocks until a line to act on
+  arrives (a failing oracle of the baseline, the baseline's decisive line,
+  `blocked`, a `gap`, or `done`) or the run ends, acting on a failure
+  first. Never poll the log on a tight timer or a scheduled-wakeup loop,
+  and do not wake on `progress` or `busy` lines. Stop a run only with
+  `oracle-gaps stop --pid <n>`, the pid `start` printed, never by name.
+- **Green is not done.** A gap is a change to code a property lists that no
+  law notices. Code no property lists is uncovered design: report it and ask
+  whether to design it now. Never narrow an `owns` list to remove a gap.
+  There are no equivalent mutants: never call one equivalent.
   Widen the histories or the check until the oracle sees it, and keep going
   until a bug or a design question turns up.
 - **Report classes of bugs:** the rule broken, and the measured share of
@@ -101,11 +107,24 @@ optimization project.
 - Before you act on review findings, read
   `node_modules/@tanstack/oracles/skills/oracles-evaluate-review/SKILL.md` in
   full.
+- When the developer keeps asking about a promise, is surprised by a
+  result, or types `/oracles-explain`, read
+  `node_modules/@tanstack/oracles/skills/oracles-explain/SKILL.md` in full
+  and follow it.
+- When the developer asks for a picture, a visualization, or a diagram of
+  an oracle history, a bug, a set of runs, or a law question, or types
+  `/oracles-visualize`, read
+  `node_modules/@tanstack/oracles/skills/oracles-visualize/SKILL.md` in full
+  and follow it.
 - Lint each oracle file and each changed production file after you edit it.
   Fix every report. Do not disable a rule.
 - Typecheck each oracle file after you edit it (Vitest strips types without
   checking them).
 - Oracle files: `packages/*/tests/**/*oracle*.test.ts`. Gap check: `pnpm gap-report --package <package-dir> --source <package-relative-source-list> --seed <seed>`.
+  In the background: `pnpm exec oracle-gaps start --env-prefix TANSTACK_DB_ORACLE --package <package-dir> --source <package-relative-source-list> --seed <seed>`.
+  Wait with `pnpm exec oracle-gaps watch --log <path> --pid <n>`, again after each line it returns, until `done`.
+  Use `pnpm exec oracle-gaps stop --pid <n>` only to cancel a run early.
+  Do not use `pnpm gap-report start`: the subcommand must come first.
 
 <!-- END @tanstack/oracles -->
 

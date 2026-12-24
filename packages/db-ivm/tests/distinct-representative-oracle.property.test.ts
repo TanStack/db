@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the rows `distinct` keeps for selections whose digests
+ * collide, checked on the full accumulated output after each graph drain. It
+ * owns `src/operators/distinct.ts#distinct`.
+ *
+ * ```ts
+ * input.pipe(distinct(select)); graph.run() // → exactly one unit row for each supported selection
+ *                                           // → no negative residue, and distinct simultaneous keys
+ *                                           // → only source rows the input once introduced
+ * ```
+ *
  * Receiving driver for the wider distinct owner. Real D2 hashes select a
  * verified four-member collision family. Generated slot worlds are legal
  * nonnegative source relations. Atomic deliveries and unit-split deliveries

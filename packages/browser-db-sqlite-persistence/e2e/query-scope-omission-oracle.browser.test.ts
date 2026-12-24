@@ -1,3 +1,21 @@
+/**
+ * This receiver owns the persisted Query Collection's scope-omission promise
+ * over real worker SQLite/OPFS, checked on the rows the page returns after
+ * each step. It owns `src/browser-persistence.ts` and
+ * `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * collection.utils.writeInsert(row) // → a later complete response for scope A that omits the row retires it
+ *                                   // → a distinct retained Query entry B stays usable, not invalidated
+ *                                   // → acquiring B again starts a new row lifetime from B's retained response
+ * ```
+ *
+ * `options` in
+ * `query-db-collection/tests/scope-omission-reacquisition-oracle.ts` states
+ * the full law, model, grammar, check and limits. This receiver adds the
+ * host: actual Chromium with a worker-owned OPFS database, reached through
+ * `query-scope-omission.opfs.html`.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {

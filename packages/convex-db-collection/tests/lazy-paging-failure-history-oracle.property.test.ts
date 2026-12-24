@@ -1,4 +1,16 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's promise across
+ * native failures, shared holds, owner retirement and cleanup, checked on each
+ * page load's outcome and on the live queries over the source. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * loadSubset({ limit, signal }) // → waits for its already accepted writes after its signal aborts, unless cleanup abandons them
+ *                               // → its release leaves a peer's accepted writes in place
+ *                               // → may reject on an ordinary provider error; a later valid snapshot may recover the source
+ * source.cleanup()              // → every old dependent live query enters terminal error; a restart needs a fresh live query
+ * ```
+ *
  * Native failure histories compose ownership, application, and sync-run
  * authority. Authority: LoadSubsetOptions.signal, SyncAppliedReceipt and
  * CleanupFn in db/src/types.ts; live/ARCHITECTURE.md laws 6, 7 and 14. Releasing

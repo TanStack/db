@@ -1,15 +1,3 @@
-import { fc } from '@fast-check/vitest'
-import { createCollection } from '../src/collection/index.js'
-import { createTransaction } from '../src/transactions.js'
-import { differs, oracleProperty, pass, violation } from './oracle-config.js'
-import { withHistoryCleanup } from './optimistic-history-oracle.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  ReadonlyHistory,
-  Verdict,
-} from './oracle-config.js'
-
 /**
  * # Which rows does a stored-row scan visit, and which does it copy?
  *
@@ -62,6 +50,18 @@ import type {
  * scan calls `prefilter` is not judged. The public snapshot path and its
  * WHERE laws belong to `cursor.filtered-bounded-scan`.
  */
+import { fc } from '@fast-check/vitest'
+import { createCollection } from '../src/collection/index.js'
+import { createTransaction } from '../src/transactions.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
+import { withHistoryCleanup } from './optimistic-history-oracle.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  ReadonlyHistory,
+  Verdict,
+} from './oracle-config.js'
+
 type Tag = `x` | `y` | undefined
 type PlanRow = { key: number; tag: Tag }
 type OptimisticChange =

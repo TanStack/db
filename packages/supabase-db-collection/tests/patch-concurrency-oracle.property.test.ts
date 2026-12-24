@@ -1,4 +1,15 @@
 /**
+ * This oracle owns a Supabase Collection update's promise to preserve a
+ * concurrent server write to a column the client did not edit, checked on
+ * the server row and the Collection's row once the transaction settles. It
+ * owns `src/functions.ts#supabaseOnUpdate`.
+ *
+ * ```ts
+ * collection.update(id, (draft) => { draft.title = 'local' }).when('settled')
+ *   // → the server row keeps a concurrent write to `note`, with the new `title`
+ *   // → collection.get(id) shows that same returned row
+ * ```
+ *
  * Supabase PATCH assigns the columns the client edited. An unrelated server
  * write between preload and PATCH remains committed, and the returned row
  * becomes the Collection's visible row when the transaction settles. The

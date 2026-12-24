@@ -1,3 +1,41 @@
+/**
+ * This oracle owns the acquisition and retirement of a Collection
+ * subscription's logical demand across sync-run cleanup, restart, and reentry,
+ * checked on the subscription's status and `lastError`, the Collection's status
+ * and rows, and the adapter's `loadSubset` and `unloadSubset` calls. It owns
+ * `src/collection/subscription.ts` and `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * subscription.requestSnapshot({ where }) // → the current sync run decides its row and error; an obsolete sync run's settlement never publishes
+ * subscription.unsubscribe()              // → retires its logical demand; each physical release is attempted once, never retried
+ *                                         // → does not throw and leaves lastError unset, when unloadSubset throws (reported uncaught, once)
+ * collection.cleanup()                    // → a queued acquisition starts no loadSubset, and the Collection is 'cleaned-up'
+ * ```
+ *
+ * This is the boundary matrix for subscription acquisition and retirement.
+ *
+ * The model is a product of a small acquisition lifecycle state, logical owners,
+ * sync run, and callback entry point. The explicit cell table names every
+ * legal phase/entry pair and gives a reason for every excluded pair. Scenario
+ * drivers then add sync return/throw/resolve/reject, abort, release, peer loss,
+ * unsubscribe, cleanup, restart, and reentry in controlled orders.
+ *
+ * The cell witnesses live in collection-subscription-lifecycle-cells.test.ts.
+ * Each case there declares the cells it may reach, and the coverage audit in
+ * that file fails if a legal cell was never observed, and that file also
+ * checks the size of the cell table and scenario grammar. This file keeps the
+ * model checks and the properties that run the scenario drivers. Counts, signals, errors, readiness, owners, and
+ * rows are checked separately.
+ *
+ * Release law: an `unloadSubset` that throws is an adapter bug. The
+ * subscription attempts each physical release once and reports its error
+ * uncaught, once, with the adapter's identity. The error fails nothing: the
+ * call that released does not throw it, `lastError` and `loadSubset:error` do
+ * not record it, and logical demand still retires. `failed-release` therefore
+ * means "attempted once; never retried", not "failed the caller". This suite is the
+ * exhaustive boundary companion to the generated lifecycle histories, not a
+ * second copy of their transition implementation.
+ */
 import { fc } from '@fast-check/vitest'
 import { afterEach, beforeEach, describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -31,32 +69,6 @@ import {
 } from './collection-subscription-lifecycle-grammar-oracle.js'
 import type { LoadSubsetOptions, SyncConfig } from '../src/types.js'
 import type { Observation, Verdict } from './oracle-config.js'
-
-/**
- * This is the boundary matrix for subscription acquisition and retirement.
- *
- * The model is a product of a small acquisition lifecycle state, logical owners,
- * sync run, and callback entry point. The explicit cell table names every
- * legal phase/entry pair and gives a reason for every excluded pair. Scenario
- * drivers then add sync return/throw/resolve/reject, abort, release, peer loss,
- * unsubscribe, cleanup, restart, and reentry in controlled orders.
- *
- * The cell witnesses live in collection-subscription-lifecycle-cells.test.ts.
- * Each case there declares the cells it may reach, and the coverage audit in
- * that file fails if a legal cell was never observed, and that file also
- * checks the size of the cell table and scenario grammar. This file keeps the
- * model checks and the properties that run the scenario drivers. Counts, signals, errors, readiness, owners, and
- * rows are checked separately.
- *
- * Release law: an `unloadSubset` that throws is an adapter bug. The
- * subscription attempts each physical release once and reports its error
- * uncaught, once, with the adapter's identity. The error fails nothing: the
- * call that released does not throw it, `lastError` and `loadSubset:error` do
- * not record it, and logical demand still retires. `failed-release` therefore
- * means "attempted once; never retried", not "failed the caller". This suite is the
- * exhaustive boundary companion to the generated lifecycle histories, not a
- * second copy of their transition implementation.
- */
 
 const threeGenerationScenarios = ([`resolve`, `reject`] as const).flatMap(
   (obsoleteOutcome) =>

@@ -1,4 +1,19 @@
 /**
+ * This oracle owns the retry contract of the Convex offline bridge, checked on
+ * the promise that its mutation function returns when the outbox replays a
+ * transaction, and on the Collection's rows. It owns
+ * `src/offline.ts#convexOfflineMutation` and
+ * `src/index.ts#convexCollectionOptions`.
+ *
+ * ```ts
+ * convexOfflineMutation({ client, mutation, getArgs, collections })({ transaction, idempotencyKey })
+ *   // → sends { idempotencyKey, ...getArgs() }, then resolves after source acceptance
+ *   // → rejects with NonRetriableError, when getArgs or the server mutation throws
+ *   // → rejects with the sync failure's own cause, retryable with the same key, when awaitSync fails
+ *   // → stays pending until a valid source snapshot arrives (an empty one counts), on cold replay
+ *   // → rejects with the durable cause, rows at the accepted base, until a fresh sync run, when durable acceptance rejected
+ * ```
+ *
  * The Convex offline bridge sends one durable idempotency key, then waits for
  * source acceptance. Argument construction and rejected server mutations are
  * terminal application failures; a sync failure after server confirmation may

@@ -1,4 +1,19 @@
 /**
+ * This oracle owns how a Query built over a Collection descriptor binds to the
+ * DbClient that consumes it, checked on each hook's rows, the sync start
+ * count, a hook's error and the client's dehydration snapshot. It owns
+ * `src/DbProvider.tsx#DbProvider`, `src/useLiveQuery.ts#useLiveQuery`,
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * new Query().from({ item: descriptor })        // → succeeds outside DbProvider
+ * useLiveQuery({ query })                       // → that client's rows, following only its own writes, when mounted under its DbProvider
+ *                                               // → throws an error naming DbProvider, when no client binds a descriptor source
+ * client.preloadLiveQuery(sameHashOtherSource)  // → rejects, when a hook or preload already claimed other source objects for that hash
+ * useLiveSuspenseQuery({ query })               // → starts no sync run, when its render never commits; a later independent reader starts one
+ * ```
+ *
  * A Query assembled with a Collection descriptor is a reusable query plan.
  * Its source Collection belongs to the DbClient that later consumes it, so
  * construction outside DbProvider succeeds and two providers can consume the

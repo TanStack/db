@@ -1,4 +1,16 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's promise for an
+ * aborted page load, checked on that load's outcome, on the source's sync
+ * error, and on an ordered limited live query after each replay. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * loadSubset({ limit, signal })                                                   // → rejects with AbortError without a provider response, when the signal aborts before any accepted write
+ * createLiveQueryCollection((q) => q.from({ row: source }).orderBy(...).limit(n)) // → after a same-run truncate replay, the promised window
+ *                                                                                 // → unchanged by a retired callback's success or error, and without the rows the replay excluded
+ * source.utils.getSyncError()                                                     // → undefined: no obsolete error reaches the current sync
+ * ```
+ *
  * Abort ends cancellable request work. Without accepted writes, the adapter's
  * load must reject without a provider response. Old success/error callbacks
  * cannot alter a later successful replay or resurrect its excluded rows.

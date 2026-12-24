@@ -1,4 +1,15 @@
 /**
+ * This shared oracle owns the promise that a whole-field replacement on a
+ * draft survives the next member edit, checked on the draft, its backedge and
+ * the changes that `createChangeProxy` and `withChangeTracking` return. Each
+ * caller passes its `owns` list; the callers name `src/proxy.ts`.
+ *
+ * ```ts
+ * withChangeTracking(row, (d) => { d.blocks = [2]; d.self.blocks[0] }) // → 2: the backedge sees the new field
+ * withChangeTracking(row, (d) => { d.blocks = [2]; d.item.x++ })       // → the same edit through every alias, as on a native graph
+ *                                                                      // → row is unchanged, and stays so after a later edit of the returned changes
+ * ```
+ *
  * A whole-field replacement must survive the first nested access. In
  * particular, an existing backedge must see the new field, and every
  * alias must see a write without changing the stored row.

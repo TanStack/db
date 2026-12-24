@@ -1,6 +1,18 @@
 /**
  * # Compiled lazy-join demand presence and caller isolation
  *
+ * This oracle owns the demand that a compiled left or right join reports for
+ * its lazy side, and its rows when no handler is given, checked after each D2
+ * graph step on the `setDemand` snapshot and the accumulated output rows. It
+ * owns `src/query/compiler/joins.ts`.
+ *
+ * ```ts
+ * compileQuery({ from, join: [{ type: 'left', from: lazy, on: eq(left.key, right.key) }] }, inputs, ..., callbacks)
+ *   // → after each graph step, callbacks[sourceId].setDemand(keys) gets exactly the active side's non-null join keys
+ *   // → a keys.clear() inside setDemand leaves later notifications unchanged
+ *   // → without setDemand, over an empty lazy side: every active row with its values and multiplicity, and no opposite alias
+ * ```
+ *
  * When `compileQuery` compiles a left or right join, the active side's
  * non-null join keys define the demanded key set for the lazy joined source.
  * After each D2 graph step:

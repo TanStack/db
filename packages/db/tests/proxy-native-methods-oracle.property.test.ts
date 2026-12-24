@@ -1,17 +1,18 @@
-import { describe, expect } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import { createChangeProxy, withChangeTracking } from '../src/proxy'
-import { asProductionError } from './oracle-error-observation'
-import { registerReplacement } from './proxy-replacement-oracle'
-import { differs, oracleProperty, pass, violation } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-
 /**
  * # Do built-in array and typed-array methods behave on a draft as natively?
+ *
+ * This oracle owns the promise that a built-in method called on a draft
+ * array or typed array behaves as on the native value, checked on the call's
+ * result and the change set that `withChangeTracking` returns. It owns
+ * `src/proxy.ts`.
+ *
+ * ```ts
+ * draft.list.slice(1)                                     // → the native result; an original object in it is a draft of that object
+ * draft.list.sort()                                       // → the draft itself, where the native method returns the array
+ * draft.list.at(99)                                       // → the native result, or the class of error the native call throws
+ * withChangeTracking(row, (d) => { d.list.splice(0, 1) }) // → changes that reconstruct the native row's final list
+ * withChangeTracking(row, (d) => { d.floats.reverse() })  // → the native order, with -0 and 0 in their native positions
+ * ```
  *
  * Contract: a draft behaves like the native value it represents. Every
  * built-in method called on a draft array or typed array gives the native
@@ -47,6 +48,17 @@ import {
  *   identity is checked only for objects of the original row.
  * - Callback arguments are fixed per method. The callbacks read only.
  */
+import { describe, expect } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { createChangeProxy, withChangeTracking } from '../src/proxy'
+import { asProductionError } from './oracle-error-observation'
+import { registerReplacement } from './proxy-replacement-oracle'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
 
 // ---------------------------------------------------------------------------
 // Campaigns. Each generated property has a fixed campaign and a random

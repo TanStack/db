@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the run-budget report, checked on the lines that
+ * `node scripts/check-oracle-run-counts.mjs --format=text` prints for a branch
+ * against its merge-base. It owns `scripts/check-oracle-run-counts.mjs` and
+ * `scripts/lint-load-failure.mjs`.
+ *
+ * ```ts
+ * pnpm lint:run-budgets // → reports each tracked run budget that the branch lowered, with its base and head values
+ *                       // → reports a budget as removed, when its key is in no tracked oracle file at head
+ *                       // → no report, for a budget moved into a test module that an oracle file imports or into another tracked oracle file
+ *                       // → no report, when a literal id becomes `oracleCellId(id, ...)` or a fixed seed changes between its object and declared forms
+ * ```
+ *
  * Law (L5): every run budget that an oracle property uses is tracked by
  * scripts/check-oracle-run-counts.mjs, wherever it is written. A budget is the
  * numRuns of a fixed-seed campaign, or the run count of a registered property,

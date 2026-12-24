@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the publication law of a live-query Collection's change
+ * callbacks, checked on each callback's changes against the rows visible in
+ * it. It owns `CollectionChangesManager.subscribeChanges`.
+ *
+ * ```ts
+ * liveQuery.subscribeChanges(callback, { includeInitialState: true })
+ *   // → each callback's changes, applied to the previous public rows, give the rows visible in it
+ *   // → an update carries the row's prior value as previousValue
+ * subscription.unsubscribe() // → no later callback
+ * ```
+ *
  * For each live-query Collection `subscribeChanges` callback, applying its
  * change messages to the previous public rows must produce the rows visible
  * in that callback. Unsubscribing stops delivery. The Collection

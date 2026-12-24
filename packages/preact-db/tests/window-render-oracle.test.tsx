@@ -1,4 +1,13 @@
 /**
+ * This oracle owns how Preact's `useLiveQuery` moves an ordered window when
+ * its offset or limit changes, checked after each committed or rejected
+ * render. It owns `src/useLiveQuery.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery(pageQuery) // → the committed Collection and rows stay, and no rows are acquired, when an error boundary rejects the page-change render
+ *                         // → the window moves to the new page, once the page-change render commits
+ * ```
+ *
  * A Preact window moves only after its render commits (the shared framework
  * contract). An error boundary can reject a render after the hook returned.
  * That render cannot move the previously committed Collection or acquire rows.

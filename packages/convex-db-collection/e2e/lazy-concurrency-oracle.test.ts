@@ -1,4 +1,19 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's receipt and
+ * version promises against a real backend, checked on each `loadSubset`
+ * outcome and on every base publication. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+ * `src/options.ts#createConvexOptions`, `src/pagination.ts#subscribePages`,
+ * `src/pagination-demand.ts#paginationDemand` and
+ * `src/subscription.ts#subscribeQuery`.
+ *
+ * ```ts
+ * loadSubset({ limit, signal })     // → settles only after its rows apply, while an optimistic transaction holds application
+ *                                   // → a canceled caller does not settle its accepted work early
+ *                                   // → a cached shallow caller may wait for the deeper peer
+ * writer.mutation(revise, { text }) // → every later base publication matches a monotone authored revision, once the full relation applies
+ * ```
+ *
  * Real-backend receiving witness for the SAME LazyReceiptModel and
  * LazyVersionModel used by the controlled receivers. Authority: LoadSubsetFn,
  * signal and SyncAppliedReceipt in db/src/types.ts; fixed-query coherent SDK

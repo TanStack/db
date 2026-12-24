@@ -1,4 +1,17 @@
 /**
+ * This oracle owns two promises of a persisted Query Collection: an on-demand
+ * Collection restores only acquired demand after a reopen, and a cached Query
+ * first claim cannot replace a later-fetched value it owns. They are checked
+ * on its rows on a controlled host and on real Node SQLite. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * createLiveQueryCollection(scopeAQuery).preload() // → after a cold reopen, only the rows of the acquired scope, not every saved row
+ *                                                  // → a one-row ordered demand removes no ownerless row and retires no retained broader Query
+ * queryClient.setQueryData(narrowKey, [olderRow])  // → cannot replace a later-fetched value the Collection still owns
+ *                                                  // → a later physical refetch of that Query can replace it
+ * ```
+ *
  * The scope and cached-first-claim laws receive controlled storage and real
  * SQLite through their unchanged shared drivers and judgments. Randomized
  * constructions enforce required states without crediting fixed histories.

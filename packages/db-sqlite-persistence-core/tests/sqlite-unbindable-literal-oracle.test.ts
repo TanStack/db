@@ -1,10 +1,4 @@
 // @vitest-environment node
-import { fc } from '@fast-check/vitest'
-import { IR } from '@tanstack/db'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
-import { SQLiteCorePersistenceAdapter } from '../src'
-import { CountingDriver } from './sqlite-boolean-arity-support'
-
 /**
  * This oracle owns the SQLite adapter's promise that a `loadSubset` WHERE
  * holding a literal SQLite cannot bind rejects before any Collection row is
@@ -57,6 +51,11 @@ import { CountingDriver } from './sqlite-boolean-arity-support'
  * Temporal, binary and structured literals are not generated; the rejection
  * is judged by its occurrence, not by its error class or message.
  */
+import { fc } from '@fast-check/vitest'
+import { IR } from '@tanstack/db'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-config'
+import { SQLiteCorePersistenceAdapter } from '../src'
+import { CountingDriver } from './sqlite-boolean-arity-support'
 
 type Literal =
   { kind: `bigint`; value: bigint } | { kind: `date`; time: number }

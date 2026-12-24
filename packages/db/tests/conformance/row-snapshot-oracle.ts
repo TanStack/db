@@ -1,4 +1,20 @@
 /**
+ * This oracle owns a binding's promise that it borrows Collection rows
+ * without editing them, and that its rows follow the source while published
+ * rows keep their values, read at settled or held-handler cuts. Each
+ * framework's conformance oracle file registers it and owns the hook that
+ * driver mounts.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ items }))
+ *   source.get(key), change.value, change.previousValue, mutation.original
+ *                       // → complete user values: own fields, Dates, class and container prototypes, same shared containers
+ *   .data, .state       // → follow the current source rows
+ * source.update(key, draft)
+ *   earlier .data rows  // → keep the values they were published with (a live-row binding's data rows follow the current row)
+ *   earlier .state rows // → keep the values they were published with, for every binding
+ * ```
+ *
  * Framework materialization borrows Collection rows; it cannot edit them.
  * Authority: mutations.md's immutable updates and PendingMutation.original,
  * ChangeMessage.previousValue's previous row, and contract.ts's result law;

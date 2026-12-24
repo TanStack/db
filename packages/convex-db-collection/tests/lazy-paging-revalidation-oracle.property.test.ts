@@ -1,4 +1,15 @@
 /**
+ * This oracle owns a paginated Convex Collection's revalidation promise: a
+ * refetch settles only after core applies the batch that establishes it,
+ * checked on each caller's outcome and on every publication. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * loadSubset({ limit, refetch: true }) // → settles after its establishing batch applies, even when the values equal the old base
+ *                                      // → may owe no new receipt, when the cache is identical
+ *                                      // → publishes a newer accepted revision that supersedes those values
+ * ```
+ *
  * Revalidation owes actual establishing application even when its values equal
  * the old base. A newer accepted revision can supersede those values before
  * receipt observers run. Authority: LoadSubsetOptions.refetch/signal,

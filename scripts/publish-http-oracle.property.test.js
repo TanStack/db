@@ -1,4 +1,17 @@
 /**
+ * This oracle owns the RC publish command's promise across the real npm and
+ * pnpm HTTP boundary, checked on the uploads a local registry receives, the
+ * packed manifests, and the workspace bytes after each attempt. It owns
+ * `scripts/release-http-publish.mjs` and
+ * `scripts/publish-packages.mjs#publishDuringRc`.
+ *
+ * ```ts
+ * node scripts/release-http-publish.mjs <root> // → uploads each public version that the registry lacks once, under latest
+ *                                              // → after a failed upload, a retry keeps the earlier uploads and adds no second one
+ *                                              // → each packed manifest keeps its authored ranges, with workspace:* replaced by the target version
+ *                                              // → restores the config, prerelease state, and manifest bytes, after each attempt
+ * ```
+ *
  * Candidate and stable releases reach latest exactly once.
  * Authority: CONTRIBUTING.md Changesets/Releases, maintainer decision 2026-10-29.
  * The existing release ledger supplies the independent version/tag judgment.

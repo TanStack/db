@@ -1,4 +1,18 @@
-/** Retained Query baselines supplement the backend-current ordered-prefix law.
+/**
+ * This oracle owns an on-demand Query Collection's promises for retained
+ * Query baselines: which cached or full result serves an ordered live query's
+ * demand, checked on the public window and the source rows at each settled
+ * cut. It owns `src/query.ts`, `src/query-sync.ts` and
+ * `src/query-extensions.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection(exactQuery).preload()    // → the exact retained cache result, when a released Query is reacquired from its retained cache
+ *                                                    // → that baseline revised by active revalidation; settled demand keeps its cached source rows and complete marker window
+ * createLiveQueryCollection(narrowerQuery).preload() // → served by an applied static full Query, which stays pinned through a held full revalidation
+ *                                                    // → its own exact Query, when the Query key is a function or the demand refetches
+ * ```
+ *
+ * Retained Query baselines supplement the backend-current ordered-prefix law.
  * These histories share the primary production driver and baseline comparison.
  * They preserve exact cache projection, static full-Query serving, immutable
  * retained bindings and both legal pending-full serving choices. They do not

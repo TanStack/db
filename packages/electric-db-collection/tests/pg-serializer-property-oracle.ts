@@ -1,3 +1,26 @@
+/**
+ * This oracle module owns the registration of `serialize`'s promises for the
+ * supported scalar and flat finite-array values, checked on the text that
+ * `serialize(value)` returns. Each caller passes the code it judges as
+ * `owns`: `src/pg-serializer.ts#serialize`.
+ *
+ * ```ts
+ * serialize('a,b')                       // → 'a,b', unchanged
+ * serialize(42)                          // → '42', which strict numeric parsing reads back as 42
+ * serialize(true)                        // → 'true'
+ * serialize(null)                        // → ''
+ * serialize(new Date(0))                 // → '1970-01-01T00:00:00.000Z'
+ * serialize([1, null, undefined, 'a"b']) // → array text that decodes to [1, null, null, 'a"b']: every element in order, null and undefined both NULL
+ * ```
+ *
+ * `pg-serializer-oracle.property.test.ts` states the scalar output laws, the
+ * nullish-empty law and the history grammar, and
+ * `pg-serializer-finite-decoder.ts` holds the independent finite-array
+ * decoder. Each `serializerProp` call registers one
+ * named law with that file's comparison, 100 generated inputs and seed
+ * 20260930. Limits: the supported scalar and flat finite-array domains; no
+ * PostgreSQL acceptance or Electric provider casting claim.
+ */
 import { expect } from 'vitest'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import { oracleFixedSeed } from '../../db/tests/oracle-config'

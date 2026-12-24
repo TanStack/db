@@ -1,4 +1,16 @@
 /**
+ * This oracle owns an on-demand paginated Convex Collection's promise for app
+ * writes during lazy acquisition, checked on the backend rows and on an ordered
+ * limited live query's window. It owns `src/options.ts#createConvexOptions` and
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`.
+ *
+ * ```ts
+ * source.insert(row)              // → after onInsert confirms, the backend and the drained window both hold the row
+ * source.update(id, draft => ...) // → after onUpdate confirms, the backend and the window show the change
+ * source.delete(id)               // → after onDelete confirms, the row leaves the backend and the window
+ *                                 // → neither the backend nor the final window changes, when the handler's atomic write rejects
+ * ```
+ *
  * Application handlers, remote truth and promised windows must agree after a
  * confirmed write. A rejected atomic backend write changes neither source
  * truth nor the final window. LazyWriteModel owns the ledger and the coherent

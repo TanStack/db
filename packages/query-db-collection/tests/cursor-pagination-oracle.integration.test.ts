@@ -1,3 +1,37 @@
+/**
+ * # Does opaque pagination refine a real live-query window?
+ *
+ * This oracle owns the opaque cursor pager's promise through a real
+ * QueryCollection and live-query window, checked on the window controller's
+ * snapshots and ready publications and on the Collection's rows and row
+ * caches. It owns `src/cursor-pagination.ts#createCursorPager` and
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * controller.fetchNextPage()                 // → the window equals the full-relation window for its page count, with exact hasNextPage
+ * collection.utils.writeInsert(row)          // → rows and compatible row caches change surgically; page Query and pager rows unchanged, after eager load
+ * collection.utils.refetch()                 // → the window and hasNextPage keep their prior values, after the backend changed
+ * queryClient.invalidateQueries({ queryKey }) // → the window equals the full-relation window before it grows
+ * ```
+ *
+ * This is the end-to-end path: QueryClient -> QueryCollection -> query graph ->
+ * shared window controller. The visible window and `hasNextPage` must match the
+ * independent full-relation model through growth, offset, ties, filtering,
+ * cancellation, replacement, and cache reuse.
+ *
+ * Direct writes have a second, narrower law here: after an eager Collection
+ * loads rows through the pager, an accepted insert, update, or delete changes
+ * its public rows and compatible row caches surgically, while the page Query
+ * and pager rows remain unchanged. The bounded check covers raw row arrays,
+ * a nested page key, and a selected `items` envelope. It does not infer scoped
+ * membership, window replacement, or the outcome of a concurrent fetch.
+ *
+ * The fixture endpoint supports prefix and rank-equality tie requests. Other
+ * predicates reject rather than silently dropping IR. The fixture validates
+ * cursor expressions by their numeric meaning, including nested Boolean IR,
+ * then chooses the explicit offset for its local reader.
+ * Each tie filter has its own opaque backend sequence, just like the prefix.
+ */
 import { QueryClient } from '@tanstack/query-core'
 import { createCollection } from '@tanstack/db'
 import { describe, expect, vi } from 'vitest'
@@ -23,27 +57,6 @@ import { expectedWindow } from './cursor-pagination/model-oracle.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type { Row } from './cursor-pagination/model-oracle.js'
 
-/**
- * # Does opaque pagination refine a real live-query window?
- *
- * This is the end-to-end path: QueryClient -> QueryCollection -> query graph ->
- * shared window controller. The visible window and `hasNextPage` must match the
- * independent full-relation model through growth, offset, ties, filtering,
- * cancellation, replacement, and cache reuse.
- *
- * Direct writes have a second, narrower law here: after an eager Collection
- * loads rows through the pager, an accepted insert, update, or delete changes
- * its public rows and compatible row caches surgically, while the page Query
- * and pager rows remain unchanged. The bounded check covers raw row arrays,
- * a nested page key, and a selected `items` envelope. It does not infer scoped
- * membership, window replacement, or the outcome of a concurrent fetch.
- *
- * The fixture endpoint supports prefix and rank-equality tie requests. Other
- * predicates reject rather than silently dropping IR. The fixture validates
- * cursor expressions by their numeric meaning, including nested Boolean IR,
- * then chooses the explicit offset for its local reader.
- * Each tie filter has its own opaque backend sequence, just like the prefix.
- */
 const matrix = [0, 1, 9, 20].flatMap((count) =>
   [2, 5].flatMap((backendSize) =>
     [3, 7].flatMap((pageSize) =>

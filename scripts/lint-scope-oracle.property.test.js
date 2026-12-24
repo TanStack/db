@@ -1,4 +1,19 @@
 /**
+ * This oracle owns which oracle files each lint form selects after an edit,
+ * and how a form answers when it cannot lint, checked on the reports, lines,
+ * and exit status of each form in the session checkout. It owns
+ * `scripts/agent-lint-feedback.mjs`, `scripts/check-new-unit-tests.mjs`,
+ * `scripts/check-oracle-run-counts.mjs`, `scripts/lint-load-failure.mjs`, and
+ * `scripts/oracle-lint-settings.mjs`.
+ *
+ * ```ts
+ * pnpm lint:changed                                                     // → lints each oracle file whose lint result the edit can change, and no other
+ *                                                                       // → lints every oracle file, after an edit to the lint settings or to the plugin's lockfile entries
+ *                                                                       // → "oracle lint skipped: dependencies are not installed in <checkout>; run pnpm install" on stderr and a nonzero exit, without an install
+ * node scripts/agent-lint-feedback.mjs --format=claude --event=edit     // → the same selection, in the checkout that the hook input's `cwd` names
+ *                                                                       // → exit 0, with any skip or failure line handed to the agent
+ * ```
+ *
  * Law L4 (lint scope): after an edit, every oracle file whose oracle lint result
  * can change is linted again, by the edit hook, by `pnpm lint:changed`, and by
  * the pre-commit hook. An oracle file's result depends on the test modules that

@@ -1,5 +1,21 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for the direct PowerSync adapter in Chromium in eager
+ * mode, the shared eager live-source laws: readiness, row fidelity, coherent
+ * publications, retried-failure health and release of SDK resources. It owns
+ * `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * await collection.preload() // → fulfills with status 'ready' once the first complete delivery applies; the rows equal it, values unchanged
+ * collection.subscribeChanges(cb) // → each publication is one whole committed state; folded, the events give the current rows
+ * collection.status          // → after ready, a retried connection failure keeps 'ready' and the rows; health shows it until a successor checkpoint, changed or unchanged, recovers
+ * await collection.cleanup() // → releases each SDK listener and lease exactly once; a restart is a fresh sync run
+ * ```
+ *
+ * `db-adapter-conformance/src/eager-live-source-oracle.ts` states the laws,
+ * and `powersync-direct-db-collection/tests/eager-live-source-oracle.ts`
+ * registers the direct adapter's receiver.
+ *
  * Actual Chromium receives the eager retry grammar, model, public comparison,
  * 400-run campaigns and calibrations unchanged. The browser supplies only the
  * SDK/transport path and raw observations, including changed/unchanged recovery.

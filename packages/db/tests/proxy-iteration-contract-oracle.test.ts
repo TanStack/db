@@ -1,20 +1,18 @@
-import { describe, expect, vi } from 'vitest'
-import fc from 'fast-check'
-import { createCollection } from '../src/collection/index.js'
-import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
-import { asProductionError } from './oracle-error-observation'
-import { registerReplacement } from './proxy-replacement-oracle'
-import { expectMembers, protocols, visit } from './proxy-iteration-fixture.js'
-import { differs, oracleCellId, oracleProperty, pass } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import type { Item, Protocol } from './proxy-iteration-fixture.js'
-
 /**
  * # Do draft Map and Set iterators preserve native live semantics?
+ *
+ * This oracle owns the promise that iterating a draft Map, Set or Array
+ * behaves as on the native value, checked on the visits, the change set of
+ * `withChangeTracking` and the row `collection.update` stores. It owns
+ * `src/proxy.ts`.
+ *
+ * ```ts
+ * withChangeTracking(row, (d) => { for (const v of d.map.values()) d.map.delete(other) }) // → visits what a native Map visits, each entry once
+ * withChangeTracking(row, (d) => { for (const v of d.list) d.list.push(x) }) // → the open iterator visits the pushed element, as on a native array
+ * withChangeTracking(row, (d) => { d.map.forEach(() => {}) })                // → {} (reads alone report no change)
+ * withChangeTracking(row, (d) => { d.set.add(raw); raw.x = 2 })              // → raw stays shared in the callback, then the change set holds a detached copy with x = 2
+ * collection.update(1, (d) => { for (const v of d.set) v.x = 2 })            // → the stored row has the native written values, before and after persist
+ * ```
  *
  * Iterators and `forEach` see membership changes made before an entry is
  * consumed. They visit each entry once, use the draft collection as the
@@ -33,6 +31,20 @@ import type { Item, Protocol } from './proxy-iteration-fixture.js'
  * is open (a push, a removal, an index write, a length cut) changes what it
  * visits next, as on a native array, and an object element is a draft.
  */
+import { describe, expect, vi } from 'vitest'
+import fc from 'fast-check'
+import { createCollection } from '../src/collection/index.js'
+import { createChangeProxy, withChangeTracking } from '../src/proxy.js'
+import { asProductionError } from './oracle-error-observation'
+import { registerReplacement } from './proxy-replacement-oracle'
+import { expectMembers, protocols, visit } from './proxy-iteration-fixture.js'
+import { differs, oracleCellId, oracleProperty, pass } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import type { Item, Protocol } from './proxy-iteration-fixture.js'
 
 /**
  * The native Map, Set, or Array run is the model. A draft run must visit the

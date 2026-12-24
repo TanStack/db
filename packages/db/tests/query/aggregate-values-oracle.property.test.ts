@@ -10,11 +10,11 @@
  * q.from({ r }).groupBy(({ r }) => r.g).select(({ r }) => ({
  *   lo: min(r.v), hi: max(r.v), count: count(r.v), sum: sum(r.w), avg: avg(r.w),
  * }))
- * // v [1, 'a', '10']: lo 1, hi 'a' (numbers sort before strings)
- * // v [null, undefined, 2]: lo 2, hi 2, count 1 (null and undefined are skipped)
- * // v [2, 2n, 1]: hi 2 or 2n (values that tie in the order)
- * // w [null, 2, 4]: sum 6, avg 3 (avg divides by the two non-null values)
- * // v and w all null or undefined: lo, hi, sum and avg undefined; count 0
+ * min(r.v), max(r.v)            // → lo 1, hi 'a', when v is [1, 'a', '10'] (numbers sort before strings)
+ * min(r.v), max(r.v), count(r.v) // → lo 2, hi 2, count 1, when v is [null, undefined, 2] (null and undefined are skipped)
+ * max(r.v)                      // → hi 2 or 2n, when v is [2, 2n, 1] (values that tie in the order)
+ * sum(r.w), avg(r.w)            // → sum 6, avg 3, when w is [null, 2, 4] (avg divides by the two non-null values)
+ * min, max, sum, avg, count     // → lo, hi, sum and avg undefined, count 0, when every v and w is null or undefined
  * ```
  *
  * Why is `max(true, 0.5, 'a')` the string, and `avg(null, 2)` 2? An extreme

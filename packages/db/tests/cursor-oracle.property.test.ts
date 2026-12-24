@@ -1,3 +1,57 @@
+/**
+ * This oracle owns the promise that a cursor denotes the strict suffix after
+ * one ordered boundary, checked on the Boolean that the expression
+ * `buildCursor` returns gives for each candidate row, on the ordered prefix
+ * that `collection.currentStateAsChanges` returns, and on the cursor that a
+ * subscription sends a provider. It owns `src/utils/cursor.ts#buildCursor`,
+ * `src/collection/change-events.ts#currentStateAsChanges`,
+ * `CollectionStateManager.visitEntriesPassing` and
+ * `CollectionSubscription.requestLimitedSnapshot`.
+ *
+ * ```ts
+ * buildCursor(orderBy, [boundary])                                        // → an expression true exactly for rows strictly after boundary, with direction and null placement
+ *                                                                         // → the same expression each time it is built from the same input
+ * buildCursor(orderBy, [a, b])                                            // → throws: composite cursor values are unsupported
+ * buildCursor([term1, term2], [boundary])                                 // → legal: one leading boundary value with several order terms
+ * collection.currentStateAsChanges({ orderBy, limit })                    // → the stable ordered prefix, reading each row's leading order field at most once
+ * collection.currentStateAsChanges({ where, orderBy, limit })             // → the ordered prefix of the visible rows that pass WHERE, with or without an index; limit is a PostgreSQL window count
+ * subscription.requestLimitedSnapshot({ orderBy, limit, minValues: [v] }) // → the cursor sent to the provider carries v as its boundary
+ * ```
+ *
+ * A cursor denotes the strict suffix after one ordered boundary. The
+ * `CursorExpressions.whereFrom` API contract and the ordered-continuation
+ * section of `query/live/ARCHITECTURE.md` authorize the leading-column
+ * boundary and rejection of composite cursor values.
+ *
+ * The reference compares candidate and boundary tuples directly, with explicit
+ * direction and null placement. Production builds an expression; the driver
+ * evaluates that expression against candidate rows and requires the same
+ * Boolean answer. Unsupported composite cursor construction must reject rather
+ * than silently approximate it. A read of the public snapshot still checks
+ * multi-term nullable ordering without claiming composite cursor support.
+ * The grammar covers finite integers, null, undefined, one to four order
+ * terms, and four public Collection rows read after collection.preload() fulfills.
+ * The comparison cut is the return from collection.currentStateAsChanges(),
+ * for zero, partial, full-size and unbounded prefixes. The leading expression
+ * reads a stable nested getter; no unused root alias supplies the same value.
+ * Constructed histories retain full ties and distinct leading values. The
+ * latter distinguish reading the authored path from reading a missing alias.
+ * Calibrations use named histories and let unrelated driver errors propagate.
+ * It does not establish provider ordering, other value types, or a whole
+ * paginated query's acquisition and publication behavior.
+ *
+ * The last property, `cursor.filtered-bounded-scan`, extends the public
+ * snapshot law to a WHERE filter, optimistic state, and larger Collections,
+ * and adds the comparison bound of a bounded scan. Its prose is beside it.
+ * `cursor.filtered-bounded-scan-host` runs the same law over a plain host,
+ * where the gap check can judge the scan's work. `cursor.indexed-snapshot`
+ * reads the same plans through an index and with `optimizedOnly`, and
+ * `cursor.refused-limit-message` reads the refused limit in each build.
+ * `cursor.where-snapshot-failure` owns what a WHERE snapshot does when one
+ * of its reads fails, and `cursor.throwing-order-read` what an ordered
+ * snapshot does when the read of an order term throws. Their prose is beside
+ * them, at the end of the file.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect, vi } from 'vitest'
 import { currentStateAsChanges } from '../src/collection/change-events.js'
@@ -33,42 +87,6 @@ import type {
   ReadonlyHistory,
   Verdict,
 } from './oracle-config.js'
-
-/**
- * A cursor denotes the strict suffix after one ordered boundary. The
- * `CursorExpressions.whereFrom` API contract and the ordered-continuation
- * section of `query/live/ARCHITECTURE.md` authorize the leading-column
- * boundary and rejection of composite cursor values.
- *
- * The reference compares candidate and boundary tuples directly, with explicit
- * direction and null placement. Production builds an expression; the driver
- * evaluates that expression against candidate rows and requires the same
- * Boolean answer. Unsupported composite cursor construction must reject rather
- * than silently approximate it. A read of the public snapshot still checks
- * multi-term nullable ordering without claiming composite cursor support.
- * The grammar covers finite integers, null, undefined, one to four order
- * terms, and four public Collection rows read after collection.preload() fulfills.
- * The comparison cut is the return from collection.currentStateAsChanges(),
- * for zero, partial, full-size and unbounded prefixes. The leading expression
- * reads a stable nested getter; no unused root alias supplies the same value.
- * Constructed histories retain full ties and distinct leading values. The
- * latter distinguish reading the authored path from reading a missing alias.
- * Calibrations use named histories and let unrelated driver errors propagate.
- * It does not establish provider ordering, other value types, or a whole
- * paginated query's acquisition and publication behavior.
- *
- * The last property, `cursor.filtered-bounded-scan`, extends the public
- * snapshot law to a WHERE filter, optimistic state, and larger Collections,
- * and adds the comparison bound of a bounded scan. Its prose is beside it.
- * `cursor.filtered-bounded-scan-host` runs the same law over a plain host,
- * where the gap check can judge the scan's work. `cursor.indexed-snapshot`
- * reads the same plans through an index and with `optimizedOnly`, and
- * `cursor.refused-limit-message` reads the refused limit in each build.
- * `cursor.where-snapshot-failure` owns what a WHERE snapshot does when one
- * of its reads fails, and `cursor.throwing-order-read` what an ordered
- * snapshot does when the read of an order term throws. Their prose is beside
- * them, at the end of the file.
- */
 
 const fixedSeed = 20260930
 

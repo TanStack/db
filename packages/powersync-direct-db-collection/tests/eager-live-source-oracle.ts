@@ -1,6 +1,18 @@
 /**
  * # The direct PowerSync adapter on the shared eager live-source conformance oracle
  *
+ * This oracle owns the direct PowerSync adapter's promise as an eager live
+ * source, checked on the Collection's status, rows, change events and health
+ * at every delivery, failure, restart and cleanup. It owns the production
+ * entries each receiving host passes as `owns`.
+ *
+ * ```ts
+ * await collection.preload()      // → fulfills with status 'ready' once the first complete delivery applies; the rows equal it, values unchanged
+ * collection.subscribeChanges(cb) // → each publication is one whole committed state; folded, the events give the current rows
+ * collection.status               // → after ready, a retried connection failure keeps 'ready' and the rows; health shows it until a successor checkpoint, changed or unchanged, recovers
+ * await collection.cleanup()      // → releases each SDK listener and lease exactly once; a restart is a fresh sync run
+ * ```
+ *
  * A receiving driver for `packages/db-adapter-conformance`. The shared
  * module states the laws, the model, the history grammar, and the check;
  * this file supplies only the production driver in `conformance-driver.ts`

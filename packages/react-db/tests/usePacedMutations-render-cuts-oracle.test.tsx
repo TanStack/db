@@ -1,6 +1,16 @@
 /**
  * # Which render owns a paced mutation callback?
  *
+ * This oracle owns which render's callbacks `usePacedMutations` uses, checked
+ * on the optimistic and persistence callback trace, the public rows and the
+ * identity of `mutate`. It owns `src/usePacedMutations.ts#usePacedMutations`.
+ *
+ * ```ts
+ * usePacedMutations({ onMutate, mutationFn, strategy })  // → a mutate function that keeps its identity when only callbacks change
+ * mutate(text)  // → runs the latest committed render's callbacks, when a later render suspended
+ *               // → runs a new commit's callbacks, when called from a descendant layout effect
+ * ```
+ *
  * `usePacedMutations` exposes callbacks from the latest committed render. A
  * render that suspends cannot replace callbacks used by the visible component.
  * When a later render commits, its callbacks are available before descendant

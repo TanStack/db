@@ -1,5 +1,17 @@
 // @vitest-environment node
 /**
+ * This oracle owns React server rendering's freedom from client-only layout
+ * effects, checked on the raw diagnostics of real React 18 and installed React
+ * 19 server renderers. It owns `src/DbProvider.tsx#DbProvider`,
+ * `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * renderToString(<DbProvider client={client}><Page /></DbProvider>)  // → no layout-effect server diagnostic
+ *                                                                    // → the prepared SSR admission the shared judgment owes
+ * useLiveQuery(() => null)                                           // → returns without that diagnostic, in a server render
+ * ```
+ *
  * Supported React server renders must not report a client-only layout effect.
  * Authority: react-db supports React >=18 and prepared SSR (SSR guide and
  * #2229); React18's diagnostic means a layout effect cannot run on that host.

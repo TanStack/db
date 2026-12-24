@@ -1,3 +1,21 @@
+/**
+ * This oracle owns Query Collection's refetch receipt behind the offline
+ * executor's refresh barrier, checked on the public refetch settlement and
+ * the Collection rows at each barrier cut. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.refetch() // → stays pending while restored durable replay holds provider work, when it received stale data
+ *                            // → then fulfills with fresh rows, after provider settlement and acknowledged outbox cleanup
+ * ```
+ *
+ * QueryDB consumes the same barrier through a real refetch receipt. Promise
+ * settlement alone can leave that consumer waiting if the executor retains a
+ * field the adapter still treats as active. This receiving path therefore feeds
+ * public refetch settlement and rows into the same independent judgment in executor-refresh-barrier-oracle.ts.
+ * The established offline-refresh e2e contract supplies the stale-read premise.
+ * It uses controlled Node/jsdom scheduling, not native browser online events.
+ */
 import fc from 'fast-check'
 import { oracleProperty } from '../../db/tests/oracle-property'
 import {
@@ -10,12 +28,6 @@ import type {
   BarrierHistory,
 } from '../../offline-transactions/tests/executor-refresh-barrier-oracle'
 
-// QueryDB consumes the same barrier through a real refetch receipt. Promise
-// settlement alone can leave that consumer waiting if the executor retains a
-// field the adapter still treats as active. This receiving path therefore feeds
-// public refetch settlement and rows into the same independent judgment in executor-refresh-barrier-oracle.ts.
-// The established offline-refresh e2e contract supplies the stale-read premise.
-// It uses controlled Node/jsdom scheduling, not native browser online events.
 const queryBarrierHistory: fc.Arbitrary<BarrierHistory> = fc.record({
   count: fc.integer({ min: 1, max: 3 }),
   overlap: fc.constant(false),

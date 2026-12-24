@@ -1,4 +1,15 @@
 /**
+ * This file owns React's receiving drivers for the shared conformance oracles,
+ * checked on `useLiveQuery` and `useLiveSuspenseQuery` results at each driver
+ * flush cut. Its registrations own `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row: source }))  // → the rows, order, status and result shape the shared contract states after each step
+ * useLiveQuery(pageQuery)                       // → moves the window and keeps its live-query Collection, when only the outer limit or offset changes
+ * useLiveSuspenseQuery(pageQuery)               // → the same page law, with or without a DbClient
+ * ```
+ *
  * React receiving drivers for the shared conformance oracles. Each oracle's
  * law, history grammar, model, and check live in its shared module under
  * packages/db/tests/conformance/; this file supplies React's conformance

@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the local output options that each independent
+ * `useLiveSuspenseQuery` binding keeps, checked on its output Collection and
+ * supplied config references after each committed mount. It owns
+ * `src/DbProvider.tsx#DbProvider` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveSuspenseQuery({ query, gcTime: 0 })      // → an output whose config holds the options this binding declared
+ * useLiveSuspenseQuery({ query, gcTime: 10000 })  // → its own declared options, when it mounts beside the first
+ *                                                 // → the first binding keeps its first output
+ * ```
+ *
  * The shared independent-caller law receives real React Suspense mounts in
  * unscoped and DbClient scopes. Each option varies alone over absent/equal/
  * different declarations, including explicit undefined, with derived, same

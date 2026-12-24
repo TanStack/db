@@ -1,45 +1,21 @@
-import fc from 'fast-check'
-import { createCollection, createTransaction } from '@tanstack/db'
-import { afterAll, afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import { NonRetriableError } from '../src/types'
-import { OutboxManager } from '../src/outbox/OutboxManager'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import {
-  FakeStorageAdapter,
-  createTestOfflineEnvironment,
-  gate,
-  turn,
-} from './harness'
-import {
-  atOracleCheckpoint,
-  captureUnhandledRejections,
-  cleanupOfflineOracle,
-  useControlledClock,
-} from './oracle-lifecycle'
-import {
-  checkRestoredState,
-  expectLocalRows,
-  expectedRestoredState,
-  localRows,
-  restoredRows,
-} from './transaction-settlement-restored-model-oracle'
-import type { TestItem } from './harness'
-import type {
-  RestoredHistory,
-  RestoredObservation,
-  RestoredSnapshot,
-} from './transaction-settlement-restored-model-oracle'
-import type { Transaction } from '@tanstack/db'
-import type { OfflineConfig } from '../src/types'
-
 /**
  * # Does each offline transaction settle only from its own durable history?
+ *
+ * This oracle owns each offline transaction's settlement from its own durable
+ * history, checked on commit, `when('settled')` and waiter promises, provider
+ * calls, the outbox and public Collection rows at each provider checkpoint. It
+ * owns `startOfflineExecutor` and `OfflineExecutor`'s
+ * `createOfflineTransaction`, `createOfflineAction`,
+ * `waitForTransactionCompletion`, `rejectTransaction`, `peekOutbox` and
+ * `dispose`.
+ *
+ * ```ts
+ * tx.commit()                                  // → fulfils once mutationFn fulfilled and the outbox deletion was acknowledged
+ *                                              // → rejects with the permanent error and rolls back only its own overlay; peers settle from their own history
+ *                                              // → rejects only its own caller, when its durable admission fails
+ * executor.waitForTransactionCompletion(tx.id) // → settles as that transaction's commit does
+ * startOfflineExecutor({ shouldRetry })        // → true retries and keeps the FIFO head; false terminates only that transaction
+ * ```
  *
  * The README's FIFO, durable-outbox, and NonRetriableError contracts, together
  * with waitForTransactionCompletion's per-ID API, authorize this law:
@@ -175,6 +151,45 @@ import type { OfflineConfig } from '../src/types'
  * (`offline.settlement.*`). Enumerated sources leave UNIT unset. Other campaigns in this
  * file stand aside.
  */
+import fc from 'fast-check'
+import { createCollection, createTransaction } from '@tanstack/db'
+import { afterAll, afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import { NonRetriableError } from '../src/types'
+import { OutboxManager } from '../src/outbox/OutboxManager'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import {
+  FakeStorageAdapter,
+  createTestOfflineEnvironment,
+  gate,
+  turn,
+} from './harness'
+import {
+  atOracleCheckpoint,
+  captureUnhandledRejections,
+  cleanupOfflineOracle,
+  useControlledClock,
+} from './oracle-lifecycle'
+import {
+  checkRestoredState,
+  expectLocalRows,
+  expectedRestoredState,
+  localRows,
+  restoredRows,
+} from './transaction-settlement-restored-model-oracle'
+import type { TestItem } from './harness'
+import type {
+  RestoredHistory,
+  RestoredObservation,
+  RestoredSnapshot,
+} from './transaction-settlement-restored-model-oracle'
+import type { Transaction } from '@tanstack/db'
+import type { OfflineConfig } from '../src/types'
 
 // Every history runs on the controlled clock (see the opening prose).
 let releaseClock: (() => void) | undefined
