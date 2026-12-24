@@ -5057,7 +5057,10 @@ const registerOrderedWindowReplay = () => {
     // copied from production or a source-wide error order.
     oracleProperty({
       id: 'replay.subscription-error-order',
-      law: orderedReplayLaw,
+      law: {
+        ...orderedReplayLaw,
+        limits: `${orderedReplayLaw.limits} The error-order matrix also varies the window offset (0 and 1). It is a legal route to the sibling-replay reach state: removing a parent with a retained acquisition now narrows its logical request, so the earlier route, a replay of the removed key, is gone (ARCHITECTURE, lazy-demand contraction).`,
+      },
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',

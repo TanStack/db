@@ -256,7 +256,7 @@ export class CollectionSubscriber<
       plan,
       keys,
       delta,
-      this.collectionConfigBuilder.liveQueryCollection?._lifecycle.status ===
+      this.collectionConfigBuilder.liveQueryCollection!._lifecycle.status ===
         `error`,
     )
     if (!update.changed) return

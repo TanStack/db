@@ -185,18 +185,6 @@ export class SubsetDemandController {
         (!segment.replaces || equalKeySets(segment.keys, nextKeys)) &&
         !(releaseRemoved && removedKeys.some((key) => segment.keys.has(key))),
     )
-    // A kept segment that holds a removed key keeps its acquisition; its logical
-    // request narrows to the current keys, so a replay or reload loads only them.
-    for (const segment of segments) {
-      if (!removedKeys.some((key) => segment.keys.has(key))) continue
-      const kept = new Map(
-        [...segment.keys].filter(([key]) => nextKeys.has(key)),
-      )
-      const where = inArray(new PropRef(plan.path), [...kept.values()])
-      subscription.narrowSnapshot(segment.where, where)
-      segment.keys = kept
-      segment.where = where
-    }
     const retired = (previous?.segments ?? []).filter(
       (segment) => !segments.includes(segment),
     )
@@ -246,6 +234,20 @@ export class SubsetDemandController {
     // A replacement alone decides the demand: the segments it supersedes are
     // released, and aborted, once it settles.
     let replacement: DemandSegment | undefined
+    // A kept segment that holds a removed key keeps its acquisition; its logical
+    // request narrows to the current keys, so a replay or reload loads only them.
+    const narrowKept = (): void => {
+      for (const segment of segments) {
+        if (!removedKeys.some((key) => segment.keys.has(key))) continue
+        const kept = new Map(
+          [...segment.keys].filter(([key]) => nextKeys.has(key)),
+        )
+        const where = inArray(new PropRef(plan.path), [...kept.values()])
+        subscription.narrowSnapshot(segment.where, where)
+        segment.keys = kept
+        segment.where = where
+      }
+    }
     try {
       if (requestedKeys.size > 0) {
         const segment = createSegment(plan, requestedKeys)
@@ -269,6 +271,7 @@ export class SubsetDemandController {
               ? `Subset demand snapshot did not start`
               : codedMessage(159),
           )
+        narrowKept()
         if (replace) {
           subscription.replaceSnapshots(
             segment.where,
@@ -283,7 +286,7 @@ export class SubsetDemandController {
             this.finishReplacement(subscription, plan.id, segment)
           }
         }
-      }
+      } else narrowKept()
     } finally {
       releaseSegments(subscription, retired)
     }

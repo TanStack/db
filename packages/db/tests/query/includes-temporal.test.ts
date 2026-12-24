@@ -1212,8 +1212,6 @@ function expectContradictoryReplacementStartCrashes(): void {
       return requestCount === 1
     },
     releaseSnapshot,
-    // A retained acquisition narrows its logical request; it releases nothing.
-    narrowSnapshot: () => {},
   } as unknown as CollectionSubscription
   const controller = new SubsetDemandController()
   const plan: LazyDemandPlan = {

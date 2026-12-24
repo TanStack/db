@@ -1533,11 +1533,18 @@ export class CollectionSubscription
    * so a partial shrink keeps its coverage without a new request.
    */
   narrowSnapshot(where: BasicExpression<boolean>, next: BasicExpression<boolean>): void {
+    // The controller narrows only a kept segment, and a kept segment's demand
+    // is always held here (cleanup detaches demand, never drops it while a
+    // segment keeps it), so the lookup cannot miss.
     const demand = this.subsetDemands.find((candidate) =>
       this.requestedWhere(candidate, where),
-    )
-    if (!demand) return
-    const requestOptions = { ...demand.requestOptions, where: next }
+    )!
+    // The request data combines the subscription's own filter as requestSnapshot does.
+    const subWhere = this.options.whereExpression
+    const requestOptions = {
+      ...demand.requestOptions,
+      where: subWhere ? and(subWhere, next) : next,
+    }
     this.requestedSubsetWhere.set(requestOptions, next)
     demand.requestOptions = requestOptions
   }

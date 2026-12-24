@@ -7513,6 +7513,15 @@ async function runLazyHistory(
           ).toEqual(expectedRequests[index]),
         )
       report(step.kind === `reload` || step.kind === `truncate`)
+      // A removed parent releases its demand at once while the query is in error
+      // (maintainer decision, 2026-12-23): no load still in flight holds its key.
+      if (step.kind === `unparent` && query.status === `error`)
+        oracleAssertion(`runLazyHistory:6031`, () =>
+          expect(
+            [...live.values()].filter((keys) => keys.has(step.key)).length,
+            `${label}: loads still holding the removed parent ${step.key}`,
+          ).toBe(0),
+        )
       // A truncate replays the query's demand: the adapter receives a
       // request for every key the query still needs, also one whose load
       // threw, since a throw holds its demand as a rejection does.
@@ -7989,6 +7998,19 @@ describe(`lazy join demand grammar`, () => {
         { kind: `settle-last-fail` },
         { kind: `parent-update`, key: 1 },
       ],
+    },
+    {
+      // The first load failed, so the query is in error. A parent removed from
+      // the segment that still holds it releases that segment at once, and the
+      // segment's other key is requested again (maintainer decision,
+      // 2026-12-23).
+      name: `a parent removed while the first load failed releases its segment at once`,
+      steps: [
+        { kind: `settle-last-fail` },
+        { kind: `parent`, key: 2 },
+        { kind: `unparent`, key: 1 },
+      ],
+      options: { ending: { at: `source-health`, dependents: false } },
     },
     {
       // A replacement that supersedes a load, which then fails, keeps its
