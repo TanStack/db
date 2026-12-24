@@ -58,7 +58,6 @@ import {
   toBooleanPredicate,
 } from '../../db/src/query/compiler/evaluators.js'
 import { queryCollectionOptions } from '../src/query.js'
-import type { QueryCollectionUtils } from '../src/query.js'
 import { registerStartupResourceOracle } from './startup-resources-oracle.js'
 import {
   categorySubset,
@@ -76,6 +75,7 @@ import {
 } from './ownership-lifecycle-support.js'
 import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type { Item, MetadataRecorder } from './ownership-lifecycle-support.js'
+import type { QueryCollectionUtils } from '../src/query.js'
 import type { LoadSubsetOptions } from '@tanstack/db'
 import type { QueryFunctionContext } from '@tanstack/query-core'
 
