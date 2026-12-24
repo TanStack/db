@@ -1427,7 +1427,10 @@ export class CollectionStateManager<
           // write already consumed keeps that state while its mutation is live.
           const liveKeys = new Set<TKey>()
           for (const transaction of this.transactions.values()) {
-            if (transaction.state === `completed` || transaction.state === `failed`)
+            if (
+              transaction.state === `completed` ||
+              transaction.state === `failed`
+            )
               continue
             for (const mutation of transaction.mutations)
               if (mutation.collection === this.collection)
