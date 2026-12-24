@@ -783,7 +783,6 @@ export class CollectionStateManager<
     transaction.collections.add(this.collection)
     if (
       (transaction.state === `pending` || transaction.state === `persisting`) &&
-      !this.discardedTransactions.has(transaction) &&
       (!this.newestActiveTransaction ||
         transaction.compareCreatedAt(this.newestActiveTransaction) > 0)
     ) {
