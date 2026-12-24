@@ -256,6 +256,198 @@ oracleProperty({
 })
 
 /**
+ * A granular subscription's bootstrap completes only on its first row
+ * delivery. A source whose sync starts inside subscribeChanges announces its
+ * loading and ready transitions as status-only publications before its rows,
+ * so the setup's first deliveries carry no rows: they must not complete the
+ * bootstrap. A listener throw on the seed rows still rethrows to the
+ * subscribe() call that owns the setup and releases its record (issue
+ * #2602), and a later subscription seeds from the source's rows. A wholesale
+ * setup suppresses listener delivery until it returns, so it has no
+ * bootstrap throw to rethrow; that mode belongs to the history property
+ * below.
+ */
+type StatusFirstHistory = {
+  activation: `during-subscribe` | `started`
+  throwOn: `seed` | `nothing`
+}
+type StatusFirstExpected = {
+  subscribe: { threw: boolean; error?: string }
+  deliveries: Array<`status` | `rows`>
+  retry: { rows: Array<{ key: string; version: number }>; status: string }
+}
+const statusFirstHistory: fc.Arbitrary<StatusFirstHistory> = fc.record({
+  activation: fc.constantFrom(`during-subscribe` as const, `started` as const),
+  throwOn: fc.constantFrom(`seed` as const, `nothing` as const),
+})
+let statusFirstId = 0
+function statusFirstModel(history: StatusFirstHistory): StatusFirstExpected {
+  const throwing = history.throwOn === `seed`
+  return {
+    subscribe: throwing
+      ? { threw: true, error: `bootstrap throw` }
+      : { threw: false },
+    // A source that starts inside subscribeChanges announces its loading and
+    // ready transitions before its rows - every status change publishes a
+    // synthetic notify - while a started one has nothing left to announce.
+    deliveries:
+      history.activation === `during-subscribe`
+        ? [`status`, `status`, `rows`]
+        : [`rows`],
+    retry: { rows: [{ key: `row`, version: 1 }], status: `ready` },
+  }
+}
+
+oracleProperty<StatusFirstHistory, StatusFirstExpected, StatusFirstHistory>({
+  id: `live-query-observer.status-first-bootstrap`,
+  law: {
+    statement: `For every granular subscription whose setup delivers status-only publications before its first row delivery, a listener throw on that row delivery rethrows to the subscribe() call that owns the setup and releases its record; a status-only publication never completes the bootstrap.`,
+    authority: `Issue #2602, decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-16: a change listener's throw is reported uncaught outside its setup, which still rethrows to its caller. The bootstrap completes only on the first row delivery (docs/contributing/oracle-reviews/2026-12-16-issue-2602-throwing-subscriber.md, round 4).`,
+    limits: `One controlled source that writes one row and marks ready, in granular mode only (a wholesale setup suppresses listener delivery until it returns); the status transitions are that source's loading and ready, and no publication follows the seed.`,
+  },
+  owns: [`src/live-query-observer.ts`],
+  histories: {
+    arbitrary: statusFirstHistory,
+    runs: 32,
+    fixedSeeds: [2229],
+    states: [`status-first`, `throwing-seed`],
+    constructed: [
+      {
+        name: `a status notification precedes a throwing seed`,
+        enters: [`status-first`, `throwing-seed`],
+        build: (generated) => ({
+          ...generated,
+          activation: `during-subscribe` as const,
+          throwOn: `seed` as const,
+        }),
+      },
+      {
+        name: `a throwing seed with no earlier notification`,
+        enters: [`throwing-seed`],
+        build: (generated) => ({
+          ...generated,
+          activation: `started` as const,
+          throwOn: `seed` as const,
+        }),
+      },
+      {
+        name: `a status notification precedes a healthy seed`,
+        enters: [`status-first`],
+        build: (generated) => ({
+          ...generated,
+          activation: `during-subscribe` as const,
+          throwOn: `nothing` as const,
+        }),
+      },
+    ],
+  },
+  model: statusFirstModel,
+  driver: async (history, observe) => {
+    const source = createCollection<Row, string>({
+      id: `status-first-${statusFirstId++}`,
+      getKey: ({ id }) => id,
+      startSync: false,
+      sync: {
+        sync: ({ begin, write, commit, markReady }) => {
+          begin()
+          write({ type: `insert`, value: { id: `row`, version: 1 } })
+          commit()
+          markReady()
+        },
+      },
+    })
+    const observer = createLiveQueryObserver(source)
+    // The first listener's deliveries, as status-only or row batches.
+    const deliveries: Array<`status` | `rows`> = []
+    let thrown: { error: string } | undefined
+    let retryStop: (() => void) | undefined
+    await withOracleCleanup(async () => {
+      if (history.activation === `started`) source.startSyncImmediate()
+      try {
+        observer.subscribe((changes) => {
+          deliveries.push(changes === undefined ? `status` : `rows`)
+          if (history.throwOn === `seed` && changes !== undefined)
+            throw new Error(`bootstrap throw`)
+        })
+      } catch (error) {
+        thrown = { error: (error as Error).message }
+      }
+      observe(
+        `subscribe`,
+        thrown ? { threw: true, error: thrown.error } : { threw: false },
+      )
+      observe(`deliveries`, deliveries)
+      const retryRows = new Map<string, Row>()
+      retryStop = observer.subscribe((changes) => {
+        for (const change of changes ?? []) {
+          if (change.type === `delete`) retryRows.delete(change.key)
+          else retryRows.set(change.key, change.value)
+        }
+      })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      observe(`retry`, {
+        rows: Array.from(retryRows, ([key, value]) => ({
+          key,
+          version: value.version,
+        })),
+        status: observer.getSnapshot().status,
+      })
+      const statusFirst =
+        deliveries.indexOf(`status`) !== -1 &&
+        deliveries.indexOf(`rows`) > deliveries.indexOf(`status`)
+      if (statusFirst) observe(`reach`, `status-first`)
+      if (history.throwOn === `seed`) observe(`reach`, `throwing-seed`)
+    }, [() => retryStop?.(), () => observer.dispose(), () => source.cleanup()])
+  },
+  // The premise first - the status publications and the seed reach the record
+  // in that order - then the law's cut at subscribe, then the released
+  // record's replacement.
+  check: (history, trace, expected) => {
+    const premise = differs(
+      `deliveries`,
+      `a setup delivers each status-only publication before its seed rows`,
+      trace.find((entry) => entry.checkpoint === `deliveries`)?.value,
+      expected.deliveries,
+    )
+    if (premise) return premise
+    const subscribe = differs(
+      `subscribe`,
+      `a granular bootstrap throw reaches its subscribe call`,
+      trace.find((entry) => entry.checkpoint === `subscribe`)?.value,
+      expected.subscribe,
+    )
+    if (subscribe) return subscribe
+    return (
+      differs(
+        `retry`,
+        `a released record seeds the next subscription from the source's rows`,
+        trace.find((entry) => entry.checkpoint === `retry`)?.value,
+        expected.retry,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      // A setup that a status-only publication completes swallows the seed
+      // throw: subscribe returns a live handle for an incomplete start.
+      name: `a status-first throwing seed still rethrows to subscribe`,
+      law: `a granular bootstrap throw reaches its subscribe call`,
+      history: {
+        constructed: `a status notification precedes a throwing seed`,
+      },
+      corrupt: (trace) =>
+        trace.some((entry) => entry.checkpoint === `subscribe`)
+          ? trace.map((entry) =>
+              entry.checkpoint === `subscribe`
+                ? { ...entry, value: { threw: false } }
+                : entry,
+            )
+          : undefined,
+    },
+  ],
+})
+
+/**
  * A release retires its logical owner even when application notification throws.
  * Reporting that failure cannot leave the observer attached to zero channels.
  * This is the existing ownership law at teardown rather than construction.
@@ -708,8 +900,39 @@ type Command =
       reactor: number
       peer: number
       reaction: Reaction
+      // The peer listener also throws its own failure, after the reactor in
+      // delivery order when it follows it (issue #2602: every throw is
+      // reported uncaught, not just the first).
+      secondThrower: boolean
+      // Both throwing listeners throw undefined instead of an Error.
+      throwUndefined: boolean
+      // The peer an addPeer reaction subscribes throws on its deferred
+      // seed: the baseline failure retires the record.
+      throwingSeed?: boolean
+      // The addPeer reactor also writes nestedVersion right after the peer
+      // mounts: that write's publication queues behind the peer's seed and
+      // names the peer among its recipients.
+      addPeerWrites?: boolean
     }
   | { type: `dispose` }
+  // A listener subscribes at rest; during its own seed it mounts `peer`,
+  // then `secondPeer`, and then writes `version`. Without a seed call
+  // (wholesale, the first subscriber, or no visible row) it is a plain
+  // subscribe. Only `peer` may throw on its seed; the second peer's seed is
+  // then still queued, and it does not name the first. With `selfThrows` the
+  // listener itself throws after its write, during its own setup, so
+  // subscribe() throws. With `secondPeerVersion` the second peer writes that
+  // version on its own seed, a publication emitted after any setup throw.
+  | {
+      type: `mountOnSeed`
+      listener: number
+      peer: number
+      secondPeer: number
+      version: number
+      throwingSeed: boolean
+      selfThrows: boolean
+      secondPeerVersion: number | undefined
+    }
 
 type RecordedChange =
   | { type: `insert` | `delete`; key: string; version: number }
@@ -737,7 +960,15 @@ type Model = {
 type CommandType = Command[`type`]
 type Reach = {
   commands: Record<CommandType, number>
-  reactions: Record<Reaction, number>
+  reactions: Record<Reaction, number> & {
+    secondThrow: number
+    throwUndefined: number
+    seedThrow: number
+    addPeerWrite: number
+    retiredInFlight: number
+    setupCutOff: number
+    writeAfterSetupCutOff: number
+  }
 }
 type DeliveryMutant =
   | `dropPeerAfterThrow`
@@ -760,9 +991,10 @@ type RunOptions = {
  *
  * Generated subscribe, unsubscribe, publish, and dispose histories drive both
  * granular and wholesale observers. The driver compares exact listener order,
- * multiplicity, raw batches, reconstructed rows, bootstrap flags, and the first
- * surfaced error after every command. Fixed histories prove every command and
- * reaction is reachable; observation mutants calibrate the comparisons.
+ * multiplicity, raw batches, reconstructed rows, bootstrap flags, and, for a
+ * throwing reaction, a normally returning publish with the throw reported
+ * uncaught (issue #2602). Fixed histories prove every command and reaction is
+ * reachable; observation mutants calibrate the comparisons.
  *
  * Hydration, status scheduling, resource ownership, and multi-row layout have
  * separate focused owners. This model stays one-row on purpose: listener
@@ -776,7 +1008,9 @@ type RunOptions = {
 | publication eligibility | subscribe, unsubscribe, add/remove peer during dispatch | notify -> emit -> flushPublications | exact target order, multiplicity, raw batch, reconstructed/direct rows after each command | this generated oracle |
 | FIFO reentry | a listener publishes one nested update | emit -> publicationQueue -> flushPublications | outer delivery precedes nested delivery for every eligible listener | this generated oracle; one nested level per command |
 | disposal | top-level or listener-triggered disposal | dispose -> detach/queue clear | in-flight cutoff and absence of later delivery | this generated oracle |
-| listener failures | ordinary/reentrant/dispose, two failures, thrown undefined | flushPublications failure capture | peer rows and first rethrown error | focused `live-query-observer.test.ts` test `delivers peer publications before reporting a listener failure`; not duplicated here beyond one throwing reactor |
+| listener failures | ordinary/reentrant/dispose, a second throwing listener, thrown undefined | flushPublications failure capture | peer rows, one uncaught report per throwing listener in delivery order, and no surfaced error | this generated oracle and the core publication owner (issue #2602) |
+| setup cut-off | a late subscriber writes and then throws during its own setup; a peer may write again in the same flush | flushPublications inline bootstrap failure | subscribe() throws that listener's error; the listener receives nothing after the throw, not even its own queued write; the other listeners receive the write | this generated oracle (decision 2026-12-22, #2607) |
+| baseline cut-off | a late peer whose deferred seed throws, with a write queued behind its seed (a late subscriber mounts one or two peers and writes during its own seed) or held by the Collection (a listener writes during a rows delivery) | flushPublications deferred-seed retirement | the peer receives its seed and nothing after it, not even the update already queued; the other listeners receive that update | this generated oracle (decision 2026-12-22, #2607); a mid-delivery `unsubscribe()` keeps the in-flight rule |
 | logical subscription identity | same callback subscribed twice | SubscriptionRecord lifecycle | independent teardown/call count | focused `live-query-observer.test.ts` test `treats two subscriptions with the same callback as independent` |
 | readiness/stale ready | unsubscribe/resubscribe and dispose before markReady | status listener -> notify(undefined) | exact ready-notify count | focused `live-query-observer.test.ts` tests `fires the ready notify once...`, `emits exactly one post-bootstrap...`; stale-ready calibration below |
 | hydration handoff | server seed followed by live readiness | DbClient hydrate -> syncHydrationState/handoffHydrationSeed | atomic visible rows/batch at handoff | focused `live-query-observer.test.ts` tests `shows a hydrated result...` and `delivers an atomic hydrated-to-live diff...` |
@@ -796,6 +1030,14 @@ status scheduling, preload, framework wiring, or native boundaries.
  * Grammar controls: fixed reaction histories reconstruct every declared
  * command and callback action, while the two-publication add-peer history
  * distinguishes current-dispatch eligibility from the next publication.
+ * An add-peer reactor may also write right after the peer mounts. During a
+ * rows delivery the Collection holds that write until the observer's queue
+ * drains; a late subscriber that mounts a peer and writes during its own
+ * seed (mountOnSeed) is outside any Collection publication, so its update
+ * queues behind the peer's seed. Only the second separates a cut-off
+ * checked when an update is queued from one checked when it is delivered.
+ * Its second peer's seed is queued too but names only that peer, so the
+ * first peer's cut-off must leave it untouched.
  * Removing listener identity loses peer removal/addition; removing the second
  * version loses FIFO reentry; removing mode loses the bootstrap distinction.
  * Versions span -20..20, listener IDs 0..3, and histories 1..30 commands;
@@ -826,15 +1068,37 @@ const command = fc.oneof(
     reactor: listener,
     peer: listener,
     reaction: fc.constantFrom<Reaction>(...reactions),
+    secondThrower: fc.boolean(),
+    throwUndefined: fc.boolean(),
+    throwingSeed: fc.option(fc.boolean(), { nil: undefined }),
+    addPeerWrites: fc.option(fc.boolean(), { nil: undefined }),
   }),
   fc.record({ type: fc.constant(`dispose` as const) }),
+  fc.record({
+    type: fc.constant(`mountOnSeed` as const),
+    listener,
+    peer: listener,
+    secondPeer: listener,
+    version: fc.integer({ min: -20, max: 20 }),
+    throwingSeed: fc.boolean(),
+    selfThrows: fc.boolean(),
+    secondPeerVersion: fc.option(fc.integer({ min: -20, max: 20 }), {
+      nil: undefined,
+    }),
+  }),
 )
 
 let collectionId = 0
 
 function emptyReach(): Reach {
   return {
-    commands: { subscribe: 0, unsubscribe: 0, publish: 0, dispose: 0 },
+    commands: {
+      subscribe: 0,
+      unsubscribe: 0,
+      publish: 0,
+      dispose: 0,
+      mountOnSeed: 0,
+    },
     reactions: {
       none: 0,
       nested: 0,
@@ -843,6 +1107,13 @@ function emptyReach(): Reach {
       removePeer: 0,
       addPeer: 0,
       dispose: 0,
+      secondThrow: 0,
+      throwUndefined: 0,
+      seedThrow: 0,
+      addPeerWrite: 0,
+      retiredInFlight: 0,
+      setupCutOff: 0,
+      writeAfterSetupCutOff: 0,
     },
   }
 }
@@ -921,6 +1192,130 @@ function subscribeModel(model: Model, mode: Mode, id: number): boolean {
   return true
 }
 
+type MountOnSeedOutcome = {
+  accepted: boolean
+  // The listener's seed call ran its reaction.
+  reacts: boolean
+  peerAdded: boolean
+  secondPeerAdded: boolean
+  seedThrow?: number
+  failures: Array<unknown>
+  // The listener's own setup throw, which subscribe() throws to its caller.
+  setupFailure?: Error
+}
+
+function mountOnSeedModel(
+  model: Model,
+  mode: Mode,
+  commandValue: Extract<Command, { type: `mountOnSeed` }>,
+): MountOnSeedOutcome {
+  // A seed call reaches the listener only for a late granular subscriber
+  // over a visible row; the first subscriber attaches instead, and a
+  // wholesale setup delivers nothing before it returns.
+  const attached = activeListeners(model).length > 0
+  const previousVersion = model.sourceVersion
+  if (!subscribeModel(model, mode, commandValue.listener))
+    return {
+      accepted: false,
+      reacts: false,
+      peerAdded: false,
+      secondPeerAdded: false,
+      failures: [],
+    }
+  if (mode !== `granular` || previousVersion === undefined || !attached)
+    return {
+      accepted: true,
+      reacts: false,
+      peerAdded: false,
+      secondPeerAdded: false,
+      failures: [],
+    }
+  const { listener: id, peer, secondPeer, version } = commandValue
+  const mount = (candidate: number): boolean => {
+    if (candidate === id || model.listeners.get(candidate)?.active) return false
+    model.listeners.set(candidate, { active: true })
+    model.order = [
+      ...model.order.filter((other) => other !== candidate),
+      candidate,
+    ]
+    return true
+  }
+  const peerAdded = mount(peer)
+  const secondPeerAdded = mount(secondPeer)
+  // A listener that throws during its own setup, after its write, is cut
+  // off at the throw: its subscribe() throws, and the observer calls it no
+  // more, not even for the write's update already queued (decision by Kyle
+  // Mathews, GitHub KyleAMathews, 2026-12-22, #2607).
+  const setupFailure = commandValue.selfThrows
+    ? new Error(`listener ${id} failed`)
+    : undefined
+  // The write runs outside any Collection publication, so it is emitted at
+  // once: its update names every listener active now, the peer included.
+  const writes = version !== previousVersion
+  const targets = writes ? activeListeners(model) : []
+  model.sourceVersion = version
+  if (setupFailure) model.listeners.get(id)!.active = false
+  // Each peer's seed was queued at its subscribe, before the write, so it
+  // carries the row as it was then; the seeds are delivered in mount order.
+  let seedThrow: number | undefined
+  const failures: Array<unknown> = []
+  if (peerAdded) {
+    deliver(model, [peer], previousVersion, true, [
+      { type: `insert`, key: `row`, version: previousVersion },
+    ])
+    if (commandValue.throwingSeed) {
+      // The baseline failure reports uncaught and cuts the peer off.
+      seedThrow = peer
+      failures.push(new Error(`listener ${peer} failed`))
+      model.listeners.get(peer)!.active = false
+    }
+  }
+  // The second peer's seed names only that peer, so the first peer's
+  // cut-off does not touch it.
+  if (secondPeerAdded)
+    deliver(model, [secondPeer], previousVersion, true, [
+      { type: `insert`, key: `row`, version: previousVersion },
+    ])
+  // The second peer's write on its seed is emitted then, after every cut-off
+  // above: its update names only the listeners still active, and it is
+  // queued behind the first write's update.
+  const laterVersion = commandValue.secondPeerVersion
+  const laterWrites =
+    secondPeerAdded && laterVersion !== undefined && laterVersion !== version
+  const laterTargets = laterWrites ? activeListeners(model) : []
+  if (laterWrites) model.sourceVersion = laterVersion
+  if (writes)
+    // A peer cut off by its baseline receives no further delivery,
+    // including this update, queued before the throw (decision by Kyle
+    // Mathews, GitHub KyleAMathews, 2026-12-22, #2607).
+    deliver(
+      model,
+      targets.filter(
+        (target) => target !== seedThrow && !(setupFailure && target === id),
+      ),
+      version,
+      false,
+      publicationChanges(version, previousVersion),
+    )
+  if (laterWrites)
+    deliver(
+      model,
+      laterTargets,
+      laterVersion,
+      false,
+      publicationChanges(laterVersion, version),
+    )
+  return {
+    accepted: true,
+    reacts: true,
+    peerAdded,
+    secondPeerAdded,
+    seedThrow,
+    failures,
+    setupFailure,
+  }
+}
+
 function unsubscribeModel(model: Model, id: number): boolean {
   const record = model.listeners.get(id)
   if (!record?.active || model.disposed) return false
@@ -932,24 +1327,34 @@ function publishModel(
   model: Model,
   mode: Mode,
   commandValue: Extract<Command, { type: `publish` }>,
-): { reactor?: number; peer?: number; addedPeer?: boolean; failure?: Error } {
+): {
+  reactor?: number
+  peer?: number
+  addedPeer?: boolean
+  seedThrow?: number
+  failures: Array<{ listener: number; failure: unknown }>
+} {
   const previousVersion = model.sourceVersion
   const changed = previousVersion !== commandValue.version
   model.sourceVersion = commandValue.version
-  if (model.disposed || !changed) return {}
+  if (model.disposed || !changed) return { failures: [] }
   const targets = activeListeners(model)
-  if (targets.length === 0) return {}
+  if (targets.length === 0) return { failures: [] }
   const reactor = targets[commandValue.reactor % targets.length]!
   const peer =
     commandValue.reaction === `addPeer`
       ? commandValue.peer
       : targets[commandValue.peer % targets.length]!
-  const failure =
+  const throwing =
     commandValue.reaction === `throw` || commandValue.reaction === `nestedThrow`
-      ? new Error(`listener ${reactor} failed`)
-      : undefined
+  // Each throwing listener reports its own failure uncaught, once, in
+  // delivery order (issue #2602); a falsy thrown value reports as itself.
+  const failures: Array<{ listener: number; failure: unknown }> = []
+  const failureOf = (id: number) =>
+    commandValue.throwUndefined ? undefined : new Error(`listener ${id} failed`)
   let nestedTargets: Array<number> | undefined
   let lateBootstrap: number | undefined
+  let seedThrow: number | undefined
   let addedPeer = false
   let disposedDuringDelivery = false
 
@@ -962,6 +1367,10 @@ function publishModel(
       false,
       publicationChanges(commandValue.version, previousVersion),
     )
+    if (throwing && id === reactor)
+      failures.push({ listener: id, failure: failureOf(id) })
+    else if (throwing && commandValue.secondThrower && id === peer)
+      failures.push({ listener: id, failure: failureOf(id) })
     if (id !== reactor) continue
     if (
       commandValue.reaction === `nested` ||
@@ -981,28 +1390,54 @@ function publishModel(
           peer,
         ]
         addedPeer = true
-        if (mode === `granular`) lateBootstrap = peer
+        if (mode === `granular`) {
+          lateBootstrap = peer
+          if (commandValue.throwingSeed) seedThrow = peer
+        }
+      }
+      // The reactor then writes: like a nested publication, it reaches every
+      // listener active now, the peer included, after the work already
+      // queued - so after the peer's seed.
+      if (commandValue.addPeerWrites) {
+        model.sourceVersion = commandValue.nestedVersion
+        if (commandValue.nestedVersion !== commandValue.version)
+          nestedTargets = activeListeners(model)
       }
     } else if (commandValue.reaction === `dispose`) {
       disposeModel(model)
       disposedDuringDelivery = true
     }
   }
+  // The late peer's seed was queued before any write the reactor made after
+  // mounting it, so it is delivered first.
+  if (lateBootstrap !== undefined && !disposedDuringDelivery) {
+    deliver(model, [lateBootstrap], commandValue.version, true, [
+      { type: `insert`, key: `row`, version: commandValue.version },
+    ])
+    if (seedThrow !== undefined) {
+      // The added peer's deferred baseline fails after its subscribe
+      // returned: the throw reports uncaught and the record retires - it
+      // receives no later publication (decision by Kyle Mathews, GitHub
+      // KyleAMathews, 2026-12-17, #2607).
+      failures.push({ listener: seedThrow, failure: failureOf(seedThrow) })
+      model.listeners.get(seedThrow)!.active = false
+    }
+  }
   if (nestedTargets && !disposedDuringDelivery) {
+    // A peer whose deferred baseline threw receives no further delivery,
+    // including this update, queued before the throw (decision by Kyle
+    // Mathews, GitHub KyleAMathews, 2026-12-22, #2607). A listener that
+    // unsubscribed mid-delivery is not retired this way: its in-flight rule
+    // is unchanged.
     deliver(
       model,
-      nestedTargets,
+      nestedTargets.filter((id) => id !== seedThrow),
       commandValue.nestedVersion,
       false,
       publicationChanges(commandValue.nestedVersion, commandValue.version),
     )
   }
-  if (lateBootstrap !== undefined && !disposedDuringDelivery) {
-    deliver(model, [lateBootstrap], commandValue.version, true, [
-      { type: `insert`, key: `row`, version: commandValue.version },
-    ])
-  }
-  return { reactor, peer, addedPeer, failure }
+  return { reactor, peer, addedPeer, seedThrow, failures }
 }
 
 function disposeModel(model: Model): void {
@@ -1116,65 +1551,198 @@ async function runHistory(
         reaction: Reaction
         nestedVersion: number
         addedPeer?: boolean
-        failure?: Error
+        // The failure each throwing listener throws, keyed by listener id:
+        // the reactor and, when armed, the peer (issue #2602: every throw is
+        // reported uncaught, not only the first).
+        failures: Map<number, unknown>
+        // Listener ids that have thrown for this publication.
+        fired: Set<number>
+        // The failures are undefined rather than Errors.
+        throwUndefined: boolean
+        // The added peer whose deferred seed throws.
+        seedThrow?: number
+        // The reactor writes nestedVersion right after it mounts the peer.
+        addPeerWrites: boolean
       }
     | undefined
 
+  // A mountOnSeed command's reaction, run by its listener's seed call.
+  let seedReaction:
+    | {
+        listener: number
+        peer: number
+        secondPeer: number
+        version: number
+        peerAdded: boolean
+        secondPeerAdded: boolean
+        failure: unknown
+        // The write changes the row, so its update is published.
+        changes: boolean
+        fired: boolean
+        // The write's publish returned before the peer's seed ran.
+        wrote: boolean
+        // The listener throws this after its write, during its own setup.
+        setupFailure?: Error
+        // The second peer writes this on its own seed.
+        secondPeerVersion: number | undefined
+      }
+    | undefined
+  // A mounted peer that writes a version on its own seed.
+  const seedWriters = new Map<number, number>()
+  // A mounted peer that throws its failure on its own seed.
+  const seedThrowers = new Map<number, unknown>()
+
+  // A listener's bootstrap is its first delivery: during its own subscribe
+  // call, or its queued seed. A later delivery inside that call (a write it
+  // made during its seed) is an ordinary publication.
+  const inlineBootstrapped = new Set<number>()
   const subscribe = (id: number, bootstrapQueued = false): void => {
     reconstructed.set(id, new Map())
+    inlineBootstrapped.delete(id)
     if (bootstrapQueued) queuedBootstraps.add(id)
+    const outerSubscriber = subscribingListener
     subscribingListener = id
-    const unsubscribe = observer.subscribe((changes) => {
-      const rows = reconstructed.get(id)!
-      if (mode === `granular`) {
-        for (const change of changes ?? []) {
-          if (change.type === `delete`) rows.delete(change.key)
-          else rows.set(change.key, change.value)
+    let unsubscribe!: () => void
+    try {
+      unsubscribe = observer.subscribe((changes) => {
+        const rows = reconstructed.get(id)!
+        if (mode === `granular`) {
+          for (const change of changes ?? []) {
+            if (change.type === `delete`) rows.delete(change.key)
+            else rows.set(change.key, change.value)
+          }
+        } else {
+          rows.clear()
+          for (const [key, row] of observer.getSnapshot().state ?? []) {
+            rows.set(key, row)
+          }
         }
-      } else {
-        rows.clear()
-        for (const [key, row] of observer.getSnapshot().state ?? []) {
-          rows.set(key, row)
-        }
-      }
-      actual.push({
-        listener: id,
-        changes: recordedChanges(changes),
-        rows: visibleRows(rows),
-        bootstrap: subscribingListener === id || queuedBootstraps.delete(id),
-      })
+        const inlineBootstrap =
+          subscribingListener === id && !inlineBootstrapped.has(id)
+        if (inlineBootstrap) inlineBootstrapped.add(id)
+        actual.push({
+          listener: id,
+          changes: recordedChanges(changes),
+          rows: visibleRows(rows),
+          bootstrap: inlineBootstrap || queuedBootstraps.delete(id),
+        })
 
-      if (!armed || armed.reactor !== id) return
-      const reaction = armed
-      armed = undefined
-      if (
-        reaction.reaction === `nested` ||
-        reaction.reaction === `nestedThrow`
-      ) {
-        publish(reaction.nestedVersion)
-        reach.reactions[reaction.reaction]++
-      } else if (reaction.reaction === `removePeer`) {
-        unsubscribers.get(reaction.peer)?.()
-        unsubscribers.delete(reaction.peer)
-        reach.reactions.removePeer++
-      } else if (reaction.reaction === `addPeer` && reaction.addedPeer) {
-        subscribe(reaction.peer, mode === `granular`)
-        reach.reactions.addPeer++
-      } else if (reaction.reaction === `dispose`) {
-        observer.dispose()
-        reach.reactions.dispose++
-      } else if (reaction.reaction === `none`) {
-        reach.reactions.none++
-      } else if (reaction.reaction === `throw`) {
-        reach.reactions.throw++
-      }
-      if (reaction.failure) throw reaction.failure
-    })
-    subscribingListener = undefined
+        const onSeed = seedReaction
+        if (onSeed && id === onSeed.listener && !onSeed.fired) {
+          onSeed.fired = true
+          if (onSeed.peerAdded) {
+            if (onSeed.failure !== undefined)
+              seedThrowers.set(onSeed.peer, onSeed.failure)
+            subscribe(onSeed.peer, true)
+          }
+          if (onSeed.secondPeerAdded) {
+            if (onSeed.secondPeerVersion !== undefined)
+              seedWriters.set(onSeed.secondPeer, onSeed.secondPeerVersion)
+            subscribe(onSeed.secondPeer, true)
+          }
+          publish(onSeed.version)
+          onSeed.wrote = true
+          if (onSeed.setupFailure) {
+            // The setup fails while the write's update is already in line
+            // behind it: the state the setup cut-off law speaks about.
+            if (onSeed.changes) reach.reactions.setupCutOff++
+            throw onSeed.setupFailure
+          }
+          return
+        }
+        if (seedWriters.has(id)) {
+          const version = seedWriters.get(id)!
+          seedWriters.delete(id)
+          const writeChanges = version !== current?.version
+          publish(version)
+          // A write emitted after a setup throw in the same flush: the
+          // failed listener must not be among its recipients.
+          if (onSeed?.setupFailure && writeChanges)
+            reach.reactions.writeAfterSetupCutOff++
+          return
+        }
+        if (seedThrowers.has(id)) {
+          const failure = seedThrowers.get(id)
+          seedThrowers.delete(id)
+          reach.reactions.seedThrow++
+          // The baseline fails while the write's update is already in line
+          // behind it: the state the in-flight cut-off law speaks about.
+          if (onSeed?.wrote && onSeed.changes) reach.reactions.retiredInFlight++
+          throw failure
+        }
+
+        if (!armed) return
+        const reaction = armed
+        const isReactor = id === reaction.reactor
+        if (!isReactor && !reaction.failures.has(id)) return
+        if (isReactor) {
+          if (
+            reaction.reaction === `nested` ||
+            reaction.reaction === `nestedThrow`
+          ) {
+            publish(reaction.nestedVersion)
+            reach.reactions[reaction.reaction]++
+          } else if (reaction.reaction === `removePeer`) {
+            unsubscribers.get(reaction.peer)?.()
+            unsubscribers.delete(reaction.peer)
+            reach.reactions.removePeer++
+          } else if (reaction.reaction === `addPeer`) {
+            if (reaction.addedPeer) {
+              subscribe(reaction.peer, mode === `granular`)
+              reach.reactions.addPeer++
+            }
+            if (reaction.addPeerWrites) {
+              publish(reaction.nestedVersion)
+              reach.reactions.addPeerWrite++
+            }
+          } else if (reaction.reaction === `dispose`) {
+            observer.dispose()
+            reach.reactions.dispose++
+          } else if (reaction.reaction === `none`) {
+            reach.reactions.none++
+          } else {
+            // The remaining reaction is `throw`: the thrower fires below.
+            reach.reactions.throw++
+          }
+        }
+        // The reactor has fired; every thrower the model predicts fires once,
+        // undefined included, and then the publication disarms, so the nested
+        // publication of a `nestedThrow` throws on the outer batch only.
+        reaction.fired.add(id)
+        const throwersDone = [...reaction.failures.keys()].every((key) =>
+          reaction.fired.has(key),
+        )
+        if (reaction.fired.has(reaction.reactor) && throwersDone)
+          armed = undefined
+        if (!reaction.failures.has(id)) return
+        if (!isReactor && reaction.seedThrow !== id)
+          reach.reactions.secondThrow++
+        if (reaction.seedThrow === id) reach.reactions.seedThrow++
+        if (reaction.failures.get(id) === undefined)
+          reach.reactions.throwUndefined++
+        throw reaction.failures.get(id)
+      })
+    } finally {
+      subscribingListener = outerSubscriber
+    }
     unsubscribers.set(id, unsubscribe)
   }
 
   let failure: { error: unknown } | undefined
+  // The throwing listener's failure reaches no caller; core reports it
+  // uncaught (issue #2602). Collect each report, and every other uncaught
+  // failure stays collected too so the comparison rejects it.
+  const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+  const uncaught: Array<unknown> = []
+  const predictedFailures: Array<unknown> = []
+  globalThis.queueMicrotask = (callback) =>
+    queueMicrotask(() => {
+      try {
+        callback()
+      } catch (error) {
+        uncaught.push(error)
+      }
+    })
   try {
     for (const [checkpoint, nextCommand] of history.entries()) {
       if (nextCommand.type === `subscribe`) {
@@ -1196,6 +1764,42 @@ async function runHistory(
           unsubscribers.clear()
           reach.commands.dispose++
         }
+      } else if (nextCommand.type === `mountOnSeed`) {
+        const before = model.sourceVersion
+        const outcome = mountOnSeedModel(model, mode, nextCommand)
+        if (outcome.accepted) {
+          seedReaction = outcome.reacts
+            ? {
+                listener: nextCommand.listener,
+                peer: nextCommand.peer,
+                secondPeer: nextCommand.secondPeer,
+                version: nextCommand.version,
+                peerAdded: outcome.peerAdded,
+                secondPeerAdded: outcome.secondPeerAdded,
+                failure: outcome.failures[0],
+                changes: nextCommand.version !== before,
+                fired: false,
+                wrote: false,
+                setupFailure: outcome.setupFailure,
+                secondPeerVersion: nextCommand.secondPeerVersion,
+              }
+            : undefined
+          let setupThrow: { error: unknown } | undefined
+          try {
+            subscribe(nextCommand.listener)
+          } catch (error) {
+            setupThrow = { error }
+          } finally {
+            seedReaction = undefined
+          }
+          // A setup throw reaches subscribe()'s caller, and only then; it
+          // is never reported uncaught (issue #2602).
+          oracleAssertion(`runHistory:mountOnSeed setup outcome`, () =>
+            expect(setupThrow?.error).toBe(outcome.setupFailure),
+          )
+          reach.commands.mountOnSeed++
+          predictedFailures.push(...outcome.failures)
+        }
       } else {
         const expectedOutcome = publishModel(model, mode, nextCommand)
         reach.commands.publish++
@@ -1208,16 +1812,32 @@ async function runHistory(
                 reaction: nextCommand.reaction,
                 nestedVersion: nextCommand.nestedVersion,
                 addedPeer: expectedOutcome.addedPeer,
-                failure: expectedOutcome.failure,
+                seedThrow: expectedOutcome.seedThrow,
+                addPeerWrites: nextCommand.addPeerWrites === true,
+                // The model's throwing listeners, each with its own failure,
+                // undefined included (issue #2602).
+                failures: new Map(
+                  expectedOutcome.failures.map(
+                    ({ listener: thrower, failure: thrown }) =>
+                      [thrower, thrown] as const,
+                  ),
+                ),
+                fired: new Set<number>(),
+                throwUndefined: nextCommand.throwUndefined,
               }
-        let caught: unknown
+        let threw = false
         try {
           publish(nextCommand.version)
-        } catch (error) {
-          caught = error
+        } catch {
+          threw = true
         }
-        oracleAssertion(`runHistory:1184`, () =>
-          expect(caught).toBe(expectedOutcome.failure),
+        // The throwing listener's failure never reaches the writer (issue
+        // #2602): the publish returns normally - a thrown `undefined`
+        // failure is distinguishable from that - and the failure is
+        // reported uncaught, compared once the history ends.
+        oracleAssertion(`runHistory:1184`, () => expect(threw).toBe(false))
+        predictedFailures.push(
+          ...expectedOutcome.failures.map(({ failure: thrown }) => thrown),
         )
         armed = undefined
       }
@@ -1256,11 +1876,21 @@ async function runHistory(
     }
   } catch (error) {
     failure = { error }
+  } finally {
+    globalThis.queueMicrotask = queueMicrotask
   }
   await finishHistory(
     [() => observer.dispose(), () => source.cleanup()],
     failure,
   )
+  // After cleanup, so a missing or duplicated report cannot skip it; the
+  // comparison failure is the history's primary error instead.
+  if (!failure) {
+    for (let index = 0; index < 5; index++) await Promise.resolve()
+    oracleAssertion(`runHistory:throwing listener reports uncaught`, () =>
+      expect(uncaught).toEqual(predictedFailures),
+    )
+  }
   return reach
 }
 
@@ -1275,6 +1905,10 @@ function reactionHistory(reaction: Reaction): Array<Command> {
       reactor: 0,
       peer: reaction === `addPeer` ? 2 : 1,
       reaction,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+      addPeerWrites: false,
     },
   ]
 }
@@ -1282,12 +1916,244 @@ function reactionHistory(reaction: Reaction): Array<Command> {
 // Registration delegates to runHistory's existing independent eligibility
 // model and comparisons. The adapter preserves its assertion object and never
 // converts setup, production, or cleanup failures into comparison verdicts.
+const throwingSeedRetiresHistory = {
+  // The peer an addPeer reaction subscribes throws on its deferred
+  // seed: the throw reports uncaught and the record retires, so a
+  // later publication reaches every surviving listener but not it
+  // (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17,
+  // #2607).
+  name: `a throwing deferred seed retires its record`,
+  enters: [`command:publish`, `reaction:addPeer`, `reaction:seedThrow`],
+  build: (generated: Array<Command>): Array<Command> => [
+    { type: `subscribe` as const, listener: 0 },
+    {
+      type: `publish` as const,
+      version: 1,
+      nestedVersion: 2,
+      reactor: 0,
+      peer: 1,
+      reaction: `addPeer` as const,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: true,
+      addPeerWrites: false,
+    },
+    {
+      type: `publish` as const,
+      version: 3,
+      nestedVersion: 3,
+      reactor: 0,
+      peer: 1,
+      reaction: `none` as const,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+      addPeerWrites: false,
+    },
+    ...generated.slice(0, 25),
+  ],
+}
+
+// The reactor mounts a peer and then writes, in the same callback: the
+// write's update is queued behind the peer's seed and names the peer, so a
+// calm peer receives its seed and then the update.
+function addPeerWriteHistory(throwingSeed: boolean): Array<Command> {
+  return [
+    { type: `subscribe`, listener: 0 },
+    { type: `subscribe`, listener: 1 },
+    {
+      type: `publish`,
+      version: 1,
+      nestedVersion: 2,
+      reactor: 0,
+      peer: 2,
+      reaction: `addPeer`,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed,
+      addPeerWrites: true,
+    },
+  ]
+}
+
+const addPeerWriteCalmHistory = {
+  name: `a reactor writes after mounting a peer`,
+  enters: [`command:publish`, `reaction:addPeer`, `reaction:addPeerWrite`],
+  build: (generated: Array<Command>): Array<Command> => [
+    ...addPeerWriteHistory(false),
+    ...generated.slice(0, 27),
+  ],
+}
+
+const addPeerWriteThrowingHistory = {
+  // A write made while a rows publication is delivered is held by the
+  // Collection until the observer's queue drains, so it is emitted after the
+  // peer's seed has thrown: the cut-off peer is no longer a recipient.
+  name: `a write from a rows delivery follows a peer cut off by its seed`,
+  enters: [
+    `command:publish`,
+    `reaction:addPeer`,
+    `reaction:seedThrow`,
+    `reaction:addPeerWrite`,
+  ],
+  build: (generated: Array<Command>): Array<Command> => [
+    ...addPeerWriteHistory(true),
+    ...generated.slice(0, 27),
+  ],
+}
+
+// A late subscriber's seed is delivered by a flush that starts inside
+// subscribe(), outside any Collection publication. A write made there is
+// emitted at once, so its update is queued behind a peer's seed and names
+// the peer: when that peer's baseline throws, the update is already in line.
+function mountOnSeedHistory(
+  throwingSeed: boolean,
+  selfThrows = false,
+  secondPeerVersion: number | undefined = undefined,
+): Array<Command> {
+  return [
+    { type: `subscribe`, listener: 0 },
+    {
+      type: `publish`,
+      version: 1,
+      nestedVersion: 1,
+      reactor: 0,
+      peer: 0,
+      reaction: `none`,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+      addPeerWrites: false,
+    },
+    {
+      type: `mountOnSeed`,
+      listener: 1,
+      peer: 2,
+      secondPeer: 3,
+      version: 2,
+      throwingSeed,
+      selfThrows,
+      secondPeerVersion,
+    },
+  ]
+}
+
+const mountOnSeedCalmHistory = {
+  name: `a late subscriber mounts a peer and writes during its seed`,
+  enters: [`command:mountOnSeed`],
+  build: (generated: Array<Command>): Array<Command> => [
+    ...mountOnSeedHistory(false),
+    ...generated.slice(0, 27),
+  ],
+}
+
+const retiredInFlightHistory = {
+  // The peer's deferred seed throws while the write's update is queued
+  // behind it: the peer is cut off and receives no further delivery,
+  // including that update, queued before the throw (decision by Kyle
+  // Mathews, GitHub KyleAMathews, 2026-12-22, #2607).
+  name: `a peer cut off by its baseline misses the update queued before it`,
+  enters: [
+    `command:mountOnSeed`,
+    `reaction:seedThrow`,
+    `reaction:retiredInFlight`,
+  ],
+  build: (generated: Array<Command>): Array<Command> => [
+    ...mountOnSeedHistory(true),
+    ...generated.slice(0, 27),
+  ],
+}
+
+const setupCutOffHistory = {
+  // The listener throws during its own setup after its write: subscribe()
+  // throws, and the listener is called no more, not even for the write's
+  // update already queued (decision by Kyle Mathews, GitHub KyleAMathews,
+  // 2026-12-22, #2607).
+  name: `a listener whose setup throws misses its own queued write`,
+  enters: [`command:mountOnSeed`, `reaction:setupCutOff`],
+  build: (generated: Array<Command>): Array<Command> => [
+    ...mountOnSeedHistory(false, true),
+    ...generated.slice(0, 27),
+  ],
+}
+
+const writeAfterSetupCutOffHistory = {
+  // After the listener's setup throw, a peer's write in the same flush is a
+  // new publication: the failed listener is not among its recipients either.
+  name: `a write after a setup throw in the same flush skips the failed listener`,
+  enters: [
+    `command:mountOnSeed`,
+    `reaction:setupCutOff`,
+    `reaction:writeAfterSetupCutOff`,
+  ],
+  build: (generated: Array<Command>): Array<Command> => [
+    ...mountOnSeedHistory(false, true, 3),
+    ...generated.slice(0, 27),
+  ],
+}
+
+// A peer whose deferred seed landed is seeded: a later throw of its own is an
+// ordinary publication's, reported uncaught, and the peer keeps receiving.
+// Only a baseline failure cuts a peer off.
+const seededPeerThrowsHistory = {
+  name: `a peer seeded behind a dispatch throws later as an ordinary listener`,
+  enters: [`command:publish`, `reaction:addPeer`, `reaction:throw`],
+  build: (generated: Array<Command>): Array<Command> => [
+    { type: `subscribe` as const, listener: 0 },
+    {
+      type: `publish` as const,
+      version: 1,
+      nestedVersion: 1,
+      reactor: 0,
+      peer: 1,
+      reaction: `addPeer` as const,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+      addPeerWrites: false,
+    },
+    {
+      type: `publish` as const,
+      version: 2,
+      nestedVersion: 2,
+      reactor: 1,
+      peer: 0,
+      reaction: `throw` as const,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+      addPeerWrites: false,
+    },
+    {
+      type: `publish` as const,
+      version: 3,
+      nestedVersion: 3,
+      reactor: 0,
+      peer: 0,
+      reaction: `none` as const,
+      secondThrower: false,
+      throwUndefined: false,
+      throwingSeed: false,
+      addPeerWrites: false,
+    },
+    ...generated.slice(0, 26),
+  ],
+}
+
 const listenerReachStates = [
   `command:subscribe`,
   `command:unsubscribe`,
   `command:publish`,
   `command:dispose`,
+  `command:mountOnSeed`,
   ...reactions.map((reaction) => `reaction:${reaction}`),
+  `reaction:secondThrow`,
+  `reaction:throwUndefined`,
+  `reaction:seedThrow`,
+  `reaction:addPeerWrite`,
+  `reaction:retiredInFlight`,
+  `reaction:setupCutOff`,
+  `reaction:writeAfterSetupCutOff`,
 ]
 // A calibration runs a production mutant of runHistory and accepts exactly the
 // old rejection: an AssertionError from the eligibility ledger's comparison.
@@ -1316,6 +2182,10 @@ const joiningHistory: Array<Command> = [
     reactor: 0,
     peer: 1,
     reaction: `addPeer`,
+    secondThrower: false,
+    throwUndefined: false,
+    throwingSeed: false,
+    addPeerWrites: false,
   },
   {
     type: `publish`,
@@ -1324,6 +2194,10 @@ const joiningHistory: Array<Command> = [
     reactor: 0,
     peer: 0,
     reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
+    throwingSeed: false,
+    addPeerWrites: false,
   },
 ]
 
@@ -1335,6 +2209,10 @@ const duplicateBootstrapHistory: Array<Command> = [
     reactor: 0,
     peer: 0,
     reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
+    throwingSeed: false,
+    addPeerWrites: false,
   },
   { type: `subscribe`, listener: 0 },
 ]
@@ -1347,6 +2225,10 @@ const versionMarginHistory: Array<Command> = [
     reactor: 0,
     peer: 0,
     reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
+    throwingSeed: false,
+    addPeerWrites: false,
   },
   { type: `subscribe`, listener: 0 },
   {
@@ -1356,6 +2238,10 @@ const versionMarginHistory: Array<Command> = [
     reactor: 0,
     peer: 0,
     reaction: `nested`,
+    secondThrower: false,
+    throwUndefined: false,
+    throwingSeed: false,
+    addPeerWrites: false,
   },
   {
     type: `publish`,
@@ -1364,6 +2250,10 @@ const versionMarginHistory: Array<Command> = [
     reactor: 0,
     peer: 0,
     reaction: `none`,
+    secondThrower: false,
+    throwUndefined: false,
+    throwingSeed: false,
+    addPeerWrites: false,
   },
 ]
 
@@ -1469,15 +2359,27 @@ for (const [mode, id] of [
     id,
     law: {
       statement: `Listeners receive each one-row publication in eligibility order, with the established bootstrap, reentry, disposal, and first-error rules.`,
-      authority: `The existing independent eligibility ledger and contract table in this file.`,
-      limits: `One row, keys and versions in the existing command grammar, at most one nested publication per command; the focused owners retain hydration, multi-row layout, and framework boundaries.`,
+      authority: `The existing independent eligibility ledger and contract table in this file. Decisions by Kyle Mathews (GitHub KyleAMathews), #2607: 2026-12-17, a deferred baseline failure reports uncaught and retires its record; 2026-12-22, that record receives no further delivery, including an update queued before the throw, and likewise a listener whose throw during setup makes subscribe() throw.`,
+      limits: `One row, keys and versions in the existing command grammar, at most one nested publication per command (a nested reaction, or a write right after an added peer); the focused owners retain hydration, multi-row layout, and framework boundaries.`,
     },
     owns: [`src/live-query-observer.ts`],
     histories: {
       arbitrary: fc.array(command, { minLength: 1, maxLength: 30 }),
       runs: 75,
       fixedSeeds: [1813, -1359260562],
-      states: listenerReachStates,
+      // The deferred seed is a granular path: a wholesale setup
+      // suppresses listener delivery until it returns, so its history
+      // only counts the state.
+      states:
+        mode === `granular`
+          ? listenerReachStates
+          : listenerReachStates.filter(
+              (state) =>
+                state !== `reaction:seedThrow` &&
+                state !== `reaction:retiredInFlight` &&
+                state !== `reaction:setupCutOff` &&
+                state !== `reaction:writeAfterSetupCutOff`,
+            ),
       fixed: [
         {
           name: `${mode} one-row version margins retain the no-change boundary`,
@@ -1507,6 +2409,68 @@ for (const [mode, id] of [
             ...generated.slice(0, 27),
           ],
         })),
+        {
+          // Two listeners throw in one publication; every throw is reported
+          // uncaught, not only the first (issue #2602).
+          name: `two throwing listeners publication`,
+          enters: [`command:publish`, `reaction:throw`, `reaction:secondThrow`],
+          build: (generated: Array<Command>) => [
+            { type: `subscribe`, listener: 0 },
+            { type: `subscribe`, listener: 1 },
+            {
+              type: `publish`,
+              version: 1,
+              nestedVersion: 2,
+              reactor: 0,
+              peer: 1,
+              reaction: `throw`,
+              secondThrower: true,
+              throwUndefined: false,
+              throwingSeed: false,
+              addPeerWrites: false,
+            },
+            ...generated.slice(0, 26),
+          ],
+        },
+
+        ...(mode === `granular` ? [throwingSeedRetiresHistory] : []),
+        addPeerWriteCalmHistory,
+        mountOnSeedCalmHistory,
+        ...(mode === `granular`
+          ? [
+              addPeerWriteThrowingHistory,
+              retiredInFlightHistory,
+              seededPeerThrowsHistory,
+              setupCutOffHistory,
+              writeAfterSetupCutOffHistory,
+            ]
+          : []),
+        {
+          // A throwing listener throws undefined; the uncaught report is the
+          // thrown value itself.
+          name: `throwing undefined publication`,
+          enters: [
+            `command:publish`,
+            `reaction:throw`,
+            `reaction:throwUndefined`,
+          ],
+          build: (generated: Array<Command>) => [
+            { type: `subscribe`, listener: 0 },
+            {
+              type: `publish`,
+              version: 1,
+              nestedVersion: 2,
+              reactor: 0,
+              peer: 0,
+              reaction: `throw`,
+              secondThrower: false,
+              throwUndefined: true,
+              throwingSeed: false,
+              addPeerWrites: false,
+            },
+            ...generated.slice(0, 26),
+          ],
+        },
       ],
     },
     model: recordedAssertionJudgment,
@@ -1545,6 +2509,85 @@ async function executeEveryKind() {
     for (const reaction of reactions) {
       await runHistory(mode, reactionHistory(reaction), { reach })
     }
+    await runHistory(
+      mode,
+      [
+        { type: `subscribe`, listener: 0 },
+        { type: `subscribe`, listener: 1 },
+        {
+          type: `publish`,
+          version: 1,
+          nestedVersion: 2,
+          reactor: 0,
+          peer: 1,
+          reaction: `throw`,
+          secondThrower: true,
+          throwUndefined: false,
+          throwingSeed: false,
+          addPeerWrites: false,
+        },
+      ],
+      { reach },
+    )
+    await runHistory(
+      mode,
+      [
+        { type: `subscribe`, listener: 0 },
+        {
+          type: `publish`,
+          version: 1,
+          nestedVersion: 2,
+          reactor: 0,
+          peer: 0,
+          reaction: `throw`,
+          secondThrower: false,
+          throwUndefined: true,
+          throwingSeed: false,
+          addPeerWrites: false,
+        },
+      ],
+      { reach },
+    )
+    await runHistory(
+      mode,
+      [
+        { type: `subscribe`, listener: 0 },
+        {
+          type: `publish`,
+          version: 1,
+          nestedVersion: 2,
+          reactor: 0,
+          peer: 1,
+          reaction: `addPeer`,
+          secondThrower: false,
+          throwUndefined: false,
+          throwingSeed: true,
+          addPeerWrites: false,
+        },
+        {
+          type: `publish`,
+          version: 3,
+          nestedVersion: 3,
+          reactor: 0,
+          peer: 1,
+          reaction: `none`,
+          secondThrower: false,
+          throwUndefined: false,
+          throwingSeed: false,
+          addPeerWrites: false,
+        },
+      ],
+      { reach },
+    )
+  }
+
+  await runHistory(`granular`, addPeerWriteHistory(true), { reach })
+  await runHistory(`granular`, mountOnSeedHistory(true), { reach })
+  await runHistory(`granular`, mountOnSeedHistory(false, true), { reach })
+  await runHistory(`granular`, mountOnSeedHistory(false, true, 3), { reach })
+  for (const mode of [`granular`, `wholesale`] as const) {
+    await runHistory(mode, addPeerWriteHistory(false), { reach })
+    await runHistory(mode, mountOnSeedHistory(false), { reach })
   }
 
   expect(Object.values(reach.commands).every((count) => count > 0)).toBe(true)

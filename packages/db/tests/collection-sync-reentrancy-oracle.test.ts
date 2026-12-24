@@ -64,6 +64,7 @@ import {
   replacement,
   sourceBefore,
   sourceValues,
+  throwingReadyCases,
 } from './collection-sync-reentrancy-ready-grammar-oracle.js'
 import type { Row, SyncOps } from './collection-sync-reentrancy-support.js'
 import type {
@@ -324,12 +325,10 @@ async function runListenerScenario(
 describe(`sync publication reentrancy`, () => {
   // The original ready-callback case, unchanged: its comparisons stay at their
   // cuts, and the enumerated property below runs it once per case.
-  async function runReadyTruncateCase({
-    hook,
-    prior,
-    callback,
-    subscriber,
-  }: ReadyCase): Promise<void> {
+  async function runReadyTruncateCase(
+    hookCase: ReadyCase & { throws?: boolean },
+  ): Promise<void> {
+    const { hook, prior, callback, subscriber } = hookCase
     const persistence = createDeferred<void>()
     let sync!: SyncOps
     const collection = createCollection<Row, number>({
@@ -429,14 +428,55 @@ describe(`sync publication reentrancy`, () => {
         .sort(([a], [b]) => a - b)
     })
     void live.preload()
-    if (hook === `onFirstReady`) collection.onFirstReady(write)
+    // A throwing `onFirstReady` effect still rethrows through the commit: a
+    // ready effect runs before Collection readiness, so the caller learns
+    // its failure. A throwing `status:change` listener is reported uncaught,
+    // as any emitter listener is. Only a change subscriber's throw changes
+    // nothing for anyone (issue #2602). Each hook's write landed first.
+    const readyFailure = new Error(`ready callback failed`)
+    const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+    const uncaught: Array<unknown> = []
+    globalThis.queueMicrotask = (task) =>
+      queueMicrotask(() => {
+        try {
+          task()
+        } catch (error) {
+          uncaught.push(error)
+        }
+      })
+    const ready = () => {
+      write()
+      if (hookCase.throws) throw readyFailure
+    }
+    if (hook === `onFirstReady`) collection.onFirstReady(ready)
     else
       collection.on(`status:change`, ({ status }) => {
-        if (status === `ready`) write()
+        if (status === `ready`) ready()
       })
 
     try {
-      if (prior) apply(prior)
+      let parkedReceipt: { settled: boolean } | undefined
+      if (prior) {
+        apply(prior)
+        // The prior optimistic request holds the source, so an earlier
+        // sync write's receipt parks behind it. The truncate must settle
+        // that parked receipt even when a ready callback or subscriber
+        // throws.
+        sync.begin()
+        sync.write({ type: `insert`, value: { id: 5, value: `parked` } })
+        const receipt = sync.commit()
+        if (receipt !== true) {
+          parkedReceipt = { settled: false }
+          void (receipt as Promise<unknown>).then(
+            () => {
+              parkedReceipt!.settled = true
+            },
+            () => {
+              parkedReceipt!.settled = true
+            },
+          )
+        }
+      }
       expect(
         [...collection.state].map(([key, row]) => [key, row.value]),
       ).toEqual([...overlay(sourceBefore, [prior])])
@@ -446,10 +486,30 @@ describe(`sync publication reentrancy`, () => {
       for (const [id, value] of replacement)
         sync.write({ type: `insert`, value: { id, value } })
       truncating = true
-      expect(sync.commit()).toBe(true)
+      let commitError: unknown
+      let committed: boolean | undefined
+      try {
+        committed = sync.commit() === true
+      } catch (error) {
+        commitError = error
+      }
+      globalThis.queueMicrotask = queueMicrotask
+      if (hookCase.throws && hook === `onFirstReady`)
+        expect(commitError).toBe(readyFailure)
+      else if (hookCase.throws) {
+        // A status listener's throw is reported uncaught; the commit is
+        // untouched.
+        expect(committed).toBe(true)
+      } else expect(committed).toBe(true)
 
       expect(callbackRan).toBe(true)
       await flushPromises()
+      if (parkedReceipt) expect(parkedReceipt.settled).toBe(true)
+      // Only the status listener's throw reports uncaught; every other
+      // case - including the rethrowing onFirstReady effect - reports
+      // nothing.
+      if (hookCase.throws)
+        expect(uncaught).toEqual(hook === `status:change` ? [readyFailure] : [])
       expect(violations).toEqual([])
       const expected = [...overlay(replacement, [prior, callback])].sort(
         ([a], [b]) => a - b,
@@ -467,6 +527,7 @@ describe(`sync publication reentrancy`, () => {
           .sort(([a], [b]) => a - b),
       ).toEqual(expected)
     } finally {
+      globalThis.queueMicrotask = queueMicrotask
       subscription.unsubscribe()
       callbackSubscription?.unsubscribe()
       await live.cleanup()
@@ -483,18 +544,42 @@ describe(`sync publication reentrancy`, () => {
   oracleProperty<(typeof readyCases)[number], Verdict>({
     id: `collection-sync.ready-truncate`,
     law: {
-      statement: `A ready callback that writes during a truncate publishes, with the truncate batch, valid messages for every subscriber after the Collection is ready, ending at the overlay of active intents on the replacement rows.`,
-      authority: `Collection sync truncate and ready-callback contracts stated above`,
-      limits: `The ${readyCases.length} enumerated hook, prior-request, callback-write and subscriber cases over the fixed two-row source and replacement.`,
+      statement: `A ready callback that writes during a truncate publishes, with the truncate batch, valid messages for every subscriber after the Collection is ready, ending at the overlay of active intents on the replacement rows. A throwing ready callback still rethrows through the commit, with its write landed (a ready callback runs before readiness; only a change subscriber's throw is reported uncaught, issue #2602).`,
+      authority: `Collection sync truncate and ready-callback contracts stated above; issue #2602`,
+      limits: `The ${readyCases.length} enumerated hook, prior-request, callback-write, throwing-callback and subscriber cases over the fixed two-row source and replacement.`,
     },
     owns: [`src/collection/sync.ts`],
     histories: readyCases,
     label: ({ hook, callbackName, priorName, subscriber }) =>
-      `publishes valid truncate messages when a ${hook} callback runs ${callbackName} after prior ${priorName} (${subscriber} subscriber)`,
+      `publishes valid truncate messages when a ${hook} callback runs ${callbackName} after prior ${priorName} (${subscriber} subscriber, callback throws)`,
     model: recordedAssertionJudgment,
     driver: (plan, observe) =>
       recordAssertionJudgment(
         `collection-sync.ready-truncate`,
+        plan,
+        observe,
+        () => runReadyTruncateCase(plan),
+      ),
+    check: forwardAssertionJudgment,
+  })
+  // The same grammar with every ready callback throwing after its write:
+  // an `onFirstReady` effect rethrows through the commit; a `status:change`
+  // listener's throw is reported uncaught (issue #2602).
+  oracleProperty<(typeof throwingReadyCases)[number], Verdict>({
+    id: `collection-sync.ready-truncate-throw`,
+    law: {
+      statement: `A ready callback that writes during a truncate and then throws still publishes, with the truncate batch, valid messages for every subscriber after the Collection is ready, ending at the overlay of active intents on the replacement rows; an onFirstReady effect rethrows through the commit with its write landed, while a status:change listener's throw is reported uncaught and the commit returns normally.`,
+      authority: `Collection sync truncate and ready-callback contracts stated above; issue #2602`,
+      limits: `The ${throwingReadyCases.length} throwing-callback twins of the ready-truncate enumeration over the fixed two-row source and replacement.`,
+    },
+    owns: [`src/collection/sync.ts`],
+    histories: throwingReadyCases,
+    label: ({ hook, callbackName, priorName, subscriber }) =>
+      `publishes valid truncate messages when a ${hook} callback runs ${callbackName} after prior ${priorName} (${subscriber} subscriber, callback throws)`,
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(
+        `collection-sync.ready-truncate-throw`,
         plan,
         observe,
         () => runReadyTruncateCase(plan),

@@ -803,7 +803,16 @@ export class CollectionSubscription
           this.publishedRows,
           privateRows,
         )
-        if (replacement.length > 0) this.filteredCallback(replacement)
+        // A subscriber that only listens cannot fail the release that
+        // publishes the replacement: its throw is reported uncaught
+        // (issue #2602).
+        if (replacement.length > 0) {
+          try {
+            this.filteredCallback(replacement)
+          } catch (error) {
+            reportUncaught(error)
+          }
+        }
       }
     } finally {
       // Restore tracking even when a subscriber rejects the replacement.
@@ -1325,7 +1334,14 @@ export class CollectionSubscription
 
   /** Keep direct snapshot reads private while an authoritative replay is open. */
   private publishSnapshot(changes: Array<ChangeMessage<any, any>>): void {
-    if (!this.bufferPrivately(changes)) this.callback(changes)
+    if (this.bufferPrivately(changes)) return
+    // A snapshot request's publication is the request path's own failure
+    // signal: the requesting caller learns the throw (the ordered loader
+    // marks its request failed and releases its lease). This is not a
+    // writer publication; the throwing-subscriber law's uncaught reporting
+    // covers the replay release and publication loops instead (issue
+    // #2602).
+    this.callback(changes)
   }
 
   /**

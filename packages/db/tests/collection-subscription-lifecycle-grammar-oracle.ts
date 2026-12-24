@@ -194,10 +194,12 @@ export const lifecycleCommandArbitrary: fc.Arbitrary<LifecycleCommand> =
       age: fc.constantFrom(`oldest` as const, `newest` as const),
       outcome: fc.constantFrom(`resolve` as const, `reject` as const),
     }),
-    fc.constant({ type: `truncate` as const }),
-    fc.constant({ type: `cleanup` as const }),
-    fc.constant({ type: `restart` as const }),
-    fc.constant({ type: `unsubscribe` as const }),
+    // Records, not fc.constant singletons, so a constructed history that
+    // builds these commands as literals stays takeable for shrinking.
+    fc.record({ type: fc.constant(`truncate` as const) }),
+    fc.record({ type: fc.constant(`cleanup` as const) }),
+    fc.record({ type: fc.constant(`restart` as const) }),
+    fc.record({ type: fc.constant(`unsubscribe` as const) }),
   )
 
 export type LifecycleOwner = {

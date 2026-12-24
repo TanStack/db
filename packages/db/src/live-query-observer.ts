@@ -1,6 +1,6 @@
 import { LiveQueryObserverDisposedError } from './errors.js'
 import { codedMessage, devBuild } from './error-message.js'
-import { runAllCallbacks } from './utils/callbacks.js'
+import { reportUncaught, runAllCallbacks } from './utils/callbacks.js'
 import {
   getLiveQueryStatusFlags,
   getPublicCollection,
@@ -125,6 +125,19 @@ export interface LiveQueryObserver<
 interface SubscriptionRecord<T extends object, TKey extends string | number> {
   listener: LiveQueryObserverListener<T, TKey>
   active: boolean
+  // Set once the record has received its initial delivery. That first
+  // delivery is its bootstrap: a throw belongs to the subscribe() call
+  // that owns setup and rethrows to it. Every later delivery is an
+  // ordinary publication, whose throws are reported uncaught per
+  // listener (issue #2602).
+  seeded?: boolean
+  // Set when setup returned while the bootstrap was still queued behind
+  // another dispatch: its failure reports uncaught and retires the
+  // record, whose caller can no longer receive it (decision by Kyle
+  // Mathews, GitHub KyleAMathews, 2026-12-17, #2607).
+  deferredSeed?: boolean
+  // Retires this record; the same release the subscriber holds.
+  retire?: () => void
 }
 
 interface Publication<T extends object, TKey extends string | number> {
@@ -438,6 +451,8 @@ class LiveQueryObserverImpl<
       this.subscriptions.delete(record)
       if (this.subscriptions.size === 0) this.detach()
     }
+    // The flush retires a record whose deferred baseline fails (below).
+    record.retire = release
     this.subscriptions.add(record)
     const attaching = !this.attached
     try {
@@ -455,6 +470,17 @@ class LiveQueryObserverImpl<
       release()
       throw error
     }
+    // Setup complete: an empty bootstrap delivered nothing, so the first
+    // ordinary publication must not rethrow (issue #2602). A bootstrap
+    // still queued behind another dispatch stays armed: its failure reports
+    // uncaught and retires the record, whose caller can no longer receive
+    // it - a subscription whose baseline never landed receives no later
+    // deltas (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17,
+    // #2607).
+    record.deferredSeed = this.publicationQueue.some((publication) =>
+      publication.targets.includes(record),
+    )
+    if (!record.deferredSeed) record.seeded = true
     return release
   }
 
@@ -679,7 +705,10 @@ class LiveQueryObserverImpl<
   private flushPublications(deliver = true): void {
     if (this.dispatching) return
 
-    let failure: { error: unknown } | undefined
+    // The first bootstrap failure rethrows to its owning subscribe() call;
+    // a later one, whose caller cannot receive it, is reported uncaught
+    // instead of dropped.
+    let seedFailure: { error: unknown } | undefined
     this.dispatching = true
     try {
       // A dispose() during dispatch empties the queue, ending this loop.
@@ -705,10 +734,47 @@ class LiveQueryObserverImpl<
         if (deliver) {
           for (const subRecord of publication.targets) {
             if (this.disposed) break
+            // Each listener gets its own call. A record's bootstrap is its
+            // first row delivery: a throw belongs to the subscribe() call
+            // that owns setup teardown, rethrows after the batch drains, and
+            // releases that record alone. A status notification that arrives
+            // before the snapshot does not complete the bootstrap, so a
+            // throw on the snapshot rows still fails the setup. Every later
+            // delivery is an ordinary publication: its throws are reported
+            // uncaught per listener, as a Collection's publication does, so
+            // one listener's bug stops neither the other listeners nor the
+            // writer (issue #2602).
+            const bootstrap = subRecord.seeded !== true
+            if ((publication.changes?.length ?? 0) > 0) subRecord.seeded = true
             try {
               subRecord.listener(publication.changes)
             } catch (error) {
-              failure ??= { error }
+              if (!bootstrap) {
+                reportUncaught(error)
+                continue
+              }
+              // A failed setup or baseline cuts its record off at the throw:
+              // it leaves every queued recipient list and the subscriptions,
+              // so its listener is called no more, not even for a
+              // publication already in line (decisions by Kyle Mathews,
+              // GitHub KyleAMathews, 2026-12-17 and 2026-12-22, #2607). An
+              // unsubscribe keeps the in-flight rule above.
+              for (const queued of this.publicationQueue) {
+                const at = queued.targets.indexOf(subRecord)
+                if (at !== -1) queued.targets.splice(at, 1)
+              }
+              // A baseline that failed after its setup returned, or a second
+              // setup failure in one flush, has no caller to receive it: it
+              // reports uncaught and the record retires. The first setup
+              // failure leaves only the subscriptions now; it rethrows to its
+              // subscribe(), which releases the record, once the queue drains.
+              if (subRecord.deferredSeed || seedFailure) {
+                reportUncaught(error)
+                subRecord.retire?.()
+              } else {
+                this.subscriptions.delete(subRecord)
+                seedFailure = { error }
+              }
             }
           }
         }
@@ -716,7 +782,7 @@ class LiveQueryObserverImpl<
     } finally {
       this.dispatching = false
     }
-    if (failure) throw failure.error
+    if (seedFailure) throw seedFailure.error
   }
 
   preload(): Promise<void> {

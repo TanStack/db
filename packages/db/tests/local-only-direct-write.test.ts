@@ -111,30 +111,6 @@ describe(`local-only direct writes`, () => {
     expect(orders.get(1)?.value).toBe(`a`)
   })
 
-  // The direct write stores its rows when it publishes them, so a throwing
-  // subscriber cannot undo the write. The call rethrows, and the transaction
-  // still completes instead of staying pending.
-  it(`completes a direct write whose subscriber throws`, async () => {
-    const orders = createOrders()
-    const { created, restore: restoreCreate } =
-      captureCreatedTransactions(orders)
-    const failure = new Error(`subscriber failed`)
-    const subscription = orders.subscribeChanges(() => {
-      throw failure
-    })
-    expect(() => orders.insert({ id: 2, value: `b` })).toThrow(failure)
-    subscription.unsubscribe()
-    restoreCreate()
-
-    expect(orders.get(2)?.value).toBe(`b`)
-    expect(created.map((transaction) => transaction.state)).toEqual([
-      `completed`,
-    ])
-    await expect(created[0]!.when('settled')).resolves.toBe(created[0])
-    // The next direct write still takes the direct path.
-    expect(orders.insert({ id: 3, value: `c` }).state).toBe(`completed`)
-  })
-
   // A subscriber may write the key it was told about, as a normalizing or
   // rejecting subscriber does. The first write stored its rows before that,
   // so it completes and does not throw.
@@ -171,27 +147,6 @@ describe(`local-only direct writes`, () => {
       ])
     })
   }
-
-  // A subscriber may throw a value that is not an Error. The rolled-back
-  // transaction still records an Error, so its receipt names the failure.
-  it(`records an Error when a direct write's subscriber throws a non-Error`, async () => {
-    const orders = createOrders({ onInsert: async () => {} })
-    const { created, restore: restoreCreate } =
-      captureCreatedTransactions(orders)
-    const subscription = orders.subscribeChanges(() => {
-      throw `bad`
-    })
-    try {
-      expect(() => orders.insert({ id: 2, value: `b` })).toThrow(`bad`)
-    } finally {
-      subscription.unsubscribe()
-      restoreCreate()
-    }
-    expect(created.map((transaction) => transaction.state)).toEqual([`failed`])
-    expect(created[0]!.error?.error).toBeInstanceOf(Error)
-    expect(created[0]!.error?.message).toBe(`bad`)
-    await expect(created[0]!.when('settled')).rejects.toBeInstanceOf(Error)
-  })
 
   it(`runs the user's handler for that operation type`, async () => {
     let calls = 0

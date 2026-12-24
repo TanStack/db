@@ -1120,62 +1120,6 @@ describe(`query collection ownership lifecycle`, () => {
     ).toEqual([])
   })
 
-  it(`retains ownership after a publication listener throws`, async () => {
-    const id = `failed-result-publication`
-    const queryKey = [id] as const
-    const initial = { id: `a`, category: `result`, name: `A` }
-    const sibling = { id: `b`, category: `result`, name: `B` }
-    const transient = { id: `c`, category: `result`, name: `C` }
-    const publicationError = new Error(`Publication failed`)
-    const queryClient = createQueryClient()
-    const queryFn = vi.fn(() => Promise.resolve([initial, sibling]))
-    const consoleError = vi.spyOn(console, `error`).mockImplementation(() => {})
-    const collection = createCollection(
-      queryCollectionOptions<Item>({
-        id,
-        queryClient,
-        queryKey,
-        queryFn,
-        getKey: (item) => item.id,
-        startSync: true,
-      }),
-    )
-    cleanups.push(async () => {
-      consoleError.mockRestore()
-      await collection.cleanup()
-      queryClient.clear()
-    })
-
-    await collection.stateWhenReady()
-    let threw = false
-    const subscription = collection.subscribeChanges(() => {
-      if (!threw && collection.has(transient.id)) {
-        threw = true
-        throw publicationError
-      }
-    })
-    cleanups.push(() => Promise.resolve(subscription.unsubscribe()))
-
-    queryClient.setQueryData(queryKey, [initial, sibling, transient])
-    await vi.waitFor(() => expect(threw).toBe(true))
-    queryClient.setQueryData(queryKey, [initial, sibling])
-    await collection._sync.loadSubset({})
-
-    expect(queryFn).toHaveBeenCalledOnce()
-    expect({
-      cache: itemIds(queryClient.getQueryData<Array<Item>>(queryKey) ?? []),
-      synced: itemIds(collection._state.syncedData.values()),
-      source: itemIds(collection.toArray),
-    }).toEqual({
-      cache: [initial.id, sibling.id],
-      synced: [initial.id, sibling.id],
-      source: [initial.id, sibling.id],
-    })
-    expect(
-      persistedOwners(collection._state.syncedMetadata, transient.id),
-    ).toEqual([])
-  })
-
   it(`reports a reentrant initial replacement failure before readiness`, async () => {
     const id = `failed-initial-result-replacement`
     const queryKey = [id] as const

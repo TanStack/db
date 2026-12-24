@@ -8,7 +8,12 @@ import {
 } from '../collection/lifecycle.js'
 import { buildHealthTree, healthNode } from '../collection/health-tree.js'
 import { makeComparator } from '../utils/comparison.js'
-import { reportUncaught, runAllCallbacks } from '../utils/callbacks.js'
+import { sameRowValue } from '../utils.js'
+import {
+  reportUncaught,
+  runAllCallbacks,
+  runAllCallbacksUncaught,
+} from '../utils/callbacks.js'
 import { isVirtualPropName } from '../virtual-props.js'
 import { isFailedStatus } from '../live-query-primitives.js'
 import { getWhereExpression } from './ir.js'
@@ -288,13 +293,7 @@ class Partition {
       (listener) => () => listener(delivered),
     )
     if (rethrow) runAllCallbacks(calls)
-    else
-      for (const call of calls)
-        try {
-          call()
-        } catch (error) {
-          reportUncaught(error)
-        }
+    else runAllCallbacksUncaught(calls)
   }
 
   addListener(group: PartitionGroup, listener: Listener): void {
@@ -395,7 +394,16 @@ class Partition {
     }
     for (const [group, groupChanges] of touched) {
       group.revision = ++this.clock
-      for (const listener of [...group.listeners]) listener(groupChanges)
+      // Each listener gets its own call, and a throw is reported uncaught,
+      // as the status listeners above: a view's bug stops neither its other
+      // subscribers nor the writer (issue #2602).
+      for (const listener of [...group.listeners]) {
+        try {
+          listener(groupChanges)
+        } catch (error) {
+          reportUncaught(error)
+        }
+      }
       this.dropIfUnused(group)
     }
   }
@@ -734,17 +742,30 @@ class PooledLiveQuery {
     // A released partition refills its group here, so seed the filter after.
     this.partition.subscribe()
     const deliver = this.passes ? this.filterChanges(callback) : callback
+    let subscribed = true
     // A held view delivers none of its group's changes.
     const listener: Listener = (changes) => {
       if (this.hold) return
-      if (this.waiting) this.waiting.push(() => deliver(changes))
+      if (this.waiting)
+        // A queued delivery belongs to this registration, not to the
+        // callback two registrations can share: one that retires before
+        // the drain runs it must not publish to the registration that
+        // replaced it, which seeds from the rows the queue's writes left,
+        // and a registration that survives a peer's retirement still
+        // receives its own. It also does not follow its view's end: a
+        // write the drain holds while the view is cleaned up reaches no
+        // consumer (decision by Kyle Mathews, GitHub KyleAMathews,
+        // 2026-12-17, #2607).
+        this.waiting.push(() => {
+          if (subscribed && !this.released && !this.partition.terminated)
+            deliver(changes)
+        })
       else deliver(changes)
     }
     const group = this.partition.group(this.groupKey)
     this.partition.addListener(group, listener)
     this.deliveries.add(deliver)
     this.listenerCount++
-    let subscribed = true
     const unsubscribe = () => {
       if (!subscribed) return
       subscribed = false
@@ -840,14 +861,19 @@ class PooledLiveQuery {
     const held = this.hold
     if (!held || isFailedStatus(this.source.status)) return
     // One reconciliation, from the held rows to the group's rows now, as the
-    // group's own changes. A write a listener makes meanwhile waits behind it.
+    // group's own changes: the value difference only, so a row the reload
+    // rewrote with an equal value delivers no change, and a reload that
+    // reconciles no changes delivers no batch. A write a listener makes
+    // meanwhile waits behind it (decision by Kyle Mathews, GitHub
+    // KyleAMathews, 2026-12-18, #2607).
     const rows = this.group.rows
     const changes: Array<ChangeMessage<Row, string | number>> = []
     for (const [key, value] of held)
       if (!rows.has(key)) changes.push({ type: `delete`, key, value })
     for (const [key, value] of rows.entries()) {
       const previousValue = held.get(key)
-      if (previousValue === value) continue
+      if (previousValue !== undefined && sameRowValue(previousValue, value))
+        continue
       changes.push(
         previousValue
           ? { type: `update`, key, value, previousValue }
@@ -858,26 +884,31 @@ class PooledLiveQuery {
     this.endHold()
     // The status first, so a listener that reads the health tree with it
     // sees the view's new status, then the rows. Each listener gets its own
-    // call, and a throw is reported uncaught, as from a Collection's emitter.
+    // call, and a throw is reported uncaught, as from a Collection's emitter:
+    // a view's bug stops neither its other subscribers nor the reload
+    // (issue #2602). A write a listener queued runs too, waiting behind the
+    // reconciliation as its own call.
     const change = {
       type: `status:change` as const,
       collection: this as unknown as Collection,
       previousStatus: `error` as const,
       status: this.status,
     }
-    for (const listener of [...this.statusListeners])
-      try {
-        listener(change)
-      } catch (error) {
-        reportUncaught(error)
-      }
-    try {
-      if (changes.length > 0)
-        for (const deliver of [...this.deliveries]) deliver(changes)
-    } finally {
-      this.waiting = undefined
-      for (const run of waiting) run()
+    runAllCallbacksUncaught(
+      [...this.statusListeners].map((listener) => () => listener(change)),
+    )
+    if (changes.length > 0)
+      runAllCallbacksUncaught(
+        [...this.deliveries].map((deliver) => () => deliver(changes)),
+      )
+    // Drain the queue while it stays open, so a write a listener makes
+    // during the drain joins behind the queued deliveries instead of
+    // overtaking one; then the reload closes the queue.
+    while (waiting.length > 0) {
+      const runs = waiting.splice(0)
+      runAllCallbacksUncaught(runs.map((run) => () => run()))
     }
+    this.waiting = undefined
   }
 
   preload(): Promise<void> {

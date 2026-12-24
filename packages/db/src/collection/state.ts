@@ -1498,8 +1498,9 @@ export class CollectionStateManager<
       }
 
       // End batching and emit all events (combines any batched events with sync events)
-      // Subscribers and ready callbacks can throw. Keep the first error so
-      // the applied receipts below still settle.
+      // Ready callbacks can throw; a subscriber's throw is reported uncaught
+      // (issue #2602). Keep the first ready error so the applied receipts
+      // below still settle.
       let failure: { error: unknown } | undefined
       const capture = (step: () => void) => {
         try {

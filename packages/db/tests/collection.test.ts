@@ -409,46 +409,6 @@ describe(`Collection`, () => {
     expect(collection._state.transactions.size).toBe(0)
   })
 
-  it(`recomputes every Collection of a rollback when one recompute throws`, async () => {
-    const make = (id: string) => {
-      const options = mockSyncCollectionOptionsNoInitialState<{
-        id: number
-        value: number
-      }>({ id, getKey: (item) => item.id, startSync: true })
-      const collection = createCollection(options)
-      options.utils.begin()
-      options.utils.write({ type: `insert`, value: { id: 1, value: 0 } })
-      options.utils.commit()
-      options.utils.markReady()
-      return collection
-    }
-    const first = make(`rollback-throw-a`)
-    const second = make(`rollback-throw-b`)
-    await Promise.all([first.stateWhenReady(), second.stateWhenReady()])
-
-    const transaction = createTransaction({
-      autoCommit: false,
-      mutationFn: () => Promise.resolve(),
-    })
-    transaction.mutate(() => {
-      first.update(1, (draft) => {
-        draft.value = 1
-      })
-      second.update(1, (draft) => {
-        draft.value = 1
-      })
-    })
-    first.subscribeChanges(() => {
-      throw new Error(`subscriber failed`)
-    })
-
-    expect(() => transaction.rollback()).toThrow(`subscriber failed`)
-    await transaction.when(`settled`).catch(() => undefined)
-
-    expect(second.get(1)).toMatchObject({ id: 1, value: 0 })
-    expect(second._state.transactions.size).toBe(0)
-  })
-
   it(`releases a settled transaction from two Collection instances that share an id`, async () => {
     // Settlement reaches each Collection instance that tracked the
     // transaction. Mutations on two instances with one id share a global key,

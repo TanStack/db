@@ -77,4 +77,16 @@ export const readyCases = ([`onFirstReady`, `status:change`] as const).flatMap(
     ),
 )
 
+// The same enumeration with every ready callback also throwing after its
+// write: an `onFirstReady` effect rethrows through the commit (a ready
+// effect runs before Collection readiness, so the caller learns its
+// failure), while a `status:change` listener's throw is reported uncaught.
+// Only a change subscriber's throw changes nothing for anyone (issue
+// #2602).
+export const throwingReadyCases = readyCases.map((readyCase) => ({
+  ...readyCase,
+  throws: true as const,
+}))
+
 export type ReadyCase = (typeof readyCases)[number]
+export type ThrowingReadyCase = (typeof throwingReadyCases)[number]

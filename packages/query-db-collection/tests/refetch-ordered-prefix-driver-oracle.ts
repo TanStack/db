@@ -289,8 +289,11 @@ export type Run = {
   // a later qualifying reply, even within one public refetch action.
   reportChangeCounts: () => ReadonlyArray<number>
   // Make the next change application fail once: a change subscriber throws
-  // while the refetched rows commit.
+  // while the refetched rows commit. The uncaught report that follows is
+  // captured, and `restoreApplicationCapture` releases the capture.
   failNextApplication: () => void
+  applicationFailures: () => ReadonlyArray<unknown>
+  restoreApplicationCapture: () => void
   // Start an optimistic update of a loaded row whose handler waits until the
   // returned release is called. While it persists, the Collection holds
   // every sync transaction back.
@@ -768,10 +771,36 @@ export async function startRun(
     recordOrderedRoster(`report event returned`)
   })
   let failApplication = false
+  // A change subscriber's throw reaches no caller; core reports it uncaught
+  // (issue #2602). The capture records that report instead of letting it
+  // crash the run, and the cleanup restores the queue.
+  let applicationFailures: Array<unknown> = []
+  let restoreQueueMicrotask: (() => void) | undefined
+  const restoreApplicationCapture = () => {
+    restoreQueueMicrotask?.()
+    restoreQueueMicrotask = undefined
+  }
   items.subscribeChanges(() => {
     recordOrderedRoster(`source publication`)
     if (!failApplication) return
     failApplication = false
+    const queueMicrotask = globalThis.queueMicrotask.bind(globalThis)
+    applicationFailures = []
+    restoreQueueMicrotask = () => {
+      globalThis.queueMicrotask = queueMicrotask
+    }
+    globalThis.queueMicrotask = (callback) =>
+      queueMicrotask(() => {
+        try {
+          callback()
+        } catch (error) {
+          if (
+            (error as Error | undefined)?.message === `change subscriber failed`
+          )
+            applicationFailures.push(error)
+          else throw error
+        }
+      })
     throw new Error(`change subscriber failed`)
   })
 
@@ -994,6 +1023,8 @@ export async function startRun(
     failNextApplication: () => {
       failApplication = true
     },
+    applicationFailures: () => applicationFailures,
+    restoreApplicationCapture: () => restoreApplicationCapture(),
     holdUpdate: (rowId) => hold(`update`, rowId),
     holding: () => releaseHold !== undefined,
     loadedRows: () =>
@@ -1081,6 +1112,9 @@ export async function startRun(
     recordOrderedRoster,
     cleanup: async () => {
       const failures: Array<unknown> = []
+      // A failed history can leave the uncaught capture installed; the next
+      // test in this worker must not run with a patched queueMicrotask.
+      restoreApplicationCapture()
       // A failed history can stop inside a hold. Release it, so its
       // transaction does not outlive this run.
       try {

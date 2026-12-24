@@ -1436,9 +1436,10 @@ async function runBoundedReproof(terms: 1 | 2): Promise<void> {
   expect(failures).toEqual([])
 }
 
-// A change subscriber throws while the refetched first page commits, so
-// that page's rows do not apply. The window then shows its last result or
-// the right one, and the next refetch must restore it.
+// A change subscriber throws while the refetched first page commits. The
+// throw changes nothing (issue #2602): the page's rows apply, the refetch
+// settles, the throw is reported uncaught, and the next refetch keeps the
+// restored window.
 async function runFailedPageApplication(): Promise<void> {
   const scenario: Scenario = {
     encoding: `cursor`,
@@ -1464,12 +1465,13 @@ async function runFailedPageApplication(): Promise<void> {
     ] as const) {
       await run.apply(command)
     }
-    const last = run.windowIds()
     run.failNextApplication()
     await run.refetch({ throwOnError: false })
     await settle()
+    run.restoreApplicationCapture()
     const expected = expectedWindow(run.backend, run.markers, scenario)
-    expect([last, expected]).toContainEqual(run.windowIds())
+    expect(run.windowIds()).toEqual(expected)
+    expect(run.applicationFailures()).toHaveLength(1)
     await run.apply({ type: `refetch` })
     expect(run.windowIds()).toEqual(expected)
   } catch (error) {
