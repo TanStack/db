@@ -8,6 +8,11 @@
  * descending index. It is checked on the keys that
  * `collection.currentStateAsChanges({ where, orderBy, limit })` returns.
  *
+ * ```ts
+ * indexed.currentStateAsChanges({ where, orderBy, limit })   // → the same keys as the unindexed read and the model
+ * indexed.currentStateAsChanges({ orderBy, limit: Number.NaN }) // → throws RangeError on both routes, before any row is read
+ * ```
+ *
  * The rows have distinct priorities, so each order has one correct sequence
  * and tie order is not part of this law (the cursor oracle owns ties). The
  * model takes the live rows that match the optional `group` predicate, sorts

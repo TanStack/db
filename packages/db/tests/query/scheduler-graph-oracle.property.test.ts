@@ -1,15 +1,3 @@
-import { describe } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import { createCollection } from '../../src/collection/index.js'
-import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { createLiveQueryCollection, eq } from '../../src/query/index.js'
-import { scheduleQueryGraphRun } from '../../src/query/live/graph-scheduler.js'
-import { Scheduler, transactionScopedScheduler } from '../../src/scheduler.js'
-import { createTransaction } from '../../src/transactions.js'
-import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
-import type { Collection } from '../../src/collection/index.js'
-import type { ChangeMessage } from '../../src/types.js'
-
 /**
  * This oracle owns `Scheduler`'s topological execution and work guarantees
  * (`src/scheduler.ts`) and live-query graph dependency coalescing
@@ -39,6 +27,17 @@ import type { ChangeMessage } from '../../src/types.js'
  * Limits: tests synchronous in-memory jobs and eager single-row live-query
  * chains (J=12..40) and stacked diamonds (L=3..8).
  */
+import { describe } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { createCollection } from '../../src/collection/index.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { createLiveQueryCollection, eq } from '../../src/query/index.js'
+import { scheduleQueryGraphRun } from '../../src/query/live/graph-scheduler.js'
+import { Scheduler, transactionScopedScheduler } from '../../src/scheduler.js'
+import { createTransaction } from '../../src/transactions.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
+import type { Collection } from '../../src/collection/index.js'
+import type { ChangeMessage } from '../../src/types.js'
 
 type SchedulerDagHistory = {
   topology:
