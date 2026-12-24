@@ -2079,6 +2079,8 @@ type RefusalRoll = {
   markers: number
   owners: { detail: number; shared: number }
   rows: Array<string>
+  // Whether the detail Query still holds data in the Query cache.
+  cached: boolean
 }
 
 function retentionOwnerCount(value: unknown): number {
@@ -2095,7 +2097,7 @@ function retentionOwnerCount(value: unknown): number {
 function refusalRoll(
   storage: ReturnType<typeof createOwnershipStorage> | undefined,
   collection: { toArray: ReadonlyArray<Item> },
-): RefusalRoll {
+): Omit<RefusalRoll, `cached`> {
   if (storage === undefined) {
     return {
       markers: 0,
@@ -2312,6 +2314,9 @@ oracleProperty<
       history.scenario !== `plain-empty` &&
       history.scenario !== `persisted-empty`
     const detail = persisted && held
+    const cached =
+      history.scenario === `plain-cached` ||
+      history.scenario === `persisted-cached`
     const roll: RefusalRoll = persisted
       ? {
           markers: held ? 1 : 0,
@@ -2323,11 +2328,13 @@ oracleProperty<
             ...(detail ? [`detail`] : []),
             ...(held || history.peer ? [`shared`] : []),
           ],
+          cached,
         }
       : {
           markers: 0,
           owners: { detail: 0, shared: 0 },
           rows: history.peer ? [`shared`] : [],
+          cached,
         }
     return {
       before: roll,
@@ -2369,7 +2376,14 @@ oracleProperty<
       })
     }
     const cache = queryClient.getQueryCache()
-    const roll = () => refusalRoll(persisted ? storage : undefined, collection)
+    // The refusal keeps cached Query data as it was before the attempt, so the
+    // roll records whether the detail Query still holds data.
+    const roll = (): RefusalRoll => ({
+      ...refusalRoll(persisted ? storage : undefined, collection),
+      cached: cache
+        .findAll({ queryKey: [id] })
+        .some((query) => detailRows(query.state.data) !== undefined),
+    })
     const live: Array<{ cleanup: () => Promise<void> }> = []
     const subset = (categories: Array<string>) => {
       const query = createLiveQueryCollection((qb) =>
@@ -2532,6 +2546,22 @@ oracleProperty<
     )
   },
   calibrations: [
+    {
+      name: `rejects a refusal that removes the cached detail Query`,
+      history: {
+        constructed: `cached subset refusal keeps Query data and later updates`,
+      },
+      law: `subset refusal rollback`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `afterRefusal`
+            ? {
+                ...entry,
+                value: { ...(entry.value as RefusalRoll), cached: false },
+              }
+            : entry,
+        ),
+    },
     {
       name: `rejects leaked observer after refused observerAdded`,
       history: {
