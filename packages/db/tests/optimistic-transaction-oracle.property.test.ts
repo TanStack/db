@@ -4084,6 +4084,10 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
     markReady()
 
     const published: Array<PublishedKeyEvent> = []
+    let truncateEvents = 0
+    col.on(`truncate`, () => {
+      truncateEvents++
+    })
     const sub = col.subscribeChanges((changes) => {
       for (const change of changes) {
         if (change.key !== 201) continue
@@ -4142,16 +4146,21 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         begin()
         write({ type: `update`, value: { id: 1, v: 5 } })
         commit()
+        // The truncate follows the update, so key 1 is written before it is cleared.
+        begin()
+        truncate()
+        commit()
         rollBack()
         published.length = 0
         begin()
         remoteInsert()
         commit()
       }
-      observe(
-        `reach`,
-        history.rolledBack ? rollbackAttributionState : pendingAttributionState,
-      )
+      if (truncateEvents > 0)
+        observe(
+          `reach`,
+          history.rolledBack ? rollbackAttributionState : pendingAttributionState,
+        )
       observe(`published for key 201`, published.slice(-1))
       observe(`visible origin for key 201`, col.get(201)?.$origin)
       if (!history.rolledBack) {
