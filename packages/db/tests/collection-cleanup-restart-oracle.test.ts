@@ -98,7 +98,9 @@ import {
 import { createDeferred } from '../src/deferred'
 import { Query } from '../src/query/builder/index.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
-import { oracleProperty } from './oracle-config.js'
+import { differs, oracleProperty, pass } from './oracle-config.js'
+import { createTransaction } from '../src/transactions.js'
+import fc from 'fast-check'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -1310,4 +1312,154 @@ describe(`Collection cleanup admission oracle`, () => {
       ),
     check: forwardAssertionJudgment,
   })
+/**
+ * A fresh start after cleanup attributes a source write as a new Collection
+ * would, even when cleanup discarded an optimistic insert on the same key.
+ *
+ * `Collection.cleanup()` discards all of the Collection's state, so the next
+ * `preload()` starts it fresh, as a new Collection would
+ * (docs/guides/error-handling.md, cleanup section). Explicit cleanup clears rows
+ * even while a handler persists (docs/guides/mutations.md). A transaction that
+ * cleanup discarded still sits in the Collection's transaction map, so a later
+ * truncating sync must not let its mutations keep a key local. The history
+ * reaches that path: after the fresh start, a local write on the key completes,
+ * and then a truncating sync prunes the attribution of keys with no live write.
+ * The statement is docs-settled, not a maintainer decision; the maintainer may
+ * veto it in review.
+ */
+type DiscardedAttributionHistory = { sourceValue: number }
+const discardedAttributionState = `source write after a discarded insert, a fresh start, and a truncating commit`
+
+oracleProperty<
+  DiscardedAttributionHistory,
+  { visibleOrigin: string; published: Array<{ type: string; v: number | null; origin: unknown }> }
+>({
+  id: `cleanup-restart.discarded-attribution`,
+  law: {
+    statement: `After cleanup, a fresh start publishes a source write as a new Collection would: $origin remote, even for a key whose optimistic insert was discarded.`,
+    authority: `Docs-settled (maintainer veto in PR review): docs/guides/error-handling.md, cleanup section: "Cleanup discards all of its state, so the next preload() or subscriber starts it fresh, as a new Collection would"; docs/guides/mutations.md: "Explicit cleanup() still clears rows even while a handler persists".`,
+    limits: `One key, one optimistic insert discarded by cleanup, a fresh start by preload(), one completed local write on the same key, one truncating sync with one source insert. Subscribers instead of preload, and writes that fail, are not covered.`,
+  },
+  owns: [`src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`],
+  histories: {
+    arbitrary: fc.record({ sourceValue: fc.integer({ min: 1, max: 50 }) }),
+    runs: 25,
+    fixedSeeds: [20261224],
+    states: [discardedAttributionState],
+    constructed: [
+      {
+        name: `a source write after a discarded insert, a fresh start, and a truncating commit`,
+        enters: [discardedAttributionState],
+        build: (base: DiscardedAttributionHistory): DiscardedAttributionHistory => base,
+      },
+    ],
+  },
+  resolve: (history) => history,
+  model: (history) => ({
+    visibleOrigin: `remote`,
+    published: [{ type: `insert`, v: history.sourceValue, origin: `remote` }],
+  }),
+  driver: async (history, observe) => {
+    let begin!: () => void
+    let write!: (message: { type: `insert`; value: { id: number; v: number } }) => void
+    let commit!: () => void
+    let markReady!: () => void
+    let truncate!: () => void
+    const col = createCollection<{ id: number; v: number }, number>({
+      id: `cleanup-discarded-attribution-${history.sourceValue}`,
+      getKey: (row) => row.id,
+      startSync: true,
+      autoIndex: `off`,
+      onInsert: async () => {},
+      sync: {
+        sync: (actions) => {
+          begin = actions.begin
+          write = actions.write
+          commit = actions.commit
+          markReady = actions.markReady
+          truncate = actions.truncate
+          return () => {}
+        },
+      },
+    })
+    begin()
+    commit()
+    markReady()
+    const published: Array<{ type: string; v: number | null; origin: unknown }> = []
+    const sub = col.subscribeChanges((changes) => {
+      for (const change of changes) {
+        if (change.key !== 201) continue
+        published.push({
+          type: change.type,
+          v: (change.value as { v: number }).v,
+          origin: (change.value as { $origin?: unknown }).$origin,
+        })
+      }
+    })
+    const discarded = createTransaction({ autoCommit: false, mutationFn: async () => {} })
+    void discarded.when(`settled`).catch(() => undefined)
+    discarded.mutate(() => {
+      col.insert({ id: 201, v: 10 })
+    })
+    const local = createTransaction({ autoCommit: false, mutationFn: async () => {} })
+    void local.when(`settled`).catch(() => undefined)
+    try {
+      await col.cleanup()
+      const ready = col.preload()
+      await flushPromises()
+      local.mutate(() => {
+        col.insert({ id: 201, v: 20 })
+      })
+      await local.commit()
+      published.length = 0
+      begin()
+      truncate()
+      write({ type: `insert`, value: { id: 201, v: history.sourceValue } })
+      commit()
+      markReady()
+      await ready
+      observe(`reach`, discardedAttributionState)
+      observe(`visible origin for key 201`, col.get(201)?.$origin)
+      observe(`published for key 201`, published.slice())
+    } finally {
+      sub.unsubscribe()
+      for (const tx of [discarded, local]) if (tx.state === `pending`) tx.rollback()
+      await col.cleanup().catch(() => undefined)
+    }
+  },
+  check: (_plan, observations, expected) => {
+    const observed = (checkpoint: string) =>
+      observations.find((entry) => entry.checkpoint === checkpoint)?.value
+    const visible = observed(`visible origin for key 201`)
+    if (visible !== expected.visibleOrigin)
+      return differs(`visible origin for key 201`, `cleanup discarded attribution`, visible, expected.visibleOrigin) ?? pass
+    return (
+      differs(
+        `published for key 201`,
+        `cleanup discarded attribution`,
+        observed(`published for key 201`),
+        expected.published,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects a fresh-start source write published as local after a discarded insert`,
+      history: { constructed: `a source write after a discarded insert, a fresh start, and a truncating commit` },
+      law: `cleanup discarded attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `published for key 201`
+            ? {
+                ...entry,
+                value: (entry.value as Array<{ type: string; v: number | null; origin: unknown }>).map((event) => ({
+                  ...event,
+                  origin: `local`,
+                })),
+              }
+            : entry,
+        ),
+    },
+  ],
+})
 })
