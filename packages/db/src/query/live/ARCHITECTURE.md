@@ -835,7 +835,9 @@ getters. The signal and subscription references do not change, but their
 lifecycle remains live. Cancellation and release are not data mutations.
 A truncate replay asks again for each retained demand with that demand's
 request data, so an adapter sees the same `where` expression it received
-before the truncate.
+before the truncate. A narrowed acquisition is new request data: its `where` is
+the subscription's own filter, when it has one, combined with the current demand
+keys (docs-settled, subject to review).
 The immutable-demand boundary matrix checks direct and deferred sync startup,
 adapter return and asynchronous settlement, cancellation, and release identity.
 
