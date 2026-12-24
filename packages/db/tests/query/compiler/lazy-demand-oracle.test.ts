@@ -1639,40 +1639,233 @@ describe(`compiled lazy demand oracle`, () => {
     ],
   })
 
+  // --- compound live instances: which Date instance a demand carries ------------
+  // A join by value on a Date column, alone or with a tag, over a sequence of
+  // batches on the active side. After each batch the model predicts the Date
+  // times that demand names: one per live row, equal times coalescing.
+  type LiveInstanceShape =
+    | `single`
+    | `compound-same-secondary`
+    | `compound-distinct-secondary`
+  type LiveInstanceOp =
+    | { op: `insert`; id: number; slot: 1 | 2; tag: `a` | `b` }
+    | { op: `delete`; id: number }
   type LiveInstanceHistory = {
     dateOffset: number
-    joinShape:
-      `single` | `compound-same-secondary` | `compound-distinct-secondary`
-    retireWhich: `first` | `second`
+    joinType: `left` | `right`
+    joinShape: LiveInstanceShape
+    batches: Array<Array<LiveInstanceOp>>
+  }
+  type LiveInstanceTrace = {
+    demanded: Array<Array<number>>
+    states: Array<string>
   }
 
-  oracleProperty<
-    LiveInstanceHistory,
-    { initialDemand: Array<number>; afterDeleteDemand: Array<number> }
-  >({
+  const liveInstanceOpArb: fc.Arbitrary<LiveInstanceOp> = fc.oneof(
+    fc.record({
+      op: fc.constant(`insert` as const),
+      id: fc.integer({ min: 1, max: 4 }),
+      slot: fc.constantFrom<1 | 2>(1, 2),
+      tag: fc.constantFrom<`a` | `b`>(`a`, `b`),
+    }),
+    fc.record({
+      op: fc.constant(`delete` as const),
+      id: fc.integer({ min: 1, max: 4 }),
+    }),
+  )
+  const liveInstanceArb: fc.Arbitrary<LiveInstanceHistory> = fc.record({
+    dateOffset: fc.integer({ min: 1, max: 100 }),
+    joinType: fc.constantFrom<`left` | `right`>(`left`, `right`),
+    joinShape: fc.constantFrom<LiveInstanceShape>(
+      `single`,
+      `compound-same-secondary`,
+      `compound-distinct-secondary`,
+    ),
+    batches: fc.array(
+      fc.array(liveInstanceOpArb, { minLength: 1, maxLength: 3 }),
+      { minLength: 1, maxLength: 6 },
+    ),
+  })
+
+  const liveInstanceTime = (history: LiveInstanceHistory, slot: 1 | 2) =>
+    1_700_000_000_000 + history.dateOffset * 10_000 + slot * 1000
+  // The same-secondary shape pairs every row with one tag.
+  const liveInstanceTag = (
+    shape: LiveInstanceShape,
+    tag: `a` | `b`,
+  ): `a` | `b` => (shape === `compound-same-secondary` ? `a` : tag)
+
+  // Independent model: the Date times demand names after each batch, and the
+  // states the history reaches. Reach is predicted from the plan's rows alone.
+  const predictLiveInstances = (
+    history: LiveInstanceHistory,
+  ): LiveInstanceTrace => {
+    const live = new Map<number, { time: number; tag: `a` | `b` }>()
+    const demanded: Array<Array<number>> = []
+    const states = new Set<string>()
+    if (history.joinType === `right`) states.add(`right join active side`)
+    for (const batch of history.batches) {
+      for (const op of batch) {
+        if (op.op === `insert`) {
+          live.set(op.id, {
+            time: liveInstanceTime(history, op.slot),
+            tag: liveInstanceTag(history.joinShape, op.tag),
+          })
+          continue
+        }
+        const gone = live.get(op.id)
+        if (gone === undefined) continue
+        live.delete(op.id)
+        const partners = [...live.values()].filter(
+          (row) => row.time === gone.time,
+        )
+        if (partners.length === 0) continue
+        if (history.joinShape === `single`) states.add(`single-date-retire`)
+        else if (history.joinShape === `compound-same-secondary`)
+          states.add(`compound-same-secondary-retire`)
+        else if (partners.some((row) => row.tag !== gone.tag))
+          states.add(`distinct tuples sharing one value, then one deleted`)
+      }
+      if (batch.length >= 2 && live.size >= 2)
+        states.add(`multi-row multi-delta batch`)
+      demanded.push([...new Set([...live.values()].map((row) => row.time))].sort(
+        (a, b) => a - b,
+      ))
+    }
+    return { demanded, states: [...states] }
+  }
+
+  async function runLiveInstanceHistory(
+    history: LiveInstanceHistory,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    type Row = { id: number; day: Date; tag: `a` | `b` }
+    const left = createCollection<Row>({
+      id: `live-inst-l-${history.joinShape}-${history.dateOffset}`,
+      getKey: (r) => r.id,
+      sync: { sync: () => {} },
+    })
+    const right = createCollection<Row>({
+      id: `live-inst-r-${history.joinShape}-${history.dateOffset}`,
+      getKey: (r) => r.id,
+      sync: { sync: () => {} },
+    })
+    try {
+      const graph = new D2()
+      const leftInput = graph.newInput<[number, Row]>()
+      const rightInput = graph.newInput<[number, Row]>()
+      const callbacks: Record<string, LazyCollectionCallbacks> = {}
+      const lazySources = new Set<string>()
+      // The demand the callback last delivered, as sorted distinct Date times.
+      let delivered: Array<number> = []
+      const onExpr =
+        history.joinShape === `single`
+          ? new Func(`eq`, [
+              new PropRef([`ev`, `day`]),
+              new PropRef([`sl`, `day`]),
+            ])
+          : new Func(`and`, [
+              new Func(`eq`, [
+                new PropRef([`ev`, `day`]),
+                new PropRef([`sl`, `day`]),
+              ]),
+              new Func(`eq`, [
+                new PropRef([`ev`, `tag`]),
+                new PropRef([`sl`, `tag`]),
+              ]),
+            ])
+      const { pipeline } = compileQuery(
+        {
+          from: new CollectionRef(left, `ev`),
+          join: [
+            {
+              type: history.joinType,
+              from: new CollectionRef(right, `sl`),
+              on: onExpr,
+            },
+          ],
+        },
+        { ev: leftInput, sl: rightInput },
+        { [left.id]: left, [right.id]: right },
+        {},
+        callbacks,
+        lazySources,
+        {},
+        () => {},
+      )
+      for (const state of Object.values(callbacks)) {
+        state.setDemand = (_plan, keys) => {
+          delivered = [
+            ...new Set([...keys].map((key) => (key as Date).getTime())),
+          ].sort((a, b) => a - b)
+        }
+      }
+      pipeline.pipe(output(() => {}))
+      graph.finalize()
+
+      // The rows enter the active side: the right input for a right join.
+      const input = history.joinType === `right` ? rightInput : leftInput
+      const model = new Map<number, Row>()
+      const observed: Array<Array<number>> = []
+      for (const ops of history.batches) {
+        const batch: Array<[[number, Row], number]> = []
+        for (const op of ops) {
+          const existing = model.get(op.id)
+          if (op.op === `insert`) {
+            if (existing) batch.push([[op.id, existing], -1])
+            const row: Row = {
+              id: op.id,
+              day: new Date(liveInstanceTime(history, op.slot)),
+              tag: liveInstanceTag(history.joinShape, op.tag),
+            }
+            model.set(op.id, row)
+            batch.push([[op.id, row], 1])
+          } else if (existing) {
+            model.delete(op.id)
+            batch.push([[op.id, existing], -1])
+          }
+        }
+        if (batch.length > 0) {
+          try {
+            input.sendData(batch)
+            graph.run()
+          } catch (error) {
+            rethrowOracleFailure(error)
+            rejectAt(
+              `live-instance.execution`,
+              error instanceof Error
+                ? error
+                : new Error(`A legal compiled batch threw`, { cause: error }),
+            )
+          }
+        }
+        observed.push(delivered)
+      }
+      observe(`result`, { demanded: observed })
+    } finally {
+      await left.cleanup()
+      await right.cleanup()
+    }
+  }
+
+  oracleProperty<LiveInstanceHistory, LiveInstanceTrace>({
     id: `lazy-demand.compound-live-instance`,
     law: {
       statement: `Public compileQuery setDemand callbacks receive Date keys equal by value to a live contributor's key after one of two equal-timestamp rows is deleted across single-column and compound joins (whether secondary keys match or differ); which of the equal Date instances is passed is unspecified.`,
       authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: demand promises the Date value only, since loadSubset sends values to a backend and object identity is not observable there.`,
-      limits: `Single-column and two-column left joins with two distinct Date instances sharing the same timestamp. Instance identity is outside the law: if app code mutates a deleted row's Date object afterwards, the demand may carry the mutated value.`,
+      limits: `Single-column, same-secondary compound, and distinct-secondary compound left and right joins over two Date timestamps, up to four row ids in up to six batches of one to three inserts or deletes. Instance identity is outside the law: if app code mutates a deleted row's Date object afterwards, the demand may carry the mutated value.`,
     },
     owns: [`src/query/compiler/joins.ts`],
     histories: {
-      arbitrary: fc.record({
-        dateOffset: fc.integer({ min: 1, max: 100 }),
-        joinShape: fc.constantFrom<LiveInstanceHistory[`joinShape`]>(
-          `single`,
-          `compound-same-secondary`,
-          `compound-distinct-secondary`,
-        ),
-        retireWhich: fc.constantFrom<`first` | `second`>(`first`, `second`),
-      }),
+      arbitrary: liveInstanceArb,
       runs: 25,
       fixedSeeds: [20261214],
       states: [
         `single-date-retire`,
         `compound-same-secondary-retire`,
-        `compound-distinct-secondary-retire`,
+        `distinct tuples sharing one value, then one deleted`,
+        `multi-row multi-delta batch`,
+        `right join active side`,
       ],
       constructed: [
         {
@@ -1681,7 +1874,14 @@ describe(`compiled lazy demand oracle`, () => {
           build: (base): LiveInstanceHistory => ({
             ...base,
             joinShape: `single`,
-            retireWhich: `first`,
+            joinType: `left`,
+            batches: [
+              [
+                { op: `insert`, id: 1, slot: 1, tag: `a` },
+                { op: `insert`, id: 2, slot: 1, tag: `a` },
+              ],
+              [{ op: `delete`, id: 1 }],
+            ],
           }),
         },
         {
@@ -1690,152 +1890,91 @@ describe(`compiled lazy demand oracle`, () => {
           build: (base): LiveInstanceHistory => ({
             ...base,
             joinShape: `compound-same-secondary`,
-            retireWhich: `first`,
+            joinType: `left`,
+            batches: [
+              [
+                { op: `insert`, id: 1, slot: 1, tag: `a` },
+                { op: `insert`, id: 2, slot: 1, tag: `a` },
+              ],
+              [{ op: `delete`, id: 1 }],
+            ],
           }),
         },
         {
           name: `deleting first equal-timestamp row keeps the live Date value in setDemand`,
-          enters: [`compound-distinct-secondary-retire`],
+          enters: [`distinct tuples sharing one value, then one deleted`],
           build: (base): LiveInstanceHistory => ({
             ...base,
             joinShape: `compound-distinct-secondary`,
-            retireWhich: `first`,
+            joinType: `left`,
+            batches: [
+              [
+                { op: `insert`, id: 1, slot: 1, tag: `a` },
+                { op: `insert`, id: 2, slot: 1, tag: `b` },
+              ],
+              [{ op: `delete`, id: 1 }],
+            ],
+          }),
+        },
+        {
+          name: `multi-row multi-delta batch keeps every live Date value`,
+          enters: [`multi-row multi-delta batch`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `compound-distinct-secondary`,
+            joinType: `left`,
+            batches: [
+              [
+                { op: `insert`, id: 1, slot: 1, tag: `a` },
+                { op: `insert`, id: 2, slot: 2, tag: `b` },
+                { op: `insert`, id: 3, slot: 1, tag: `b` },
+              ],
+              [
+                { op: `delete`, id: 2 },
+                { op: `insert`, id: 4, slot: 2, tag: `a` },
+              ],
+            ],
+          }),
+        },
+        {
+          name: `right join keeps the live Date value of its active side`,
+          enters: [`right join active side`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `single`,
+            joinType: `right`,
+            batches: [
+              [
+                { op: `insert`, id: 1, slot: 1, tag: `a` },
+                { op: `insert`, id: 2, slot: 1, tag: `a` },
+              ],
+              [{ op: `delete`, id: 1 }],
+            ],
           }),
         },
       ],
     },
-    // Both rows share one timestamp, and one of them stays live, so the
-    // demand holds that one Date value before and after the delete.
-    model: (history) => {
-      const ts = 1_700_000_000_000 + history.dateOffset * 1000
-      return { initialDemand: [ts], afterDeleteDemand: [ts] }
-    },
+    resolve: (history) => history,
+    model: predictLiveInstances,
     driver: async (history, observe) => {
-      type Ev = { id: number; day: Date; tag: string }
-      type Sl = { id: number; day: Date; tag: string }
-      const left = createCollection<Ev>({
-        id: `live-inst-l-${history.joinShape}-${history.dateOffset}`,
-        getKey: (r) => r.id,
-        sync: { sync: () => {} },
-      })
-      const right = createCollection<Sl>({
-        id: `live-inst-r-${history.joinShape}-${history.dateOffset}`,
-        getKey: (r) => r.id,
-        sync: { sync: () => {} },
-      })
-      try {
-        const ts = 1_700_000_000_000 + history.dateOffset * 1000
-        const dateA = new Date(ts)
-        const dateB = new Date(ts)
-        const graph = new D2()
-        const leftInput = graph.newInput<[number, Ev]>()
-        const rightInput = graph.newInput<[number, Sl]>()
-        const observedSets: Array<Set<unknown>> = []
-        const callbacks: Record<string, LazyCollectionCallbacks> = {}
-        const lazySources = new Set<string>()
-        const onExpr =
-          history.joinShape === `single`
-            ? new Func(`eq`, [
-                new PropRef([`ev`, `day`]),
-                new PropRef([`sl`, `day`]),
-              ])
-            : new Func(`and`, [
-                new Func(`eq`, [
-                  new PropRef([`ev`, `day`]),
-                  new PropRef([`sl`, `day`]),
-                ]),
-                new Func(`eq`, [
-                  new PropRef([`ev`, `tag`]),
-                  new PropRef([`sl`, `tag`]),
-                ]),
-              ])
-        const { pipeline } = compileQuery(
-          {
-            from: new CollectionRef(left, `ev`),
-            join: [
-              {
-                type: `left`,
-                from: new CollectionRef(right, `sl`),
-                on: onExpr,
-              },
-            ],
-          },
-          { ev: leftInput, sl: rightInput },
-          { [left.id]: left, [right.id]: right },
-          {},
-          callbacks,
-          lazySources,
-          {},
-          () => {},
-        )
-        for (const state of Object.values(callbacks)) {
-          state.setDemand = (_plan, keys) => {
-            observedSets.push(new Set(keys))
-          }
-        }
-        pipeline.pipe(output(() => {}))
-        graph.finalize()
-
-        const tagB =
-          history.joinShape === `compound-distinct-secondary` ? `b` : `a`
-        const rowA: Ev = { id: 1, day: dateA, tag: `a` }
-        const rowB: Ev = { id: 2, day: dateB, tag: tagB }
-        leftInput.sendData(
-          new MultiSet([
-            [[1, rowA], 1],
-            [[2, rowB], 1],
-          ]),
-        )
-        graph.run()
-        const initialSet = observedSets[observedSets.length - 1]!
-
-        const retiredRow = history.retireWhich === `first` ? rowA : rowB
-        leftInput.sendData(new MultiSet([[[retiredRow.id, retiredRow], -1]]))
-        graph.run()
-        const afterSet = observedSets[observedSets.length - 1]!
-
-        if (observedSets.length >= 2) {
-          observe(
-            `reach`,
-            history.joinShape === `single`
-              ? `single-date-retire`
-              : history.joinShape === `compound-same-secondary`
-                ? `compound-same-secondary-retire`
-                : `compound-distinct-secondary-retire`,
-          )
-        }
-
-        // Demand compares by value: the distinct timestamps it names.
-        const demandedTimes = (keys: Set<unknown>) =>
-          [...new Set([...keys].map((key) => (key as Date).getTime()))].sort(
-            (a, b) => a - b,
-          )
-        observe(`result`, {
-          initialDemand: demandedTimes(initialSet),
-          afterDeleteDemand: demandedTimes(afterSet),
-        })
-      } finally {
-        await left.cleanup()
-        await right.cleanup()
-      }
+      for (const state of predictLiveInstances(history).states)
+        observe(`reach`, state)
+      await runLiveInstanceHistory(history, observe)
     },
     check: (_history, trace, expected) => {
       const entry = trace.find((item) => item.checkpoint === `result`)
       if (!entry) {
         return violation(`result`, `missing result`, `live key demand value`)
       }
-      const actual = entry.value as {
-        initialDemand: Array<number>
-        afterDeleteDemand: Array<number>
-      }
-      if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-        return violation(
+      const actual = entry.value as { demanded: Array<Array<number>> }
+      return (
+        differs(
           `result.instances`,
-          `expected ${JSON.stringify(expected)}, observed ${JSON.stringify(actual)}`,
           `live key demand value`,
-        )
-      }
-      return pass
+          actual.demanded,
+          expected.demanded,
+        ) ?? pass
+      )
     },
     calibrations: [
       {
@@ -1845,20 +1984,36 @@ describe(`compiled lazy demand oracle`, () => {
         },
         law: `live key demand value`,
         corrupt: (trace) =>
-          trace.map((entry) =>
-            entry.checkpoint === `result`
-              ? {
-                  ...entry,
-                  value: {
-                    ...(entry.value as {
-                      initialDemand: Array<number>
-                      afterDeleteDemand: Array<number>
-                    }),
-                    afterDeleteDemand: [],
-                  },
-                }
-              : entry,
-          ),
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const value = entry.value as { demanded: Array<Array<number>> }
+            return {
+              ...entry,
+              value: {
+                demanded: value.demanded.map((times, index, all) =>
+                  index === all.length - 1 ? [] : times,
+                ),
+              },
+            }
+          }),
+      },
+      {
+        name: `rejects a multi-row batch that drops one live Date value`,
+        history: { constructed: `multi-row multi-delta batch keeps every live Date value` },
+        law: `live key demand value`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const value = entry.value as { demanded: Array<Array<number>> }
+            return {
+              ...entry,
+              value: {
+                demanded: value.demanded.map((times, index, all) =>
+                  index === all.length - 1 ? times.slice(1) : times,
+                ),
+              },
+            }
+          }),
       },
     ],
   })
