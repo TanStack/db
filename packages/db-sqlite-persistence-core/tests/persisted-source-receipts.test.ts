@@ -3100,48 +3100,6 @@ describe(`persistedCollectionOptions`, () => {
     }
   })
 
-  // The last write for a key wins (decision 12 and the row-metadata rules of
-  // 2026-10-05): an insert without metadata names the row's whole metadata,
-  // so it clears an explicit write before it in the same transaction, as it
-  // does outside hydration. Query writes a row before it stamps the row's
-  // owners, so its owners survive.
-  it(`clears row metadata set before a metadata-less insert in the same sync transaction`, async () => {
-    const adapter = createRecordingAdapter()
-    const ownership = { queryCollection: { owners: [`gc:q1`] } }
-    const sync: SyncConfig<Todo, string> = {
-      sync: ({ begin, write, commit, markReady, metadata }) => {
-        begin()
-        metadata?.row.set(`remote-1`, ownership)
-        write({
-          type: `insert`,
-          value: {
-            id: `remote-1`,
-            title: `From remote`,
-          },
-        })
-        commit()
-        markReady()
-      },
-    }
-
-    const collection = createCollection(
-      persistedCollectionOptions<Todo, string>({
-        id: `sync-present`,
-        getKey: (item: Todo) => item.id,
-        sync,
-        persistence: {
-          adapter,
-        },
-      }),
-    )
-
-    await collection.stateWhenReady()
-    await flushAsyncWork()
-
-    expect(adapter.rowMetadata.get(`remote-1`)).toBeUndefined()
-    expect(collection._state.syncedMetadata.get(`remote-1`)).toBeUndefined()
-  })
-
   it(`resets stale row metadata for a metadata-less insert with no queued metadata`, async () => {
     const adapter = createRecordingAdapter()
     adapter.rowMetadata.set(`remote-1`, { stale: true })

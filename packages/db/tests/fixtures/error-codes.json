@@ -19,6 +19,7 @@
   "CollectionChangedDuringSnapshotError": 266,
   "DuplicateKeyError": 16,
   "DuplicateKeySyncError": 17,
+  "MissingSyncRowError": 267,
   "MissingUpdateArgumentError": 18,
   "NoKeysPassedToUpdateError": 19,
   "UpdateKeyNotFoundError": 20,

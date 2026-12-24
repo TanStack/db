@@ -1,28 +1,37 @@
 import type { SessionRecoveryInput } from '../../db/tests/sync-metadata-session-oracle'
 
 /**
- * Response delivery is transport evidence. Only a successful hydration task
- * that read storage supplies a completed model input. Keep outstanding inputs
- * visible so a skipped task cannot silently produce a green comparison.
+ * A completed model input requires a successful hydration task and a storage
+ * observation. The observation can be a read in the task or the journal the
+ * adapter read for the delivered response. Keep outstanding inputs visible
+ * so a skipped task cannot silently produce a green comparison.
  */
-export function createRecoveryRecorder() {
-  const pending = new Set<SessionRecoveryInput>()
-  const completed: Array<SessionRecoveryInput> = []
+export function createRecoveryRecorder<T = SessionRecoveryInput>() {
+  const pending = new Map<T, boolean>()
+  const completed: Array<T> = []
   let generation = 0
   return {
     pendingCount: () => pending.size,
-    delivered: (input: SessionRecoveryInput) => pending.add(input),
-    hydrate: async <T>(task: (read: () => void) => Promise<T>) => {
+    // Capture before awaiting transport; cleanup invalidates that delivery.
+    captureDeliveryGeneration: () => generation,
+    delivered: (
+      input: T,
+      readJournal = false,
+      deliveryGeneration = generation,
+    ) => {
+      if (deliveryGeneration !== generation) return
+      pending.set(input, readJournal)
+    },
+    hydrate: async <TResult>(task: (read: () => void) => Promise<TResult>) => {
       const inputs = [...pending]
       const started = generation
       let reads = 0
       const result = await task(() => reads++)
       if (started !== generation) return result
-      if (inputs.length && reads === 0)
+      if (reads === 0 && inputs.some(([, readJournal]) => !readJournal))
         throw new Error(`recovery response completed no storage observation`)
-      for (const input of inputs) {
-        pending.delete(input)
-        completed.push(input)
+      for (const [input] of inputs) {
+        if (pending.delete(input)) completed.push(input)
       }
       return result
     },

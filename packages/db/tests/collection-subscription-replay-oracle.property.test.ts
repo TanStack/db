@@ -1,5 +1,5 @@
 /**
- * # Does replay replace a source atomically under hostile timing?
+ * # Do raw subscriptions follow applied transactions during replay?
  *
  * This oracle owns replay publication for a Collection subscription under
  * hostile timing, checked on every intermediate `subscribeChanges` batch and on
@@ -7,65 +7,59 @@
  * `src/collection/subscription.ts` and `src/collection/ordered-snapshots.ts`.
  *
  * ```ts
- * begin(); truncate(); write(row); commit() // → the public snapshot changes once, to the newest complete replay's rows
- *                                           // → the last complete snapshot stays, when the replay fails or completes only in part
- *                                           // → an older, failed, aborted or released attempt publishes nothing when it settles
+ * begin(); truncate(); write(row); commit() // → the truncate's deletes, then each accepted partial replacement's rows, reach the callback as they apply
+ *                                           // → a later load failure retracts no applied write
  * subscription.requestSnapshot({ where })   // → its keys are skipped by the next ordered local snapshot, when it runs during a pending replay
  * collection.cleanup()                      // → retires the sync run; its obsolete replay work cannot publish
  * ```
  *
- * Replay rebuilds a subscription while old acquisitions, source writes,
- * optimistic state, callbacks, and cleanup may still be in flight. The public
- * snapshot must change only when the newest complete replay earns authority.
- * Older, failed, aborted, or released work may settle and release resources,
- * but it must not leak rows or overwrite a newer snapshot. A newer replay
- * aborts the older attempts' loads, and an abort ends a load (maintainer
- * decision): the newest replay does not wait for them. An `unloadSubset`
- * that throws is an adapter bug: the subscription reports it uncaught once,
- * and it is not a replay failure, so the replay continues as if the release
- * had succeeded.
- * A direct snapshot can select source rows while replay keeps publication
- * private. A later ordered local snapshot must continue after those selected
- * rows, including during subscriber callback reentry.
+ * The maintainer decision in
+ * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
+ * gives raw Collection subscribers each applied transaction. A truncate
+ * publishes its deletes; each accepted partial replacement publishes its rows.
+ * A later load failure does not retract those writes. Complete graph-result
+ * retention belongs to live queries, which this direct-subscription driver
+ * does not judge.
  *
- * Small scenario records describe source rows, logical demands, replay
- * attempts, settlement order, release points, and later source actions; their
- * grammar lives in collection-subscription-replay-grammar-oracle.ts. Plain
- * Map-based reducers compute the expected snapshot and event batches. The
- * production driver uses real Collection subscriptions, indexes, transactions,
- * and callback reentry. It compares every intermediate publication, not only
- * the final rows.
+ * Before this revision, the model retained the old callback rows until replay
+ * success, including after accepted writes and failures. The distinguishing
+ * new prediction is empty callback rows after an applied truncate, followed
+ * by the applied partial rows while sibling loads remain pending or fail.
+ * Historical stronger-law RED evidence remains in the linked decision record.
  *
- * `collection-subscription-lifecycle-publication-oracle.property.test.ts`
- * owns the general public-row and exact-batch law. This file applies it to
- * replay-specific schedules, including same-key source changes after a failed
- * replay. The Collection `subscribeChanges` contract supplies the public
- * observation. General owner/attempt status is modeled in the lifecycle
- * grammar, and optimistic transaction semantics in the optimistic-history
- * oracle.
+ * Scenario records retain competing attempts, settlement order, releases,
+ * source writes, optimistic transactions, cleanup, and callback reentry.
+ * Independent keyed maps compute each applied transaction's exact batch.
+ * Real subscriptions, indexes and transactions supply observations. Load status,
+ * original errors, stale signals and exact acquisition releases remain checked.
+ * The primary lifecycle publication owner owns the broader public-read law;
+ * this driver covers its direct-subscription replay schedules and selected-key
+ * continuation. It does not establish real-provider or live-query behavior.
  */
 import { fc } from '@fast-check/vitest'
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { createDeferred } from '../src/deferred.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { ReverseIndex } from '../src/indexes/reverse-index.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { DeduplicatedLoadSubset } from '../src/query/subset-dedupe.js'
 import { createTransaction } from '../src/transactions.js'
 import { valueOrderBy } from './collection-subscription-ordered-fixture.js'
 import {
-  oracleFixedSeed,
-  oracleRoute,
-  readOracleRunConfig,
+  isGeneratedOracleCampaign,
+  oracleReplayRequested,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
+import { requirePublicationReach } from './collection-publication-reach-oracle.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
+  rejectAt,
 } from './oracle-assertion-adapter.js'
-import { flushPromises } from './utils.js'
+import { captureMicrotaskErrors, flushPromises } from './utils.js'
 import {
   expectSameSubsetRequest,
   recordPublishedChanges,
@@ -73,9 +67,25 @@ import {
   sortedRows,
 } from './collection-subscription-replay-support.js'
 import {
+  reconstructibleReplayScenarioArbitrary,
   replayScenarioArbitrary,
   rowsArbitrary,
 } from './collection-subscription-replay-grammar-oracle.js'
+import {
+  checkReentry,
+  reentryHistoryArbitrary,
+  reentryLoadSlots,
+  reentryModel,
+  reentryStates,
+  resolveReentryHistory,
+  runReentryHistory,
+} from './collection-subscription-replay-reentry-oracle.js'
+import type {
+  ReentryCheckpoint,
+  ReentryHistory,
+  ReentryLoad,
+  ReentryStep,
+} from './collection-subscription-replay-reentry-oracle.js'
 import type {
   ReplayChange,
   ReplayRow,
@@ -86,10 +96,12 @@ import type {
   ReplayScenario,
   SourceAction,
 } from './collection-subscription-replay-grammar-oracle.js'
+import type { Observation } from './oracle-property.js'
 import type { Collection } from '../src/collection/index.js'
 import type {
   ChangeMessageOrDeleteKeyMessage,
   LoadSubsetOptions,
+  SyncConfig,
 } from '../src/types.js'
 import type { Scheduler } from 'fast-check'
 
@@ -107,6 +119,8 @@ type SourceWrite = {
 type SequentialReplayLoad = {
   rows: ReadonlyArray<ReplayRow>
   outcome: `return` | `throw` | `resolve` | `reject`
+  // Rows of an ordinary source transaction applied after the load settles.
+  after: ReadonlyArray<ReplayRow>
 }
 
 type SequentialReplayScenario = {
@@ -156,6 +170,7 @@ const sequentialReplayScenarioArbitrary: fc.Arbitrary<SequentialReplayScenario> 
           `resolve` as const,
           `reject` as const,
         ),
+        after: rowsArbitrary,
       }),
       { minLength: 1, maxLength: 3 },
     ),
@@ -193,23 +208,40 @@ const optimisticReplayScenarioArbitrary: fc.Arbitrary<OptimisticReplayScenario> 
         maxLength: 3,
       }),
     })
-    .map(({ operation, outcome, serverRetainsTarget, values }) => ({
-      operation,
-      outcome,
-      serverRetainsTarget,
-      initialValue: values[0]!,
-      optimisticValue: values[1]!,
-      serverValue: values[2]!,
-    }))
+    .map(
+      ({ operation, outcome, serverRetainsTarget, values }) => ({
+        operation,
+        outcome,
+        serverRetainsTarget,
+        initialValue: values[0]!,
+        optimisticValue: values[1]!,
+        serverValue: values[2]!,
+      }),
+      // Construction can change an operation without changing its legal
+      // values. Recover the original record so membership and shrinking use
+      // the same distinct-value and schedule grammar as ordinary generation.
+      (value) => {
+        if (typeof value !== `object` || value === null)
+          throw new Error(`Expected an optimistic replay scenario`)
+        const history = value as OptimisticReplayScenario
+        return {
+          operation: history.operation,
+          outcome: history.outcome,
+          serverRetainsTarget: history.serverRetainsTarget,
+          values: [
+            history.initialValue,
+            history.optimisticValue,
+            history.serverValue,
+          ],
+        }
+      },
+    )
 
 function rowsById(
   rows: ReadonlyArray<ReplayRow>,
 ): Map<string | number, ReplayRow> {
   return new Map(rows.map((row) => [row.id, { ...row }]))
 }
-
-// Reach: replacements in which a row changed only by the sign of a zero.
-let zeroSignReplacements = 0
 
 function publicationDiff(
   baseline: ReadonlyMap<string | number, ReplayRow>,
@@ -226,7 +258,6 @@ function publicationDiff(
       })
     } else if (!Object.is(value.value, previousValue.value)) {
       // -0 and 0 are distinct row values.
-      if (value.value === previousValue.value) zeroSignReplacements++
       changes.push({
         type: `update`,
         key,
@@ -243,7 +274,42 @@ function publicationDiff(
   return changes
 }
 
-async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
+const replayPublicationStates = [
+  `applied truncate while replay loads are held`,
+  `applied partial rows while replay loads are held`,
+] as const
+type ReplayPublicationState = (typeof replayPublicationStates)[number]
+
+const replayCompletionProperty = `subscription-replay.completion`
+const replayPublicationCounts = new Map<ReplayPublicationState, number>()
+let countingReplayPublication = false
+beforeEach(({ task }) => {
+  countingReplayPublication =
+    task.suite?.name === replayCompletionProperty &&
+    isGeneratedOracleCampaign(task.name) &&
+    !oracleReplayRequested()
+  replayPublicationCounts.clear()
+})
+afterEach(({ task }) => {
+  if (!countingReplayPublication || task.result?.errors?.length) return
+  expect(
+    replayPublicationStates.filter(
+      (state) => !replayPublicationCounts.get(state),
+    ),
+    `missing replay publication reach: ${task.name}`,
+  ).toEqual([])
+  console.info(
+    replayCompletionProperty,
+    task.name,
+    Object.fromEntries(replayPublicationCounts),
+  )
+})
+
+async function runReplayScenario(
+  scenario: ReplayScenario,
+  reached?: (state: ReplayPublicationState) => void,
+  sourceCheckpoint?: (index: number, signChanged: boolean) => void,
+): Promise<void> {
   let begin!: () => void
   let write!: (
     message: ChangeMessageOrDeleteKeyMessage<ReplayRow, string>,
@@ -260,6 +326,8 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
   const queuedReacquisitions = new Set<ReplayDemandId>()
   const pendingReplays: Array<PendingReplay> = []
   const sourceRows = new Map<string | number, ReplayRow>()
+  let rawPublicationStart: number | undefined
+  const expectedRawBatches: Array<Array<ReplayChange>> = []
   const sourceWrites: Array<SourceWrite> = []
   const expectedSourceWrites: Array<SourceWrite> = []
   const demandWheres = new Map(
@@ -288,7 +356,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
   }
 
   const assertSourceWrites = () => {
-    oracleAssertion('existing comparison at 401', () =>
+    oracleAssertion(`exact source writes`, () =>
       expect(sourceWrites).toEqual(expectedSourceWrites),
     )
   }
@@ -305,6 +373,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       rows: rows.map((row) => ({ ...row })),
     })
     if (!installed || rows.length === 0) return installed
+    const before = new Map(sourceRows)
     begin()
     for (const row of rows) {
       write({
@@ -314,6 +383,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
     }
     commit()
     for (const row of rows) sourceRows.set(row.id, { ...row })
+    if (rawPublicationStart !== undefined) recordRawTransaction(before)
     return true
   }
 
@@ -411,16 +481,34 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
   const assertPublished = (
     expected: ReadonlyMap<string | number, ReplayRow>,
   ) => {
-    oracleAssertion('existing comparison at 522', () =>
+    oracleAssertion(`initial subscriber rows`, () =>
       expect(sortedRows(visible)).toEqual(sortedRows(expected)),
     )
+  }
+
+  // Compute the batch from the authored transaction's effect on rows. Load
+  // settlement and release can change readiness but add no row batch.
+  const recordRawTransaction = (
+    before: ReadonlyMap<string | number, ReplayRow>,
+  ) => {
+    const batch = publicationDiff(before, sourceRows)
+    if (batch.length > 0) expectedRawBatches.push(batch)
+  }
+
+  const assertRawPublication = (checkpoint: string) => {
+    oracleAssertion(checkpoint, () => {
+      expect(sortedRows(visible)).toEqual(sortedRows(sourceRows))
+      expect(
+        publicationBatches.slice(rawPublicationStart).map(sortedChanges),
+      ).toEqual(expectedRawBatches.map(sortedChanges))
+    })
   }
 
   const assertSource = () => {
     const actual = rowsById(
       collection.toArray.map(({ id, value }) => ({ id, value })),
     )
-    oracleAssertion('existing comparison at 529', () =>
+    oracleAssertion(`direct Collection rows`, () =>
       expect(sortedRows(actual)).toEqual(sortedRows(sourceRows)),
     )
   }
@@ -434,11 +522,13 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       write({ type: `delete`, key: action.id })
       commit()
       sourceRows.delete(action.id)
+      expectedRawBatches.push([
+        { type: `delete`, key: action.id, value: { ...previous } },
+      ])
       return true
     }
 
     const previous = sourceRows.get(action.row.id)
-    // A put of the value the source holds writes nothing; -0 is not 0.
     if (previous !== undefined && Object.is(previous.value, action.row.value))
       return false
     applyRows([action.row], { type: `ordinary` })
@@ -463,16 +553,12 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
     )
     assertPublished(expectedPublished)
     assertSource()
-    let expectedPublicationCount = publicationCount
+    rawPublicationStart = publicationCount
     let lastReportedError: Error | undefined
     let modelReplayState:
       | {
-          baseline: Map<string | number, ReplayRow>
           pending: Set<number>
           currentAttemptIndex: number
-          publicationCount: number
-          // The current attempt failed, even if its demand was released since.
-          failed: boolean
         }
       | undefined
 
@@ -484,7 +570,6 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       attemptIndex: number,
     ): void => {
       state.currentAttemptIndex = attemptIndex
-      state.failed = false
       state.pending.clear()
     }
 
@@ -513,7 +598,7 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
         pending.signal,
       )
       pending.wroteRows = true
-      oracleAssertion('existing comparison at 620', () =>
+      oracleAssertion(`obsolete acquisition cannot write`, () =>
         expect(installed).toBe(isCurrent),
       )
       assertSourceWrites()
@@ -534,9 +619,8 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       } else {
         if (isCurrent) {
           lastReportedError = pending.error
-          replayState.failed = true
         } else {
-          oracleAssertion('existing comparison at 641', () =>
+          oracleAssertion(`obsolete acquisition is aborted`, () =>
             expect(pending.signal?.aborted).toBe(true),
           )
         }
@@ -546,86 +630,27 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       await flushPromises()
       assertSource()
 
-      if (!replayState) {
-        oracleAssertion('existing comparison at 650', () =>
-          expect(subscription.status).toBe(`ready`),
-        )
-        assertPublished(expectedPublished)
-        oracleAssertion('existing comparison at 652', () =>
-          expect(subscription.lastError).toBe(lastReportedError),
-        )
-        return
-      }
-
-      const hasPendingReplay = replayState.pending.size > 0
-      oracleAssertion('existing comparison at 657', () =>
+      oracleAssertion(`subscription readiness after a load settles`, () =>
         expect(subscription.status).toBe(
-          hasPendingReplay ? `loadingSubset` : `ready`,
+          replayState && replayState.pending.size > 0
+            ? `loadingSubset`
+            : `ready`,
         ),
       )
-
-      if (replayState.pending.size === 0) {
-        const currentAttempt =
-          scenario.attempts[replayState.currentAttemptIndex]!
-        const currentAttemptSucceeds = currentAttempt.loads.every(
-          ({ demandId, outcome }) =>
-            !activeDemandIds.has(demandId) || outcome === `resolve`,
-        )
-        const previousPublication = new Map(expectedPublished)
-        expectedPublished.clear()
-        const nextRows = currentAttemptSucceeds
-          ? sourceRows
-          : replayState.baseline
-        for (const [id, row] of nextRows) {
-          expectedPublished.set(id, { ...row })
-        }
-
-        if (currentAttemptSucceeds) {
-          const expectedBatch = publicationDiff(
-            previousPublication,
-            expectedPublished,
-          )
-          oracleAssertion('existing comparison at 682', () =>
-            expect(publicationCount - replayState.publicationCount).toBe(
-              Number(expectedBatch.length > 0),
-            ),
-          )
-          if (expectedBatch.length > 0) {
-            oracleAssertion('existing comparison at 686', () =>
-              expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-                sortedChanges(expectedBatch),
-              ),
-            )
-          }
-          modelReplayState = undefined
-        } else {
-          oracleAssertion('existing comparison at 692', () =>
-            expect(publicationCount).toBe(replayState.publicationCount),
-          )
-        }
-        expectedPublicationCount = publicationCount
-      } else {
-        oracleAssertion('existing comparison at 696', () =>
-          expect(publicationCount).toBe(replayState.publicationCount),
-        )
-      }
-
-      assertPublished(expectedPublished)
-      oracleAssertion('existing comparison at 700', () =>
+      if (replayState?.pending.size === 0) modelReplayState = undefined
+      assertRawPublication(`raw publication after a load settles`)
+      oracleAssertion(`last reported load error identity`, () =>
         expect(subscription.lastError).toBe(lastReportedError),
       )
-      oracleAssertion('existing comparison at 701', () =>
+      oracleAssertion(`load error callback identity`, () =>
         expect(reportedErrors.at(-1)).toBe(lastReportedError),
       )
     }
 
     for (const [attemptIndex, attempt] of scenario.attempts.entries()) {
       modelReplayState ??= {
-        baseline: new Map(expectedPublished),
         pending: new Set(),
         currentAttemptIndex: attemptIndex,
-        publicationCount: expectedPublicationCount,
-        failed: false,
       }
       startModelAttempt(modelReplayState, attemptIndex)
 
@@ -633,11 +658,17 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
         queuedLoads.push({ attemptIndex, load })
       }
       const firstReplayIndex = pendingReplays.length
+      const beforeTruncate = new Map(sourceRows)
       begin()
       truncate()
       commit()
       sourceRows.clear()
+      recordRawTransaction(beforeTruncate)
       await flushPromises()
+      assertSource()
+      if (beforeTruncate.size > 0 && pendingReplays.length > firstReplayIndex)
+        reached?.(`applied truncate while replay loads are held`)
+      assertRawPublication(`raw publication after applied truncate`)
       for (
         let replayIndex = firstReplayIndex;
         replayIndex < pendingReplays.length;
@@ -661,50 +692,18 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
             modelReplayState.pending.delete(replayIndex)
           }
         }
-        // A released request does not retract rows already applied by the
-        // source. Releasing the final demand retires the replay: one that has
-        // not failed publishes the rows the source applied, since nothing can
-        // complete it; a failed one keeps the retained baseline (law 9).
-        if (modelReplayState.pending.size === 0 && activeDemandIds.size === 0) {
-          if (!modelReplayState.failed) {
-            const previousPublication = new Map(expectedPublished)
-            expectedPublished.clear()
-            for (const [id, row] of sourceRows) {
-              expectedPublished.set(id, { ...row })
-            }
-            const expectedBatch = publicationDiff(
-              previousPublication,
-              expectedPublished,
-            )
-            const priorPublicationCount = modelReplayState.publicationCount
-            oracleAssertion('existing comparison at 761', () =>
-              expect(publicationCount - priorPublicationCount).toBe(
-                Number(expectedBatch.length > 0),
-              ),
-            )
-            if (expectedBatch.length > 0) {
-              oracleAssertion('existing comparison at 765', () =>
-                expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-                  sortedChanges(expectedBatch),
-                ),
-              )
-            }
-          }
-          expectedPublicationCount = publicationCount
+        // Demand release changes ownership, never an applied row transaction.
+        if (modelReplayState.pending.size === 0 && activeDemandIds.size === 0)
           modelReplayState = undefined
-        }
       }
       assertSource()
-      assertPublished(expectedPublished)
-      oracleAssertion('existing comparison at 776', () =>
-        expect(publicationCount).toBe(
-          modelReplayState?.publicationCount ?? expectedPublicationCount,
-        ),
-      )
-      oracleAssertion('existing comparison at 779', () =>
+      if (sourceRows.size > 0 && modelReplayState?.pending.size)
+        reached?.(`applied partial rows while replay loads are held`)
+      assertRawPublication(`raw publication with replay loads pending`)
+      oracleAssertion(`last reported load error identity`, () =>
         expect(subscription.lastError).toBe(lastReportedError),
       )
-      oracleAssertion('existing comparison at 780', () =>
+      oracleAssertion(`subscription readiness while replay is held`, () =>
         expect(subscription.status).toBe(
           modelReplayState && modelReplayState.pending.size > 0
             ? `loadingSubset`
@@ -724,13 +723,11 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
       }
     }
 
-    oracleAssertion('existing comparison at 798', () =>
+    oracleAssertion(`every current replay load settled`, () =>
       expect(modelReplayState?.pending.size ?? 0).toBe(0),
     )
 
-    for (const action of scenario.afterSettlement) {
-      const countBeforeAction = publicationCount
-      const previousPublication = new Map(expectedPublished)
+    for (const [actionIndex, action] of scenario.afterSettlement.entries()) {
       if (action.type === `request`) {
         queuedReacquisitions.add(action.demandId)
         activeDemandIds.add(action.demandId)
@@ -738,51 +735,36 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
           optimizedOnly: false,
           where: demandWheres.get(action.demandId),
         })
-        const row = sourceRows.get(action.demandId)
-        if (!modelReplayState && row) {
-          expectedPublished.set(action.demandId, { ...row })
-        }
+        // Every already-published source key is reserved. A repeated explicit
+        // snapshot still delivers its empty selection batch.
+        expectedRawBatches.push([])
       }
+      const previous =
+        action.type === `put` ? sourceRows.get(action.row.id)?.value : undefined
       const applied = applySourceAction(action)
-      if (applied && action.type === `delete`) {
-        if (!modelReplayState) expectedPublished.delete(action.id)
-      } else if (applied && action.type === `put`) {
+      if (applied && action.type === `put`) {
         recordExpectedSourceWrite([action.row], { type: `ordinary` }, true)
         assertSourceWrites()
-        if (!modelReplayState) {
-          expectedPublished.set(action.row.id, { ...action.row })
-        }
       }
       assertSource()
-      assertPublished(expectedPublished)
-      const expectedBatch = publicationDiff(
-        previousPublication,
-        expectedPublished,
+      assertRawPublication(`raw publication after ${action.type}`)
+      sourceCheckpoint?.(
+        actionIndex,
+        applied &&
+          action.type === `put` &&
+          previous === 0 &&
+          action.row.value === 0 &&
+          !Object.is(previous, action.row.value),
       )
-      const expectsPublication =
-        !modelReplayState &&
-        (action.type === `request` || expectedBatch.length > 0)
-      oracleAssertion('existing comparison at 834', () =>
-        expect(publicationCount).toBe(
-          countBeforeAction + Number(expectsPublication),
-        ),
-      )
-      if (expectsPublication) {
-        oracleAssertion('existing comparison at 838', () =>
-          expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-            sortedChanges(expectedBatch),
-          ),
-        )
-      }
     }
 
     subscription.unsubscribe()
     unsubscribed = true
-    oracleAssertion('existing comparison at 846', () =>
+    oracleAssertion(`balanced acquisition and release counts`, () =>
       expect(unloadCount).toBe(loadCount),
     )
     for (const counts of acquisitionCounts.values()) {
-      oracleAssertion('existing comparison at 848', () =>
+      oracleAssertion(`every acquisition released once`, () =>
         expect(counts).toEqual({ acquisitions: 1, releases: 1 }),
       )
     }
@@ -799,6 +781,14 @@ async function runReplayScenario(scenario: ReplayScenario): Promise<void> {
 
 async function runSequentialReplayScenario(
   scenario: SequentialReplayScenario,
+  options: {
+    delayCallbacks?: boolean
+    legacyLateCut?: boolean
+    reached?: () => void
+    reachedOrdinaryAfterFailure?: () => void
+    // Calibration only: record a wrong answer that retracts the ordinary rows.
+    retractOrdinary?: boolean
+  } = {},
 ): Promise<void> {
   let begin!: () => void
   let write!: (
@@ -892,9 +882,32 @@ async function runSequentialReplayScenario(
   const visible = new Map<string | number, ReplayRow>()
   let publicationCount = 0
   const publicationBatches: Array<Array<ReplayChange>> = []
-  const subscription = collection.subscribeChanges((changes) => {
+  let holdingCallbacks = false
+  const heldCallbacks: Array<Array<ReplayChange>> = []
+  const deliver = (changes: Array<ReplayChange>) => {
     publicationCount++
     publicationBatches.push(recordPublishedChanges(visible, changes))
+  }
+  const releaseCallbacks = () => {
+    holdingCallbacks = false
+    for (const changes of heldCallbacks.splice(0)) deliver(changes)
+  }
+  const subscription = collection.subscribeChanges((changes) => {
+    const recorded = changes.map((change) => ({
+      type: change.type,
+      key: change.key,
+      value: { id: change.value.id, value: change.value.value },
+      ...(change.previousValue === undefined
+        ? {}
+        : {
+            previousValue: {
+              id: change.previousValue.id,
+              value: change.previousValue.value,
+            },
+          }),
+    }))
+    if (holdingCallbacks) heldCallbacks.push(recorded)
+    else deliver(recorded)
   })
   const reportedErrors: Array<unknown> = []
   subscription.on(`loadSubset:error`, ({ error }) => reportedErrors.push(error))
@@ -904,6 +917,7 @@ async function runSequentialReplayScenario(
     subscription.requestSnapshot({ optimizedOnly: false })
     const expectedPublished = rowsById(scenario.initialRows)
     let expectedLastError: unknown
+    let failedLoads = 0
 
     for (const load of scenario.loads) {
       const baseline = new Map(expectedPublished)
@@ -914,6 +928,9 @@ async function runSequentialReplayScenario(
           ? `Synchronous replay failure`
           : `Asynchronous replay failure`,
       )
+      holdingCallbacks =
+        options.delayCallbacks === true &&
+        (load.outcome === `resolve` || load.outcome === `reject`)
       nextLoad = load
       nextError = expectedError
       begin()
@@ -922,40 +939,41 @@ async function runSequentialReplayScenario(
       sourceRows.clear()
       await flushPromises()
 
+      expectedPublished.clear()
+      for (const row of load.rows) expectedPublished.set(row.id, { ...row })
+      const expectedBatches = [
+        publicationDiff(baseline, new Map()),
+        publicationDiff(new Map(), expectedPublished),
+      ].filter((batch) => batch.length > 0)
+      const checkBatches = () =>
+        expect(
+          publicationBatches.slice(publicationBefore).map(sortedChanges),
+        ).toEqual(expectedBatches.map(sortedChanges))
+      if (load.outcome === `resolve` || load.outcome === `reject`) {
+        if (!options.legacyLateCut)
+          oracleAssertion(
+            `raw sequential replay before acquisition settlement`,
+            checkBatches,
+          )
+        options.reached?.()
+      }
       const pendingLoad = pending[pendingBefore]
       if (load.outcome === `resolve`) pendingLoad?.deferred.resolve()
       if (load.outcome === `reject`) {
         pendingLoad?.deferred.reject(pendingLoad.error)
       }
       await flushPromises()
+      releaseCallbacks()
 
-      const succeeded = load.outcome === `return` || load.outcome === `resolve`
-      if (succeeded) {
-        expectedPublished.clear()
-        for (const [id, row] of sourceRows) {
-          expectedPublished.set(id, { ...row })
-        }
-      } else {
-        expectedPublished.clear()
-        for (const [id, row] of baseline) expectedPublished.set(id, { ...row })
+      if (load.outcome === `throw` || load.outcome === `reject`)
         expectedLastError = expectedError
-      }
-
-      const expectedBatch = succeeded
-        ? publicationDiff(baseline, expectedPublished)
-        : []
-      oracleAssertion('existing comparison at 1008', () =>
-        expect(publicationCount - publicationBefore).toBe(
-          Number(expectedBatch.length > 0),
-        ),
+      oracleAssertion(
+        `raw sequential replay publishes accepted transactions`,
+        () =>
+          expect(
+            publicationBatches.slice(publicationBefore).map(sortedChanges),
+          ).toEqual(expectedBatches.map(sortedChanges)),
       )
-      if (expectedBatch.length > 0) {
-        oracleAssertion('existing comparison at 1012', () =>
-          expect(sortedChanges(publicationBatches.at(-1)!)).toEqual(
-            sortedChanges(expectedBatch),
-          ),
-        )
-      }
       oracleAssertion('existing comparison at 1016', () =>
         expect(sortedRows(visible)).toEqual(sortedRows(expectedPublished)),
       )
@@ -977,6 +995,45 @@ async function runSequentialReplayScenario(
       oracleAssertion('existing comparison at 1024', () =>
         expect(reportedErrors.at(-1)).toBe(expectedLastError),
       )
+      if (load.outcome === `throw` || load.outcome === `reject`) failedLoads++
+      // Each failed load reports its own error once; a later success or an
+      // ordinary transaction reports nothing.
+      oracleAssertion(
+        `raw sequential replay reports each failed load once`,
+        () => expect(reportedErrors).toHaveLength(failedLoads),
+      )
+
+      // An ordinary source transaction after the load settles publishes its
+      // own batch. A failed acquisition does not retract it or block it, and
+      // it does not clear the failure.
+      if (load.after.length > 0) {
+        const beforeOrdinary = new Map(expectedPublished)
+        const publicationBeforeOrdinary = publicationCount
+        applyRows(load.after)
+        await flushPromises()
+        for (const row of load.after) expectedPublished.set(row.id, { ...row })
+        if (options.retractOrdinary)
+          for (const row of load.after) visible.delete(row.id)
+        if (load.outcome === `throw` || load.outcome === `reject`)
+          options.reachedOrdinaryAfterFailure?.()
+        const ordinaryBatches = [
+          publicationDiff(beforeOrdinary, expectedPublished),
+        ].filter((batch) => batch.length > 0)
+        oracleAssertion(
+          `raw sequential ordinary transaction after replay settlement`,
+          () => {
+            expect(
+              publicationBatches
+                .slice(publicationBeforeOrdinary)
+                .map(sortedChanges),
+            ).toEqual(ordinaryBatches.map(sortedChanges))
+            expect(sortedRows(visible)).toEqual(sortedRows(expectedPublished))
+            expect(subscription.status).toBe(`ready`)
+            expect(subscription.lastError).toBe(expectedLastError)
+            expect(reportedErrors).toHaveLength(failedLoads)
+          },
+        )
+      }
     }
 
     subscription.unsubscribe()
@@ -1381,6 +1438,11 @@ function applyOptimisticOperation(
 
 async function runOptimisticReplayScenario(
   scenario: OptimisticReplayScenario,
+  options: {
+    delayTruncate?: boolean
+    legacyLateCut?: boolean
+    reached?: () => void
+  } = {},
 ): Promise<void> {
   let begin!: () => void
   let write!: (
@@ -1440,8 +1502,26 @@ async function runOptimisticReplayScenario(
   })
   const visible = new Map<string | number, ReplayRow>()
   const batches: Array<Array<ReplayChange>> = []
-  const subscription = collection.subscribeChanges((changes) => {
+  let holdTruncate = false
+  const heldCallbacks: Array<Array<ReplayChange>> = []
+  const deliver = (changes: Array<ReplayChange>) =>
     batches.push(recordPublishedChanges(visible, changes))
+  const subscription = collection.subscribeChanges((changes) => {
+    const recorded = changes.map((change) => ({
+      type: change.type,
+      key: change.key,
+      value: { id: change.value.id, value: change.value.value },
+      ...(change.previousValue === undefined
+        ? {}
+        : {
+            previousValue: {
+              id: change.previousValue.id,
+              value: change.previousValue.value,
+            },
+          }),
+    }))
+    if (holdTruncate) heldCallbacks.push(recorded)
+    else deliver(recorded)
   })
   const transaction = createTransaction({
     mutationFn: () => mutation.promise,
@@ -1479,10 +1559,30 @@ async function runOptimisticReplayScenario(
     )
     batches.length = 0
 
+    holdTruncate = options.delayTruncate === true
     begin()
     truncate()
     commit()
     await flushPromises()
+    const afterTruncate = applyOptimisticOperation(new Map(), scenario)
+    const truncateBatches = [
+      [
+        ...publicationDiff(optimisticBaseline, new Map()),
+        ...publicationDiff(new Map(), afterTruncate),
+      ],
+    ].filter((batch) => batch.length > 0)
+    if (!options.legacyLateCut) {
+      oracleAssertion(
+        `optimistic replay truncate before mutation settlement`,
+        () => {
+          expect(batches.map(sortedChanges)).toEqual(
+            truncateBatches.map(sortedChanges),
+          )
+          expect(sortedRows(visible)).toEqual(sortedRows(afterTruncate))
+        },
+      )
+    }
+    options.reached?.()
     // A loadSubset adapter commits its request-scoped rows before its
     // promise settles. The persisting mutation holds them; they publish with
     // the drop of its optimistic state when it settles.
@@ -1494,24 +1594,29 @@ async function runOptimisticReplayScenario(
     if (scenario.outcome === `resolve`) replay.resolve()
     else replay.reject(replayFailure)
     await flushPromises()
+    holdTruncate = false
+    for (const changes of heldCallbacks.splice(0)) deliver(changes)
     mutation.resolve()
     await transaction.when(`settled`)
     await flushPromises()
     await flushPromises()
 
-    // A failed replay leaves the subscription at its last coherent snapshot.
-    const expected =
-      scenario.outcome === `resolve` ? replaySource : optimisticBaseline
-    const expectedBatch =
-      scenario.outcome === `resolve`
-        ? publicationDiff(optimisticBaseline, expected)
-        : []
+    // Truncate releases the synced baseline and replays the optimistic
+    // overlay. The held source write then publishes with overlay settlement.
+    const expected = replaySource
+    const expectedBatches = [
+      [
+        ...publicationDiff(optimisticBaseline, new Map()),
+        ...publicationDiff(new Map(), afterTruncate),
+      ],
+      publicationDiff(afterTruncate, expected),
+    ].filter((batch) => batch.length > 0)
     oracleAssertion('existing comparison at 1486', () =>
       expect(sortedRows(visible)).toEqual(sortedRows(expected)),
     )
     oracleAssertion('existing comparison at 1487', () =>
       expect(batches.map(sortedChanges)).toEqual(
-        expectedBatch.length > 0 ? [sortedChanges(expectedBatch)] : [],
+        expectedBatches.map(sortedChanges),
       ),
     )
     oracleAssertion('existing comparison at 1490', () =>
@@ -1531,37 +1636,41 @@ async function runOptimisticReplayScenario(
   }
 }
 
-const { multiplier } = readOracleRunConfig()
-const generatedRuns = 30 * multiplier
-
 /**
- * The filtered-replay model. Replay replaces every source row that the callback
- * mirror does not show, as one insert batch, and the next ordered row is the
- * first value of at least 1 that replay did not select privately.
+ * A truncate deletes the selected baseline. During source callback reentry,
+ * a filtered snapshot selects its matching rows, the ordered snapshot selects
+ * the first remaining ordered row, and the source batch supplies other keys.
+ * Each key is delivered once; load settlement adds no row transaction.
  */
 function predictFilteredReplay(
   rows: ReadonlyArray<{ id: string; value: number }>,
   initialPublicRows: ReadonlyMap<string, { id: string; value: number }>,
-  privatelySelected: ReadonlySet<string>,
+  selected: ReadonlySet<string>,
 ): {
   nextOrdered: { id: string; value: number } | undefined
-  replacement: Array<string>
+  batches: Array<Array<string>>
 } {
   const nextOrdered = rows
     .filter(({ value }) => value >= 1)
     .sort((left, right) => left.value - right.value)
-    .find(({ id }) => !privatelySelected.has(id))
-  const replacement = rows
-    .filter(({ id }) => !initialPublicRows.has(id))
-    .map(({ id }) => `insert:${id}`)
-  return { nextOrdered, replacement }
+    .find(({ id }) => !selected.has(id))
+  const selectedAfterReentry = new Set([
+    ...selected,
+    ...(nextOrdered ? [nextOrdered.id] : []),
+  ])
+  return {
+    nextOrdered,
+    batches: [
+      [...initialPublicRows.keys()].map((id) => `delete:${id}`),
+      rows.filter(({ id }) => selected.has(id)).map(({ id }) => `insert:${id}`),
+      nextOrdered ? [`insert:${nextOrdered.id}`] : [],
+      rows
+        .filter(({ id }) => !selectedAfterReentry.has(id))
+        .map(({ id }) => `insert:${id}`),
+    ].filter((batch) => batch.length > 0),
+  }
 }
 
-// A snapshot chosen while a direct truncate replay is pending enters the
-// private replacement, not the callback mirror. Its key still excludes that
-// row from the next ordered local selection. An earlier subscriber's callback
-// is a legal reentry cut: it can read the source replacement before this
-// subscriber receives the same source transaction.
 async function runFilteredSnapshotReentry(): Promise<void> {
   type Row = { id: string; value: number }
   const rows: Array<Row> = [
@@ -1569,15 +1678,17 @@ async function runFilteredSnapshotReentry(): Promise<void> {
     { id: `two`, value: 2 },
     { id: `three`, value: 3 },
   ]
-  // The model separates a callback-visible row from rows selected locally
-  // during replay. Neither all source rows nor the callback mirror determines
-  // the next choice; only the filtered snapshot selected `one` here.
-  const privatelySelected = new Set(
+  // The filtered snapshot explicitly selects the first ordered key during
+  // reentry, before the source transaction reaches this subscriber.
+  const selectedDuringReentry = new Set(
     rows.filter(({ id }) => id === `one`).map(({ id }) => id),
   )
   const initialPublicRows = new Map<string, Row>([[`one`, rows[0]!]])
-  const { nextOrdered, replacement: expectedReplacement } =
-    predictFilteredReplay(rows, initialPublicRows, privatelySelected)
+  const { nextOrdered, batches: expectedBatches } = predictFilteredReplay(
+    rows,
+    initialPublicRows,
+    selectedDuringReentry,
+  )
   const publicRows = new Map<string, Row>()
 
   let begin!: () => void
@@ -1688,14 +1799,14 @@ async function runFilteredSnapshotReentry(): Promise<void> {
       expect(reentered).toBe(true),
     )
     oracleAssertion('existing comparison at 1722', () =>
-      expect(batches).toEqual([]),
+      expect(batches).toEqual(expectedBatches),
     )
     oracleAssertion('existing comparison at 1723', () =>
       expect(loadOptions.at(-1)).toMatchObject({ offset: 0 }),
     )
     oracleAssertion('existing comparison at 1724', () =>
       expect(loadOptions.at(-1)?.limit).toBeGreaterThanOrEqual(
-        1 + privatelySelected.size + Number(nextOrdered !== undefined),
+        1 + selectedDuringReentry.size + Number(nextOrdered !== undefined),
       ),
     )
     oracleAssertion('existing comparison at 1727', () =>
@@ -1704,9 +1815,7 @@ async function runFilteredSnapshotReentry(): Promise<void> {
     heldReplay.resolve()
     await flushPromises()
     oracleAssertion('existing comparison at 1730', () =>
-      expect(batches.map((batch) => [...batch].sort())).toEqual([
-        expectedReplacement.sort(),
-      ]),
+      expect(batches).toEqual(expectedBatches),
     )
     oracleAssertion('existing comparison at 1733', () =>
       expect(invalidChanges).toEqual([]),
@@ -1725,15 +1834,12 @@ async function runFilteredSnapshotReentry(): Promise<void> {
 }
 
 describe(`CollectionSubscription replay oracle`, () => {
-  // A snapshot chosen while a direct truncate replay is pending enters the
-  // private replacement, not the callback mirror. Its key still excludes that
-  // row from the next ordered local selection. An earlier subscriber's callback
-  // is a legal reentry cut: it can read the source replacement before this
-  // subscriber receives the same source transaction.
+  // An earlier subscriber may request snapshots during the source callback,
+  // before the target subscription receives that same transaction.
   oracleProperty({
     id: `subscription-replay.filtered-reentry`,
     law: {
-      statement: `A snapshot selected privately during a pending replay excludes its key from the next ordered local selection, and the replay then publishes the filtered-replay model's replacement batch.`,
+      statement: `A filtered snapshot selected during callback reentry excludes its key from the next ordered snapshot, and the raw subscriber receives each matching row once.`,
       authority: `Collection subscribeChanges contract; the replay laws stated above and the filtered-replay model.`,
       limits: `The one callback-reentry history with three static rows and one held replay request.`,
     },
@@ -1742,7 +1848,7 @@ describe(`CollectionSubscription replay oracle`, () => {
       `src/collection/ordered-snapshots.ts`,
     ],
     histories: [
-      `continues after a privately selected filtered snapshot during callback reentry`,
+      `continues after a filtered snapshot selected during callback reentry`,
     ] as const,
     label: (name) => name,
     resolve: (history) => ({ history }),
@@ -1757,29 +1863,129 @@ describe(`CollectionSubscription replay oracle`, () => {
     check: forwardAssertionJudgment,
   })
 
-  // The fixed campaign's histories reach a replacement that changes a row
-  // only by a zero's sign, where a diff without signed zeros publishes
-  // nothing.
-  it(`reaches a zero-sign replacement in the fixed campaign`, async () => {
-    oracleRoute(`fixed seed`)
-    zeroSignReplacements = 0
-    for (const scenario of fc.sample(
-      replayScenarioArbitrary,
-      oracleFixedSeed(1756, { numRuns: generatedRuns }),
-    )) {
-      await runReplayScenario(scenario)
+  // The final put is the required cut. Earlier sign changes cannot supply it.
+  // Fresh constructions retain the generated replay and source-action prefix.
+  const zeroStates = [
+    `appended positive-to-negative zero update`,
+    `appended negative-to-positive zero update`,
+  ]
+  const zeroBuilder = `append an opposite-sign source update`
+  const zeroLaw = `each generated replay publishes its appended signed-zero update`
+  const appendZeroChange = (scenario: ReplayScenario): ReplayScenario => {
+    const id = scenario.demandIds[0]!
+    return {
+      ...scenario,
+      afterSettlement: [
+        ...scenario.afterSettlement,
+        { type: `put`, row: { id, value: 0 } },
+        { type: `put`, row: { id, value: -0 } },
+        { type: `put`, row: { id, value: 0 } },
+      ],
     }
-    oracleAssertion('existing comparison at 2105', () =>
-      expect(zeroSignReplacements).toBeGreaterThan(0),
-    )
+  }
+  oracleProperty({
+    id: `subscription-replay.signed-zero`,
+    law: {
+      statement: zeroLaw,
+      authority: `2026-10-29 signed-zero row-value decision; ORC-015 required reach.`,
+      limits: `The existing replay grammar followed by a sign-only source update.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: reconstructibleReplayScenarioArbitrary.map(
+        appendZeroChange,
+        (value) => {
+          if (typeof value !== `object` || value === null)
+            throw new Error(`Expected a signed-zero replay history`)
+          const history = value as ReplayScenario
+          const suffix = history.afterSettlement.slice(-3)
+          const id = history.demandIds[0]
+          if (
+            suffix.length !== 3 ||
+            suffix.some(
+              (action, index) =>
+                action.type !== `put` ||
+                action.row.id !== id ||
+                !Object.is(action.row.value, index === 1 ? -0 : 0),
+            )
+          )
+            throw new Error(`Missing signed-zero replay suffix`)
+          return {
+            ...history,
+            afterSettlement: history.afterSettlement.slice(0, -3),
+          }
+        },
+      ),
+      fixedSeeds: [1756],
+      runs: 30,
+      states: zeroStates,
+      constructed: [
+        {
+          name: zeroBuilder,
+          enters: zeroStates,
+          build: (history: ReplayScenario) =>
+            appendZeroChange({
+              ...history,
+              afterSettlement: history.afterSettlement.slice(0, -3),
+            }),
+        },
+      ],
+    },
+    resolve: (history) => ({ history }),
+    model: recordedAssertionJudgment,
+    driver: (plan, observe) =>
+      recordAssertionJudgment(zeroLaw, plan, observe, () =>
+        runReplayScenario(plan.history, undefined, (index, signChanged) => {
+          const offset = index - (plan.history.afterSettlement.length - 2)
+          if (offset >= 0 && signChanged) observe(zeroStates[offset]!, true)
+        }),
+      ),
+    check: (_plan, observations, judgment) =>
+      requirePublicationReach(observations, judgment, zeroStates, zeroLaw),
+    reached: (_plan, observations) =>
+      observations
+        .filter(
+          ({ checkpoint, value }) =>
+            zeroStates.includes(checkpoint) && value === true,
+        )
+        .map(({ checkpoint }) => checkpoint),
+    // A judgment-only check (forwardAssertionJudgment) passes a history
+    // whose comparison passed even when a required cut is missing; these
+    // calibrations show that the reach check rejects it.
+    calibrations: [
+      ...zeroStates.map((state) => ({
+        name: `missing ${state} despite earlier sign changes`,
+        law: zeroLaw,
+        history: { constructed: zeroBuilder },
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          observations.filter(({ checkpoint }) => checkpoint !== state),
+      })),
+      {
+        // Precedence: a history interrupted by a semantic mismatch also
+        // lacks its later cuts. The check must report the mismatch, with its
+        // own checkpoint and difference, not the missing reach.
+        name: `a semantic mismatch outranks the missing later reach`,
+        law: zeroLaw,
+        difference: `stale row at the applied truncate`,
+        history: { constructed: zeroBuilder },
+        driver: (plan, observe) =>
+          recordAssertionJudgment(zeroLaw, plan, observe, async () => {
+            await runReplayScenario(plan.history)
+            rejectAt(
+              `applied truncate`,
+              new Error(`stale row at the applied truncate`),
+            )
+          }),
+      },
+    ],
   })
 })
 
 // The existing independent helper retains its model and comparison checkpoints.
 oracleProperty({
-  id: `subscription-replay.completion`,
+  id: replayCompletionProperty,
   law: {
-    statement: `Replay publication is atomic and obsolete work cannot publish.`,
+    statement: `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
   },
@@ -1793,17 +1999,35 @@ oracleProperty({
     arbitrary: replayScenarioArbitrary,
     runs: 30,
     fixedSeeds: [1756],
+    measured: replayPublicationStates,
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
-  driver: (plan, observe) =>
-    recordAssertionJudgment(
-      `Replay publication is atomic and obsolete work cannot publish.`,
+  driver: (plan, observe) => {
+    const states = new Set<ReplayPublicationState>()
+    return recordAssertionJudgment(
+      `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
       plan,
       observe,
-      () => runReplayScenario(plan.history),
-    ),
+      async () => {
+        await runReplayScenario(plan.history, (state) => {
+          if (states.has(state)) return
+          states.add(state)
+          observe(state, true)
+          if (countingReplayPublication)
+            replayPublicationCounts.set(
+              state,
+              (replayPublicationCounts.get(state) ?? 0) + 1,
+            )
+        })
+      },
+    )
+  },
   check: forwardAssertionJudgment,
+  reached: (_plan, observations) =>
+    observations
+      .filter(({ value }) => value === true)
+      .map(({ checkpoint }) => checkpoint),
 })
 
 // Named regressions that the replay scenario grammar cannot take back: its
@@ -1814,7 +2038,29 @@ const replayFixedScenarios: ReadonlyArray<{
   history: ReplayScenario
 }> = [
   {
-    name: `keeps private row tracking through consecutive failed replays`,
+    name: `applies a truncate and a partial write during a held replay, then preserves a signed-zero update`,
+    history: {
+      initialRows: [{ id: `one`, value: 1 }],
+      demandIds: [`one`],
+      attempts: [
+        {
+          loads: [
+            {
+              demandId: `one`,
+              rows: [{ id: `one`, value: 0 }],
+              writeBeforeSettlement: true,
+              outcome: `reject`,
+            },
+          ],
+        },
+      ],
+      settlementOrder: [0],
+      settlementPhases: [0],
+      afterSettlement: [{ type: `put`, row: { id: `one`, value: -0 } }],
+    },
+  },
+  {
+    name: `publishes accepted source transactions through consecutive failed replays`,
     history: {
       initialRows: [
         { id: `one`, value: -2 },
@@ -1904,7 +2150,7 @@ const replayFixedScenarios: ReadonlyArray<{
     },
   },
   {
-    name: `keeps a same-key source replacement private after a failed replay`,
+    name: `publishes a same-key source replacement after a failed replay`,
     history: {
       initialRows: [{ id: `one`, value: 1 }],
       demandIds: [`one`],
@@ -2133,7 +2379,7 @@ const replayFixedScenarios: ReadonlyArray<{
 oracleProperty({
   id: `subscription-replay.completion-fixed`,
   law: {
-    statement: `Replay publication is atomic and obsolete work cannot publish.`,
+    statement: `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
     limits: `Named regressions that the generated scenario grammar cannot take back; each is replayed through the same driver and comparison.`,
   },
@@ -2147,7 +2393,7 @@ oracleProperty({
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
-      `Replay publication is atomic and obsolete work cannot publish.`,
+      `Raw subscriptions publish applied source transactions and obsolete demand work cannot publish.`,
       plan,
       observe,
       () => runReplayScenario(plan.history),
@@ -2155,13 +2401,15 @@ oracleProperty({
   check: forwardAssertionJudgment,
 })
 
+const sequentialOrdinaryAfterFailure = `ordinary transaction applied after a failed replay load`
+
 // The existing independent helper retains its model and comparison checkpoints.
 oracleProperty({
   id: `subscription-replay.sequential`,
   law: {
-    statement: `Synchronous, asynchronous, and partially failed replays preserve the last complete snapshot.`,
+    statement: `A load failure preserves applied raw source writes and reports the original error.`,
     authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
-    limits: `The existing bounded scenario grammar and its public-row, error, readiness, and event checkpoints; no additional histories are claimed.`,
+    limits: `One whole-source demand, one to three truncate replays whose loads return, throw, resolve or reject after writing up to two rows, each followed by an optional ordinary transaction of up to two rows; public-row, error, error-count, readiness and batch checkpoints.`,
   },
   owns: [
     `src/collection/subscription.ts`,
@@ -2171,14 +2419,53 @@ oracleProperty({
     arbitrary: sequentialReplayScenarioArbitrary,
     runs: 30,
     fixedSeeds: [1761],
+    states: [
+      `async sequential transactions applied before load settlement`,
+      sequentialOrdinaryAfterFailure,
+    ],
+    constructed: [
+      ...([`resolve`, `reject`] as const).map((outcome) => ({
+        name: `apply sequential transactions before ${outcome}`,
+        enters: [
+          `async sequential transactions applied before load settlement`,
+        ],
+        build: (
+          history: SequentialReplayScenario,
+        ): SequentialReplayScenario => ({
+          ...history,
+          initialRows: [{ id: `one`, value: 1 }],
+          // Replacing one load preserves the original one-to-three-load grammar.
+          loads: [
+            { rows: [{ id: `one`, value: 2 }], outcome, after: [] },
+            ...history.loads.slice(1),
+          ],
+        }),
+      })),
+      // A failed truncate replay that applied nothing, then an ordinary
+      // transaction, then the generated remainder, which may replay again.
+      ...([`throw`, `reject`] as const).map((outcome) => ({
+        name: `apply an ordinary transaction after a replay ${outcome}`,
+        enters: [sequentialOrdinaryAfterFailure],
+        build: (
+          history: SequentialReplayScenario,
+        ): SequentialReplayScenario => ({
+          ...history,
+          initialRows: [{ id: `one`, value: 1 }],
+          loads: [
+            { rows: [], outcome, after: [{ id: `two`, value: 2 }] },
+            ...history.loads.slice(1),
+          ],
+        }),
+      })),
+    ],
     fixed: [
       {
-        name: `does not republish an identical snapshot after a synchronous replay failure`,
+        name: `publishes a new transaction restoring a row after a synchronous replay failure`,
         history: {
           initialRows: [{ id: `one`, value: 0 }],
           loads: [
-            { rows: [], outcome: `throw` },
-            { rows: [{ id: `one`, value: 0 }], outcome: `return` },
+            { rows: [], outcome: `throw`, after: [] },
+            { rows: [{ id: `one`, value: 0 }], outcome: `return`, after: [] },
           ],
         },
       },
@@ -2188,12 +2475,96 @@ oracleProperty({
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
-      `Synchronous, asynchronous, and partially failed replays preserve the last complete snapshot.`,
+      `A load failure preserves applied raw source writes and reports the original error.`,
       plan,
       observe,
-      () => runSequentialReplayScenario(plan.history),
+      () =>
+        runSequentialReplayScenario(plan.history, {
+          reached: () =>
+            observe(
+              `async sequential transactions applied before load settlement`,
+              true,
+            ),
+          reachedOrdinaryAfterFailure: () =>
+            observe(sequentialOrdinaryAfterFailure, true),
+        }),
     ),
-  check: forwardAssertionJudgment,
+  check: (plan, observations, judgment) =>
+    requirePublicationReach(
+      observations,
+      judgment,
+      [
+        ...(plan.history.loads.some(
+          ({ outcome }) => outcome === `resolve` || outcome === `reject`,
+        )
+          ? [`async sequential transactions applied before load settlement`]
+          : []),
+        ...(plan.history.loads.some(
+          ({ outcome, after }) =>
+            (outcome === `throw` || outcome === `reject`) && after.length > 0,
+        )
+          ? [sequentialOrdinaryAfterFailure]
+          : []),
+      ],
+      `sequential applied publication`,
+    ),
+  reached: (_plan, observations) =>
+    observations
+      .filter(({ value }) => value === true)
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    ...([`throw`, `reject`] as const).map((outcome) => ({
+      name: `a replay ${outcome} retracts the later ordinary transaction`,
+      law: `A load failure preserves applied raw source writes and reports the original error.`,
+      history: {
+        constructed: `apply an ordinary transaction after a replay ${outcome}`,
+      },
+      driver: (
+        plan: { history: SequentialReplayScenario },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(
+          `A load failure preserves applied raw source writes and reports the original error.`,
+          plan,
+          observe,
+          () =>
+            runSequentialReplayScenario(plan.history, {
+              retractOrdinary: true,
+              reachedOrdinaryAfterFailure: () =>
+                observe(sequentialOrdinaryAfterFailure, true),
+            }),
+        ),
+    })),
+    ...([`resolve`, `reject`] as const).map((outcome) => ({
+      name: `late-only sequential check accepts callbacks delayed until ${outcome}`,
+      law: `sequential applied publication`,
+      history: {
+        constructed: `apply sequential transactions before ${outcome}`,
+      },
+      driver: (
+        plan: { history: SequentialReplayScenario },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(
+          `sequential applied publication`,
+          plan,
+          observe,
+          async () => {
+            await runSequentialReplayScenario(plan.history, {
+              delayCallbacks: true,
+              legacyLateCut: true,
+            })
+            observe(
+              `legacy late-only sequential comparison accepted the delayed trace`,
+              true,
+            )
+            await runSequentialReplayScenario(plan.history, {
+              delayCallbacks: true,
+            })
+          },
+        ),
+    })),
+  ],
 })
 
 // The existing independent helper retains its model and comparison checkpoints.
@@ -2298,6 +2669,19 @@ oracleProperty({
     arbitrary: optimisticReplayScenarioArbitrary,
     runs: 30,
     fixedSeeds: [1759],
+    states: [`truncate compared before optimistic settlement`],
+    constructed: [
+      {
+        name: `truncate a retained baseline beneath an optimistic insert`,
+        enters: [`truncate compared before optimistic settlement`],
+        build: (
+          history: OptimisticReplayScenario,
+        ): OptimisticReplayScenario => ({
+          ...history,
+          operation: `insert`,
+        }),
+      },
+    ],
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
@@ -2306,7 +2690,2521 @@ oracleProperty({
       `Replay preserves optimistic overlays until their existing settlement checkpoint.`,
       plan,
       observe,
-      () => runOptimisticReplayScenario(plan.history),
+      () =>
+        runOptimisticReplayScenario(plan.history, {
+          reached: () =>
+            observe(`truncate compared before optimistic settlement`, true),
+        }),
     ),
-  check: forwardAssertionJudgment,
+  check: (_plan, observations, judgment) =>
+    requirePublicationReach(
+      observations,
+      judgment,
+      [`truncate compared before optimistic settlement`],
+      `optimistic truncate publication`,
+    ),
+  reached: (_plan, observations) =>
+    observations
+      .filter(({ value }) => value === true)
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `late-only optimistic check accepts a truncate delayed until settlement`,
+      law: `optimistic truncate publication`,
+      history: {
+        constructed: `truncate a retained baseline beneath an optimistic insert`,
+      },
+      driver: (
+        plan: { history: OptimisticReplayScenario },
+        observe: (checkpoint: string, value: unknown) => void,
+      ) =>
+        recordAssertionJudgment(
+          `optimistic truncate publication`,
+          plan,
+          observe,
+          async () => {
+            await runOptimisticReplayScenario(plan.history, {
+              delayTruncate: true,
+              legacyLateCut: true,
+            })
+            observe(
+              `legacy late-only optimistic comparison accepted the delayed trace`,
+              true,
+            )
+            await runOptimisticReplayScenario(plan.history, {
+              delayTruncate: true,
+            })
+          },
+        ),
+    },
+  ],
+})
+
+/** A replay can synchronously apply two load transactions before either load
+ * promise settles. The source owns each transaction boundary. The raw batch
+ * judgment retains those boundaries while allowing the two disjoint demand
+ * loads in either order. The ordinary storage witness also keeps its live
+ * query peer behind that peer's complete-result publication boundary.
+ */
+type TransactionPartitionHistory = {
+  initial: [number, number]
+  replacement: [number, number]
+  reverse: boolean
+}
+const transactionPartitionState = `two source transactions applied with both replay loads pending`
+const transactionPartitionLaw = `raw replay preserves each applied transaction's callback batch`
+const normalizeTransactionBatches = (
+  batches: ReadonlyArray<ReadonlyArray<ReplayChange>>,
+) => {
+  const [truncate, ...loads] = batches.map((batch) => sortedChanges(batch))
+  return [
+    truncate,
+    ...loads.sort((left, right) =>
+      String(left[0]?.key).localeCompare(String(right[0]?.key)),
+    ),
+  ]
+}
+oracleProperty({
+  id: `subscription-replay.transaction-partition`,
+  law: {
+    statement: transactionPartitionLaw,
+    authority: `2026-10-30 raw Collection publication decision; Collection.subscribeChanges transaction batches.`,
+    limits: `Two disjoint demands, synchronous per-load source writes, held acquisition promises, one truncate. Distinct demand acquisition order is free.`,
+  },
+  owns: [`src/collection/subscription.ts`],
+  histories: {
+    arbitrary: fc.record({
+      initial: fc.tuple(fc.integer(), fc.integer()),
+      replacement: fc.tuple(fc.integer(), fc.integer()),
+      reverse: fc.boolean(),
+    }),
+    fixedSeeds: [20261130],
+    runs: 30,
+    states: [transactionPartitionState],
+    constructed: [
+      {
+        name: `apply two independent replay transactions`,
+        enters: [transactionPartitionState],
+        build: (history: TransactionPartitionHistory) => ({ ...history }),
+      },
+    ],
+  },
+  resolve: (history) => ({ history }),
+  model: ({ history }) => {
+    const rows = [`one`, `two`].map((id, index) => ({
+      id: id as ReplayRow[`id`],
+      value: history.replacement[index]!,
+    }))
+    const initial = rows.map(({ id }, index) => ({
+      id,
+      value: history.initial[index]!,
+    }))
+    return {
+      rows,
+      batches: [
+        publicationDiff(rowsById(initial), new Map()),
+        ...rows.map((row) => [
+          { type: `insert` as const, key: row.id, value: row },
+        ]),
+      ],
+    }
+  },
+  driver: async ({ history }, observe) => {
+    let source!: Parameters<SyncConfig<ReplayRow>[`sync`]>[0]
+    const gate = createDeferred<void>()
+    let replaying = false
+    let pending = 0
+    const ids = [`one`, `two`] as const
+    const where = ids.map(
+      (id) => new Func(`eq`, [new PropRef([`id`]), new Value(id)]),
+    )
+    const batches: Array<Array<ReplayChange>> = []
+    const visible = new Map<string | number, ReplayRow>()
+    const collection = createCollection<ReplayRow>({
+      getKey: ({ id }) => id,
+      syncMode: `on-demand`,
+      sync: {
+        sync: (operations) => {
+          source = operations
+          operations.markReady()
+          return {
+            loadSubset: (options) => {
+              const index = where.findIndex(
+                (predicate) => predicate === options.where,
+              )
+              if (index < 0) throw new Error(`unknown partition demand`)
+              operations.begin()
+              operations.write({
+                type: `insert`,
+                value: {
+                  id: ids[index]!,
+                  value: (replaying ? history.replacement : history.initial)[
+                    index
+                  ]!,
+                },
+              })
+              operations.commit()
+              if (!replaying) return true
+              pending++
+              return gate.promise
+            },
+          }
+        },
+      },
+    })
+    const subscription = collection.subscribeChanges((changes) =>
+      batches.push(recordPublishedChanges(visible, changes)),
+    )
+    try {
+      for (const index of history.reverse ? [1, 0] : [0, 1])
+        subscription.requestSnapshot({
+          where: where[index],
+          optimizedOnly: false,
+        })
+      batches.length = 0
+      replaying = true
+      source.begin()
+      source.truncate()
+      source.commit()
+      await flushPromises()
+      if (pending === 2 && subscription.status === `loadingSubset`)
+        observe(transactionPartitionState, true)
+      observe(`raw transaction batches`, {
+        batches: batches.map(sortedChanges),
+        rows: sortedRows(visible),
+      })
+    } finally {
+      gate.resolve()
+      await flushPromises()
+      subscription.unsubscribe()
+      await collection.cleanup()
+    }
+  },
+  check: (_plan, observations, expected) => {
+    if (
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === transactionPartitionState && value === true,
+      )
+    )
+      return violation(
+        `transaction partition reach`,
+        `both held acquisitions were not entered`,
+        transactionPartitionLaw,
+      )
+    const actual = observations.find(
+      ({ checkpoint }) => checkpoint === `raw transaction batches`,
+    )?.value as typeof expected | undefined
+    try {
+      expect(actual?.rows).toEqual(expected.rows)
+      expect(actual && normalizeTransactionBatches(actual.batches)).toEqual(
+        normalizeTransactionBatches(expected.batches),
+      )
+      return pass
+    } catch (error) {
+      if (!(error instanceof Error) || error.name !== `AssertionError`)
+        throw error
+      return violation(
+        `raw transaction callback partition`,
+        error.message,
+        transactionPartitionLaw,
+      )
+    }
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint === transactionPartitionState && value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `flattening accepts two source transactions coalesced into one callback`,
+      law: transactionPartitionLaw,
+      history: { constructed: `apply two independent replay transactions` },
+      corrupt: (observations) =>
+        observations.map((observation) => {
+          if (observation.checkpoint !== `raw transaction batches`)
+            return observation
+          const actual = observation.value as {
+            batches: Array<Array<ReplayChange>>
+            rows: Array<ReplayRow>
+          }
+          const [truncate, ...loads] = actual.batches
+          const merged = [truncate!, loads.flat()]
+          // The original flattened receiving assertion accepts this exact mutant.
+          expect(merged.slice(1).flat()).toEqual(loads.flat())
+          return { ...observation, value: { ...actual, batches: merged } }
+        }),
+    },
+    {
+      name: `missing held two-transaction premise`,
+      law: transactionPartitionLaw,
+      history: { constructed: `apply two independent replay transactions` },
+      corrupt: (observations) =>
+        observations.filter(
+          ({ checkpoint }) => checkpoint !== transactionPartitionState,
+        ),
+    },
+  ],
+})
+
+/**
+ * ## Ordered requests, retirement failures, shared promises and ownership
+ *
+ * The properties below widen the replay laws above to request shapes and
+ * failure sites that the scenario grammar does not reach. Each one has a
+ * small model that reads only its history, a driver that records public
+ * observations of one real Collection, and an exact comparison.
+ *
+ * An ordered subscription asks its provider for rows by `offset`, `limit` and
+ * `cursor`. A replay re-requests the same subsets, and its applied rows become
+ * public before the acquisition settles. The provider can honor a last-key
+ * cursor before an offset, so the next ordered request after a replay must
+ * name a safe prefix: offset 0, no last-key cursor, and a limit that covers
+ * every row the subscription has already published plus the requested one.
+ */
+function judgeObservation(
+  observations: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  checkpoint: string,
+  expected: unknown,
+  law: string,
+): ReturnType<typeof violation> | typeof pass {
+  const observed = observations.filter(
+    (observation) => observation.checkpoint === checkpoint,
+  )
+  if (observed.length !== 1)
+    return violation(
+      checkpoint,
+      `expected one ${checkpoint} observation, saw ${observed.length}`,
+      law,
+    )
+  try {
+    expect(observed[0]!.value).toEqual(expected)
+    return pass
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== `AssertionError`)
+      throw error
+    return violation(
+      checkpoint,
+      `observed ${JSON.stringify(observed[0]!.value)}, owed ${JSON.stringify(expected)}`,
+      law,
+    )
+  }
+}
+
+function corruptObservation<T>(
+  observations: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+  checkpoint: string,
+  corrupt: (value: T) => T,
+) {
+  return observations.map((observation) =>
+    observation.checkpoint === checkpoint
+      ? { ...observation, value: corrupt(observation.value as T) }
+      : observation,
+  )
+}
+
+function reachedStates(
+  observations: ReadonlyArray<{ checkpoint: string; value: unknown }>,
+): Array<string> {
+  return observations
+    .filter(({ checkpoint }) => checkpoint === `reach`)
+    .map(({ value }) => String(value))
+}
+
+const orderedRequest = (options: LoadSubsetOptions | undefined) => ({
+  offset: options?.offset,
+  limit: options?.limit,
+  lastKey: options?.cursor?.lastKey,
+})
+const sameSubsetRequest = (
+  actual: LoadSubsetOptions | undefined,
+  expected: LoadSubsetOptions | undefined,
+) => ({
+  where: actual?.where === expected?.where,
+  orderBy: actual?.orderBy === expected?.orderBy,
+  limit: actual?.limit === expected?.limit,
+  cursor: JSON.stringify(actual?.cursor) === JSON.stringify(expected?.cursor),
+  offset: actual?.offset === expected?.offset,
+})
+const sameRequest = {
+  where: true,
+  orderBy: true,
+  limit: true,
+  cursor: true,
+  offset: true,
+}
+
+/**
+ * ### The next ordered snapshot after a replay
+ *
+ * Two ordered snapshots are open: the first row, then an unbounded request
+ * from a lower bound. A truncate replays both. The replay either delivers
+ * synchronously or holds both acquisitions, then succeeds with the same keys,
+ * succeeds with changed keys, or fails and delivers none. Every legal
+ * combination runs. The model predicts the replayed requests, the rows after
+ * settlement, and a safe prefix for the next bounded request, which publishes
+ * one empty batch because the replay already supplied its rows.
+ */
+type OrderedPrefixHistory = {
+  direction: `asc` | `desc`
+  delivery: `return` | `resolve` | `throw` | `reject`
+  identity: `same` | `changed` | `none`
+}
+type OrderedPrefixRowId = `one` | `two` | `three` | `four`
+const orderedPrefixLaw = `after a replay, the next ordered snapshot requests a safe provider prefix`
+const orderedPrefixHeld = `ordered replay held by both demands`
+const orderedPrefixSynchronous = `ordered replay delivered synchronously`
+const orderedPrefixHistories: ReadonlyArray<OrderedPrefixHistory> = (
+  [`asc`, `desc`] as const
+).flatMap((direction) => [
+  ...([`return`, `resolve`] as const).flatMap((delivery) =>
+    ([`same`, `changed`] as const).map((identity) => ({
+      direction,
+      delivery,
+      identity,
+    })),
+  ),
+  // A failed replay delivers no rows, so it has no key identity.
+  ...([`throw`, `reject`] as const).map((delivery) => ({
+    direction,
+    delivery,
+    identity: `none` as const,
+  })),
+])
+
+function predictOrderedPrefix(history: OrderedPrefixHistory) {
+  const ordered = (ids: ReadonlyArray<OrderedPrefixRowId>) =>
+    history.direction === `asc` ? [...ids] : [...ids].reverse()
+  const succeeds =
+    history.delivery === `return` || history.delivery === `resolve`
+  const replayIds: ReadonlyArray<OrderedPrefixRowId> =
+    history.identity === `changed` ? [`three`, `four`] : [`one`, `two`]
+  const safePrefix = { offset: 0, lastKey: undefined }
+  return {
+    firstBatches: [[ordered([`one`, `two`])[0]!]],
+    // A lower-bounded request has no limit, so it is a prefix by itself.
+    boundedRequest: { ...safePrefix, limit: undefined },
+    replayedRequests: [sameRequest, sameRequest],
+    heldReplays:
+      history.delivery === `resolve` || history.delivery === `reject` ? 2 : 0,
+    rowsAfterReplay: succeeds ? [...replayIds].sort() : [],
+    nextRequest: safePrefix,
+    nextBatches: [[]],
+  }
+}
+
+async function driveOrderedPrefix(
+  history: OrderedPrefixHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Row = { id: OrderedPrefixRowId; value: number }
+  const { direction, delivery, identity } = history
+  let sync!: Parameters<SyncConfig<Row>[`sync`]>[0]
+  let loadCount = 0
+  const loadOptions: Array<LoadSubsetOptions> = []
+  const replayLoads: Array<ReturnType<typeof createDeferred<void>>> = []
+  const replayRows: ReadonlyArray<Row> =
+    identity === `changed`
+      ? [
+          { id: `three`, value: 1 },
+          { id: `four`, value: 2 },
+        ]
+      : [
+          { id: `one`, value: 1 },
+          { id: `two`, value: 2 },
+        ]
+  let replayRowsInstalled = false
+  const installReplayRows = () => {
+    if (replayRowsInstalled || identity === `none`) return
+    replayRowsInstalled = true
+    sync.begin()
+    for (const row of replayRows) sync.write({ type: `insert`, value: row })
+    sync.commit()
+  }
+  const collection = createCollection<Row>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (params) => {
+        sync = params
+        params.begin()
+        params.write({ type: `insert`, value: { id: `one`, value: 1 } })
+        params.write({ type: `insert`, value: { id: `two`, value: 2 } })
+        params.commit()
+        params.markReady()
+        return {
+          loadSubset: (options) => {
+            loadCount++
+            loadOptions.push(options)
+            // Loads 3 and 4 are the replays of the two open ordered requests.
+            if (loadCount <= 2 || loadCount > 4) return true
+            if (delivery === `return`) {
+              installReplayRows()
+              return true
+            }
+            if (delivery === `throw`) {
+              if (loadCount === 3) throw new Error(`ordered replay failed`)
+              return true
+            }
+            const deferred = createDeferred<void>()
+            replayLoads.push(deferred)
+            return deferred.promise
+          },
+          unloadSubset: () => {},
+        }
+      },
+    },
+  })
+  const index = collection.createIndex((row) => row.value, {
+    indexType: BTreeIndex,
+  })
+  const batches: Array<Array<OrderedPrefixRowId>> = []
+  const subscription = collection.subscribeChanges((changes) => {
+    batches.push(changes.map(({ value }) => value.id))
+  })
+  subscription.setOrderByIndex(
+    direction === `asc` ? index : new ReverseIndex(index, true),
+  )
+  const orderBy = valueOrderBy(direction)
+  try {
+    subscription.requestLimitedSnapshot({ orderBy, limit: 1 })
+    observe(`first batches`, batches.slice())
+    subscription.requestLimitedSnapshot({
+      orderBy,
+      limit: 1,
+      minValues: [direction === `asc` ? 1 : 2],
+    })
+    observe(`bounded request`, orderedRequest(loadOptions[1]))
+
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    await flushPromises()
+    observe(`replayed requests`, [
+      sameSubsetRequest(loadOptions[2], loadOptions[0]),
+      sameSubsetRequest(loadOptions[3], loadOptions[1]),
+    ])
+    observe(`held replays`, replayLoads.length)
+    if (replayLoads.length === 2) {
+      observe(`reach`, orderedPrefixHeld)
+      if (delivery === `resolve`) installReplayRows()
+      if (delivery === `reject`)
+        replayLoads[0]!.reject(new Error(`ordered replay failed`))
+      else replayLoads[0]!.resolve()
+      replayLoads[1]!.resolve()
+    } else if (loadOptions.length === 4) {
+      observe(`reach`, orderedPrefixSynchronous)
+    }
+    await flushPromises()
+    observe(`rows after replay`, collection.toArray.map(({ id }) => id).sort())
+
+    const batchCount = batches.length
+    subscription.requestLimitedSnapshot({
+      orderBy,
+      limit: 1,
+      minValues: [direction === `asc` ? 2 : 1],
+    })
+    const next = orderedRequest(loadOptions[4])
+    observe(`next request`, { offset: next.offset, lastKey: next.lastKey })
+    observe(`next batches`, batches.slice(batchCount))
+  } finally {
+    for (const load of replayLoads) load.resolve()
+    subscription.unsubscribe()
+    await collection.cleanup()
+  }
+}
+
+describe(`CollectionSubscription replay ordered requests`, () => {
+  oracleProperty({
+    id: `subscription-replay.ordered-prefix`,
+    law: {
+      statement: orderedPrefixLaw,
+      authority: `Collection subscribeChanges and requestLimitedSnapshot contract; the replay laws stated above and the 2026-10-30 raw Collection publication decision.`,
+      limits: `Every combination of direction, synchronous or held delivery, success with the same or changed keys, and failure, for two ordered requests over two rows; no live query and no real provider.`,
+    },
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
+    histories: {
+      enumerated: orderedPrefixHistories,
+      states: [orderedPrefixHeld, orderedPrefixSynchronous],
+    },
+    label: ({ direction, delivery, identity }) =>
+      `${direction} ${delivery} with ${identity} keys`,
+    model: predictOrderedPrefix,
+    driver: driveOrderedPrefix,
+    check: (_history, observations, expected) => {
+      for (const [checkpoint, value] of [
+        [`first batches`, expected.firstBatches],
+        [`bounded request`, expected.boundedRequest],
+        [`replayed requests`, expected.replayedRequests],
+        [`held replays`, expected.heldReplays],
+        [`rows after replay`, expected.rowsAfterReplay],
+        [`next request`, expected.nextRequest],
+        [`next batches`, expected.nextBatches],
+      ] as const) {
+        const verdict = judgeObservation(
+          observations,
+          checkpoint,
+          value,
+          orderedPrefixLaw,
+        )
+        if (verdict.kind !== `pass`) return verdict
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `a last-key cursor after a held replay names an unsafe prefix`,
+        law: orderedPrefixLaw,
+        history: { enumerated: `asc resolve with same keys` },
+        corrupt: (observations) =>
+          corruptObservation<{ offset: number; lastKey: unknown }>(
+            observations,
+            `next request`,
+            (request) => ({ ...request, lastKey: `two` }),
+          ),
+      },
+      {
+        name: `a failed replay that restores the truncated rows`,
+        law: orderedPrefixLaw,
+        history: { enumerated: `desc reject with none keys` },
+        corrupt: (observations) =>
+          corruptObservation<Array<string>>(
+            observations,
+            `rows after replay`,
+            () => [`one`, `two`],
+          ),
+      },
+    ],
+  })
+})
+
+/**
+ * ### Ordered snapshots repeated during a held replay
+ *
+ * The subscription first publishes its one ordered row. A truncate deletes
+ * it and holds the ordered replay; an unrelated empty demand may also replay.
+ * The source then applies one transaction that inserts every row, and raw
+ * publication delivers it before the acquisition settles. Each later ordered
+ * snapshot must continue from those published rows: a safe prefix whose
+ * limit covers every published row plus one, with no new batch and no
+ * duplicate insert, before or after the held replay settles.
+ */
+type OrderedHeldHistory = {
+  direction: `asc` | `desc`
+  values: ReadonlyArray<number>
+  repeats: number
+  unrelatedDemand: boolean
+}
+const orderedHeldLaw = `ordered snapshots repeated during a held replay continue after its applied rows`
+const orderedHeldState = `ordered snapshots repeated after applied rows during a held replay`
+const orderedHeldIds = [`one`, `two`, `three`] as const
+
+function predictOrderedHeld(history: OrderedHeldHistory) {
+  const rows = history.values.map((value, index) => ({
+    id: orderedHeldIds[index]!,
+    value,
+  }))
+  const first = [...rows].sort((left, right) =>
+    history.direction === `asc`
+      ? left.value - right.value
+      : right.value - left.value,
+  )[0]!
+  const appliedBatches = [
+    [`insert:${first.id}`],
+    [`delete:${first.id}`],
+    rows.map(({ id }) => `insert:${id}`).sort(),
+  ]
+  return {
+    heldRequests: 1,
+    appliedBatches,
+    // Every ordered request made after the applied rows is a safe prefix.
+    repeatedRequests: Array.from({ length: history.repeats }, () => ({
+      offset: 0,
+      lastKey: undefined,
+      coversPublishedRows: true,
+    })),
+    batchesAfterRepeats: appliedBatches,
+    batchesAfterSettlement: appliedBatches,
+    invalidChanges: [],
+    publicKeys: rows.map(({ id }) => id).sort(),
+  }
+}
+
+async function driveOrderedHeld(
+  history: OrderedHeldHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Row = { id: string; value: number }
+  const rows: Array<Row> = history.values.map((value, index) => ({
+    id: orderedHeldIds[index]!,
+    value,
+  }))
+  let sync!: Parameters<SyncConfig<Row>[`sync`]>[0]
+  const loadOptions: Array<LoadSubsetOptions> = []
+  const heldReplay = createDeferred<void>()
+  let holdReplayRequest = false
+  let heldRequestCount = 0
+  const collection = createCollection<Row>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (params) => {
+        sync = params
+        params.begin()
+        for (const value of rows) params.write({ type: `insert`, value })
+        params.commit()
+        params.markReady()
+        return {
+          // Hold the replay of the ordered demand. The phase and request data
+          // identify it independently of the unrelated demand's replay.
+          loadSubset: (options) => {
+            loadOptions.push(options)
+            if (
+              holdReplayRequest &&
+              options.orderBy !== undefined &&
+              options.offset === 0 &&
+              options.cursor === undefined
+            ) {
+              holdReplayRequest = false
+              heldRequestCount++
+              return heldReplay.promise
+            }
+            return true
+          },
+          unloadSubset: () => {},
+        }
+      },
+    },
+  })
+  const index = collection.createIndex((row) => row.value, {
+    indexType: BTreeIndex,
+  })
+  const orderBy = valueOrderBy(history.direction)
+  const publicRows = new Map<string, Row>()
+  const batches: Array<Array<string>> = []
+  const invalidChanges: Array<string> = []
+  const sortedBatches = () => batches.map((batch) => [...batch].sort())
+  const subscription = collection.subscribeChanges((changes) => {
+    const batch: Array<string> = []
+    for (const change of changes) {
+      batch.push(`${change.type}:${change.key}`)
+      if (change.type === `insert`) {
+        if (publicRows.has(String(change.key)))
+          invalidChanges.push(`duplicate insert:${change.key}`)
+        publicRows.set(String(change.key), change.value)
+      } else if (change.type === `delete`) {
+        publicRows.delete(String(change.key))
+      } else {
+        publicRows.set(String(change.key), change.value)
+      }
+    }
+    if (batch.length > 0) batches.push(batch)
+  })
+  subscription.setOrderByIndex(
+    history.direction === `asc` ? index : new ReverseIndex(index, true),
+  )
+  try {
+    subscription.requestLimitedSnapshot({ orderBy, limit: 1 })
+    if (history.unrelatedDemand)
+      subscription.requestSnapshot({
+        where: new Func(`eq`, [new PropRef([`id`]), new Value(`missing`)]),
+      })
+    holdReplayRequest = true
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    await flushPromises()
+    observe(`held requests`, heldRequestCount)
+    sync.begin()
+    for (const value of rows) sync.write({ type: `insert`, value })
+    sync.commit()
+    await flushPromises()
+    observe(`applied batches`, sortedBatches())
+
+    const before = loadOptions.length
+    for (let repeat = 0; repeat < history.repeats; repeat++)
+      subscription.requestLimitedSnapshot({ orderBy, limit: 1 })
+    observe(
+      `repeated requests`,
+      loadOptions.slice(before).map((options) => ({
+        offset: options.offset,
+        lastKey: options.cursor?.lastKey,
+        coversPublishedRows: (options.limit ?? Infinity) >= publicRows.size + 1,
+      })),
+    )
+    observe(`batches after repeats`, sortedBatches())
+    if (heldRequestCount === 1 && loadOptions.length > before)
+      observe(`reach`, orderedHeldState)
+    heldReplay.resolve()
+    await flushPromises()
+    observe(`batches after settlement`, sortedBatches())
+    observe(`invalid changes`, invalidChanges.slice())
+    observe(`public keys`, [...publicRows.keys()].sort())
+  } finally {
+    heldReplay.resolve()
+    subscription.unsubscribe()
+    await collection.cleanup()
+  }
+}
+
+const orderedHeldArbitrary: fc.Arbitrary<OrderedHeldHistory> = fc.record({
+  direction: fc.constantFrom(`asc` as const, `desc` as const),
+  values: fc.uniqueArray(fc.integer({ min: 1, max: 9 }), {
+    minLength: 1,
+    maxLength: 3,
+  }),
+  repeats: fc.integer({ min: 1, max: 3 }),
+  unrelatedDemand: fc.boolean(),
+})
+
+describe(`CollectionSubscription replay held ordered requests`, () => {
+  oracleProperty({
+    id: `subscription-replay.ordered-held-continuation`,
+    law: {
+      statement: orderedHeldLaw,
+      authority: `Collection subscribeChanges and requestLimitedSnapshot contract; the 2026-10-30 raw Collection publication decision.`,
+      limits: `One to three rows with distinct values, either direction, one to three repeated limit-1 snapshots, and an optional unrelated empty demand; one held ordered replay that succeeds.`,
+    },
+    owns: [
+      `src/collection/subscription.ts`,
+      `src/collection/ordered-snapshots.ts`,
+    ],
+    histories: {
+      arbitrary: orderedHeldArbitrary,
+      runs: 30,
+      fixedSeeds: [20261217],
+      states: [orderedHeldState],
+      constructed: [
+        {
+          name: `repeat three ordered snapshots after three applied rows`,
+          enters: [orderedHeldState],
+          build: (history): OrderedHeldHistory => ({
+            ...history,
+            values: [1, 2, 3],
+            repeats: 3,
+            unrelatedDemand: true,
+          }),
+        },
+      ],
+    },
+    model: predictOrderedHeld,
+    driver: driveOrderedHeld,
+    check: (_history, observations, expected) => {
+      for (const [checkpoint, value] of [
+        [`held requests`, expected.heldRequests],
+        [`applied batches`, expected.appliedBatches],
+        [`repeated requests`, expected.repeatedRequests],
+        [`batches after repeats`, expected.batchesAfterRepeats],
+        [`batches after settlement`, expected.batchesAfterSettlement],
+        [`invalid changes`, expected.invalidChanges],
+        [`public keys`, expected.publicKeys],
+      ] as const) {
+        const verdict = judgeObservation(
+          observations,
+          checkpoint,
+          value,
+          orderedHeldLaw,
+        )
+        if (verdict.kind !== `pass`) return verdict
+      }
+      return pass
+    },
+    reached: (_history, observations) => reachedStates(observations),
+    calibrations: [
+      {
+        name: `a repeated request that skips the published rows`,
+        law: orderedHeldLaw,
+        history: {
+          constructed: `repeat three ordered snapshots after three applied rows`,
+        },
+        corrupt: (observations) =>
+          corruptObservation<Array<{ coversPublishedRows: boolean }>>(
+            observations,
+            `repeated requests`,
+            (requests) =>
+              requests.map((request, index) =>
+                index === requests.length - 1
+                  ? { ...request, coversPublishedRows: false }
+                  : request,
+              ),
+          ),
+      },
+    ],
+  })
+})
+
+/**
+ * ### Synchronous failures at replay retirement
+ *
+ * One demand loads a row. A truncate deletes it and starts the replay. A
+ * synchronous failure then comes from one of three adapter calls: the replay
+ * load, the release of the old lease, or a new request for another key. Each
+ * failing call first commits one source transaction. When the demand is
+ * released, its replay retires. The committed write stays public: a failure
+ * does not retract an applied transaction. A failed request is a rejection
+ * that `requestSnapshot` does not throw, and a failed release is reported
+ * once as an uncaught error.
+ */
+type RetirementFailureHistory = {
+  site: `replay load` | `old lease unload` | `new request`
+  initialValue: number
+  failureValue: number
+}
+const retirementFailureLaw = `replay retirement keeps the transaction a failing adapter call applied`
+const retirementFailureState = (site: RetirementFailureHistory[`site`]) =>
+  `replay retired after a synchronous ${site} failure`
+const retirementFailureSites = [
+  `replay load`,
+  `old lease unload`,
+  `new request`,
+] as const
+
+function predictRetirementFailure(history: RetirementFailureHistory) {
+  return {
+    initialRows: [{ id: `one`, value: history.initialValue }],
+    requestThrew: false,
+    pendingReplacement: false,
+    rowsAfterRetirement: [
+      {
+        id: history.site === `replay load` ? `one` : `two`,
+        value: history.failureValue,
+      },
+    ],
+    uncaughtErrors:
+      history.site === `old lease unload` ? [`old lease unload failed`] : [],
+  }
+}
+
+async function driveRetirementFailure(
+  history: RetirementFailureHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const { site } = history
+  let sync!: Parameters<SyncConfig<ReplayRow>[`sync`]>[0]
+  let loads = 0
+  let unloads = 0
+  const writeRow = (row: ReplayRow) => {
+    sync.begin()
+    sync.write({ type: `insert`, value: row })
+    sync.commit()
+  }
+  const held: Array<ReturnType<typeof createDeferred<void>>> = []
+  const hold = () => {
+    const deferred = createDeferred<void>()
+    held.push(deferred)
+    return deferred.promise
+  }
+  const collection = createCollection<ReplayRow>({
+    getKey: ({ id }) => id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (operations) => {
+        sync = operations
+        operations.markReady()
+        return {
+          loadSubset: () => {
+            loads++
+            if (loads === 1) {
+              writeRow({ id: `one`, value: history.initialValue })
+              return true
+            }
+            if (site === `replay load` && loads === 2) {
+              writeRow({ id: `one`, value: history.failureValue })
+              throw new Error(`replay load failed`)
+            }
+            if (site === `new request` && loads === 3) {
+              writeRow({ id: `two`, value: history.failureValue })
+              throw new Error(`new request failed`)
+            }
+            return hold()
+          },
+          unloadSubset: () => {
+            unloads++
+            if (site === `old lease unload` && unloads === 1) {
+              writeRow({ id: `two`, value: history.failureValue })
+              throw new Error(`old lease unload failed`)
+            }
+          },
+        }
+      },
+    },
+  })
+  const visible = new Map<string | number, ReplayRow>()
+  const uncaught = captureMicrotaskErrors()
+  const subscription = collection.subscribeChanges((changes) => {
+    recordPublishedChanges(visible, changes)
+  })
+  const where = new Func(`eq`, [new PropRef([`id`]), new Value(`one`)])
+  try {
+    subscription.requestSnapshot({ where, optimizedOnly: false })
+    await flushPromises()
+    observe(`initial rows`, sortedRows(visible))
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    await flushPromises()
+    let requestThrew = false
+    if (site === `new request`) {
+      try {
+        subscription.requestSnapshot({
+          where: new Func(`eq`, [new PropRef([`id`]), new Value(`two`)]),
+          optimizedOnly: false,
+        })
+      } catch {
+        requestThrew = true
+      }
+      await flushPromises()
+    }
+    observe(`request threw`, requestThrew)
+    subscription.releaseSnapshot(where)
+    await flushPromises()
+    observe(
+      `pending replacement`,
+      subscription.pendingTruncateReplacement !== undefined,
+    )
+    observe(`rows after retirement`, sortedRows(visible))
+    observe(
+      `uncaught errors`,
+      uncaught.errors.map((error) =>
+        error instanceof Error ? error.message : String(error),
+      ),
+    )
+    observe(`reach`, retirementFailureState(site))
+  } finally {
+    uncaught.restore()
+    for (const deferred of held) deferred.resolve()
+    subscription.unsubscribe()
+    await collection.cleanup()
+  }
+}
+
+describe(`CollectionSubscription replay retirement failures`, () => {
+  oracleProperty({
+    id: `subscription-replay.retirement-failure`,
+    law: {
+      statement: retirementFailureLaw,
+      authority: `2026-10-30 raw Collection publication decision (a later failure does not retract an applied write); maintainer decision that a synchronous adapter throw is a rejection.`,
+      limits: `One demand, one truncate, and one synchronous failure from the replay load, the old lease release, or a new request; the held loads never settle before retirement.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: fc.record({
+        site: fc.constantFrom(...retirementFailureSites),
+        initialValue: fc.integer({ min: -3, max: 3 }),
+        failureValue: fc.integer({ min: -3, max: 3 }),
+      }),
+      runs: 30,
+      fixedSeeds: [20261218],
+      states: retirementFailureSites.map(retirementFailureState),
+      constructed: retirementFailureSites.map((site) => ({
+        name: `fail the ${site} synchronously before retirement`,
+        enters: [retirementFailureState(site)],
+        build: (
+          history: RetirementFailureHistory,
+        ): RetirementFailureHistory => ({
+          ...history,
+          site,
+        }),
+      })),
+    },
+    model: predictRetirementFailure,
+    driver: driveRetirementFailure,
+    check: (_history, observations, expected) => {
+      for (const [checkpoint, value] of [
+        [`initial rows`, expected.initialRows],
+        [`request threw`, expected.requestThrew],
+        [`pending replacement`, expected.pendingReplacement],
+        [`rows after retirement`, expected.rowsAfterRetirement],
+        [`uncaught errors`, expected.uncaughtErrors],
+      ] as const) {
+        const verdict = judgeObservation(
+          observations,
+          checkpoint,
+          value,
+          retirementFailureLaw,
+        )
+        if (verdict.kind !== `pass`) return verdict
+      }
+      return pass
+    },
+    reached: (_history, observations) => reachedStates(observations),
+    calibrations: [
+      {
+        name: `retirement retracts the failed replay load's applied row`,
+        law: retirementFailureLaw,
+        history: {
+          constructed: `fail the replay load synchronously before retirement`,
+        },
+        corrupt: (observations) =>
+          corruptObservation(observations, `rows after retirement`, () => []),
+      },
+      {
+        name: `a failed old lease release is swallowed`,
+        law: retirementFailureLaw,
+        history: {
+          constructed: `fail the old lease unload synchronously before retirement`,
+        },
+        corrupt: (observations) =>
+          corruptObservation(observations, `uncaught errors`, () => []),
+      },
+    ],
+  })
+})
+
+/**
+ * ### Logical demands that share one replay promise
+ *
+ * Two or three logical demands of one subscription request the same subset
+ * through a deduplicating adapter, so one transport load serves all of them.
+ * After a truncate, each demand replays with its own acquisition, while the
+ * adapter returns one shared promise. Releasing all but one demand does not
+ * make the subscription ready: it stays `loadingSubset` until the shared
+ * promise settles. A rejection reaches every demand still live: each one
+ * reports the exact error once with `loadSubset:error`, as the shared-replay
+ * normalization test in `collection-subscription-replay.test.ts` states, and a
+ * released demand reports nothing.
+ */
+type SharedReplayPromiseHistory = {
+  demands: 2 | 3
+  released: 0 | 1 | 2
+  outcome: `resolve` | `reject`
+}
+const sharedReplayPromiseLaw = `Physical transport sharing preserves independent logical ownership.`
+const sharedReplayPromiseState = `released demands while a shared replay promise is pending`
+
+function predictSharedReplayPromise(history: SharedReplayPromiseHistory) {
+  const rejected = history.outcome === `reject`
+  return {
+    initial: { transportCalls: 1, rows: [{ id: `one`, value: 1 }] },
+    // Each logical demand replays with its own acquisition.
+    replaying: {
+      transportCalls: 1 + history.demands,
+      collectionRows: [],
+      rows: [],
+      status: `loadingSubset`,
+    },
+    statusAfterReleases: Array.from(
+      { length: history.released },
+      () => `loadingSubset`,
+    ),
+    settled: {
+      status: `ready`,
+      lastErrorIsFailure: rejected,
+      lastErrorIsUndefined: !rejected,
+      reportedErrors: rejected ? history.demands - history.released : 0,
+      reportedErrorsAreFailure: true,
+      collectionRows: [],
+      rows: [],
+    },
+  }
+}
+
+async function driveSharedReplayPromise(
+  history: SharedReplayPromiseHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Row = { id: string; value: number }
+  let sync!: Parameters<SyncConfig<Row>[`sync`]>[0]
+  const replay = createDeferred<void>()
+  let transportCalls = 0
+  const dedupe = new DeduplicatedLoadSubset({
+    loadSubset: () => {
+      transportCalls++
+      if (transportCalls === 1) {
+        sync.begin()
+        sync.write({ type: `insert`, value: { id: `one`, value: 1 } })
+        sync.commit()
+        return Promise.resolve()
+      }
+      return replay.promise
+    },
+  })
+  const collection = createCollection<Row>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (params) => {
+        sync = params
+        params.markReady()
+        return { loadSubset: dedupe.loadSubset, unloadSubset: () => {} }
+      },
+    },
+  })
+  const errors: Array<unknown> = []
+  const visible = new Map<string | number, Row>()
+  const subscription = collection.subscribeChanges(
+    (changes) => {
+      for (const change of changes) {
+        if (change.type === `delete`) visible.delete(change.key)
+        else visible.set(change.key, change.value)
+      }
+    },
+    { includeInitialState: false },
+  )
+  subscription.on(`loadSubset:error`, ({ error }) => errors.push(error))
+  const where = new Func(`eq`, [new PropRef([`id`]), new Value(`one`)])
+  const rows = () =>
+    [...visible.values()].map(({ id, value }) => ({ id, value }))
+  const failure = new Error(`shared replay failed`)
+  try {
+    subscription.requestSnapshot({ where })
+    await flushPromises()
+    for (let demand = 1; demand < history.demands; demand++)
+      subscription.requestSnapshot({ where })
+    observe(`initial`, { transportCalls, rows: rows() })
+
+    dedupe.reset()
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    await flushPromises()
+    observe(`replaying`, {
+      transportCalls,
+      collectionRows: collection.toArray,
+      rows: rows(),
+      status: subscription.status,
+    })
+    const statuses: Array<string> = []
+    for (let release = 0; release < history.released; release++) {
+      subscription.releaseSnapshot(where)
+      statuses.push(subscription.status)
+    }
+    observe(`status after releases`, statuses)
+    if (history.released > 0 && statuses.every((s) => s === `loadingSubset`))
+      observe(`reach`, sharedReplayPromiseState)
+    if (history.outcome === `reject`) replay.reject(failure)
+    else replay.resolve()
+    await flushPromises()
+    observe(`settled`, {
+      status: subscription.status,
+      lastErrorIsFailure: subscription.lastError === failure,
+      lastErrorIsUndefined: subscription.lastError === undefined,
+      reportedErrors: errors.length,
+      reportedErrorsAreFailure: errors.every((error) => error === failure),
+      collectionRows: collection.toArray,
+      rows: rows(),
+    })
+  } finally {
+    replay.resolve()
+    subscription.unsubscribe()
+    await collection.cleanup()
+  }
+}
+
+describe(`CollectionSubscription replay shared promises`, () => {
+  oracleProperty({
+    id: `subscription-replay.shared-replay-promise`,
+    law: {
+      statement: sharedReplayPromiseLaw,
+      authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
+      limits: `One subscription with two or three logical demands for one subset through DeduplicatedLoadSubset, all but at most one released before one shared replay promise resolves or rejects; the replay writes no rows.`,
+    },
+    owns: [`src/collection/subscription.ts`, `src/query/subset-dedupe.ts`],
+    histories: {
+      arbitrary: fc.oneof(
+        fc.record({
+          demands: fc.constant(2 as const),
+          released: fc.constantFrom(0 as const, 1 as const),
+          outcome: fc.constantFrom(`resolve` as const, `reject` as const),
+        }),
+        fc.record({
+          demands: fc.constant(3 as const),
+          released: fc.constantFrom(0 as const, 1 as const, 2 as const),
+          outcome: fc.constantFrom(`resolve` as const, `reject` as const),
+        }),
+      ),
+      runs: 30,
+      fixedSeeds: [20261219],
+      states: [sharedReplayPromiseState],
+      constructed: ([`resolve`, `reject`] as const).map((outcome) => ({
+        name: `release one of two demands before the shared replay ${outcome}s`,
+        enters: [sharedReplayPromiseState],
+        build: (): SharedReplayPromiseHistory => ({
+          demands: 2,
+          released: 1,
+          outcome,
+        }),
+      })),
+    },
+    model: predictSharedReplayPromise,
+    driver: driveSharedReplayPromise,
+    check: (_history, observations, expected) => {
+      for (const [checkpoint, value] of [
+        [`initial`, expected.initial],
+        [`replaying`, expected.replaying],
+        [`status after releases`, expected.statusAfterReleases],
+        [`settled`, expected.settled],
+      ] as const) {
+        const verdict = judgeObservation(
+          observations,
+          checkpoint,
+          value,
+          sharedReplayPromiseLaw,
+        )
+        if (verdict.kind !== `pass`) return verdict
+      }
+      return pass
+    },
+    reached: (_history, observations) => reachedStates(observations),
+    calibrations: [
+      {
+        name: `a released demand makes the subscription ready early`,
+        law: sharedReplayPromiseLaw,
+        history: {
+          constructed: `release one of two demands before the shared replay rejects`,
+        },
+        corrupt: (observations) =>
+          corruptObservation(observations, `status after releases`, () => [
+            `ready`,
+          ]),
+      },
+      {
+        name: `a shared rejection is also reported for a released demand`,
+        law: sharedReplayPromiseLaw,
+        history: {
+          constructed: `release one of two demands before the shared replay rejects`,
+        },
+        corrupt: (observations) =>
+          corruptObservation<{ reportedErrors: number }>(
+            observations,
+            `settled`,
+            (settled) => ({ ...settled, reportedErrors: 2 }),
+          ),
+      },
+    ],
+  })
+})
+
+/**
+ * ### A replay settlement after Collection cleanup
+ *
+ * A demand loads one row. A truncate starts its replay, whose load may first
+ * commit a new version of the row, then holds. Collection cleanup retires the
+ * sync run while the replay is pending. Its later settlement, resolve or
+ * reject, is obsolete: it publishes no callback, emits no status event,
+ * reports no `loadSubset:error`, and leaves the rows the subscriber last saw.
+ */
+type CleanupSettlementHistory = {
+  outcome: `resolve` | `reject`
+  replayWrites: boolean
+}
+const cleanupSettlementLaw = `Cleanup retires the sync run and its obsolete replay work.`
+const cleanupSettlementState = `replay settled after Collection cleanup`
+
+function predictCleanupSettlement(history: CleanupSettlementHistory) {
+  const rows = history.replayWrites ? [{ id: `row`, version: 2 }] : []
+  return {
+    replaying: {
+      status: `loadingSubset`,
+      loads: 2,
+      rows,
+      collectionRows: rows,
+      statusEvents: [`loadingSubset`],
+    },
+    afterSettlement: {
+      rows,
+      callbacksSinceCleanup: 0,
+      statusEventsSinceCleanup: [],
+      errorsSinceCleanup: 0,
+      lastErrorUnchanged: true,
+    },
+  }
+}
+
+async function driveCleanupSettlement(
+  history: CleanupSettlementHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Row = { id: string; version: number }
+  const replay = createDeferred<void>()
+  const visible = new Map<string | number, Row>()
+  const statusEvents: Array<string> = []
+  let callbackCount = 0
+  let sync!: Parameters<SyncConfig<Row>[`sync`]>[0]
+  let loadCount = 0
+  const collection = createCollection<Row>({
+    getKey: ({ id }) => id,
+    syncMode: `on-demand`,
+    startSync: true,
+    sync: {
+      sync: (operations) => {
+        sync = operations
+        operations.markReady()
+        return {
+          loadSubset: () => {
+            const version = ++loadCount
+            if (version === 1 || history.replayWrites) {
+              operations.begin()
+              operations.write({
+                type: `insert`,
+                value: { id: `row`, version },
+              })
+              operations.commit()
+            }
+            return version === 1 ? true : replay.promise
+          },
+          unloadSubset: () => {},
+        }
+      },
+    },
+  })
+  const subscription = collection.subscribeChanges(
+    (changes) => {
+      callbackCount++
+      for (const change of changes) {
+        if (change.type === `delete`) visible.delete(change.key)
+        else visible.set(change.key, change.value)
+      }
+    },
+    { includeInitialState: false },
+  )
+  subscription.on(`status:change`, ({ status }) => statusEvents.push(status))
+  let errorCount = 0
+  subscription.on(`loadSubset:error`, () => errorCount++)
+  const rows = (source: Iterable<Row>) =>
+    [...source].map(({ id, version }) => ({ id, version }))
+  try {
+    subscription.requestSnapshot()
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    await flushPromises()
+    observe(`replaying`, {
+      status: subscription.status,
+      loads: loadCount,
+      rows: rows(visible.values()),
+      collectionRows: rows(collection.toArray),
+      statusEvents: statusEvents.slice(),
+    })
+
+    await collection.cleanup()
+    const eventsAfterCleanup = statusEvents.length
+    const callbacksAfterCleanup = callbackCount
+    const errorsAfterCleanup = errorCount
+    const lastErrorAfterCleanup = subscription.lastError
+    if (history.outcome === `resolve`) replay.resolve()
+    else replay.reject(new Error(`obsolete replay failed`))
+    await flushPromises()
+    observe(`reach`, cleanupSettlementState)
+    observe(`after settlement`, {
+      rows: rows(visible.values()),
+      callbacksSinceCleanup: callbackCount - callbacksAfterCleanup,
+      statusEventsSinceCleanup: statusEvents.slice(eventsAfterCleanup),
+      errorsSinceCleanup: errorCount - errorsAfterCleanup,
+      lastErrorUnchanged: subscription.lastError === lastErrorAfterCleanup,
+    })
+  } finally {
+    replay.resolve()
+    subscription.unsubscribe()
+    await collection.cleanup()
+  }
+}
+
+describe(`CollectionSubscription replay cleanup settlement`, () => {
+  oracleProperty({
+    id: `subscription-replay.cleanup-settlement`,
+    law: {
+      statement: cleanupSettlementLaw,
+      authority: `Collection subscribeChanges contract; the replay and cleanup laws stated above`,
+      limits: `One demand and one pending truncate replay that writes a new version or nothing, settled by resolve or reject after Collection cleanup; no restart after cleanup.`,
+    },
+    owns: [`src/collection/subscription.ts`, `src/collection/sync.ts`],
+    histories: {
+      arbitrary: fc.record({
+        outcome: fc.constantFrom(`resolve` as const, `reject` as const),
+        replayWrites: fc.boolean(),
+      }),
+      runs: 30,
+      fixedSeeds: [20261220],
+      states: [cleanupSettlementState],
+      constructed: ([`resolve`, `reject`] as const).map((outcome) => ({
+        name: `${outcome} a replay that wrote before cleanup`,
+        enters: [cleanupSettlementState],
+        build: (): CleanupSettlementHistory => ({
+          outcome,
+          replayWrites: true,
+        }),
+      })),
+    },
+    model: predictCleanupSettlement,
+    driver: driveCleanupSettlement,
+    check: (_history, observations, expected) => {
+      for (const [checkpoint, value] of [
+        [`replaying`, expected.replaying],
+        [`after settlement`, expected.afterSettlement],
+      ] as const) {
+        const verdict = judgeObservation(
+          observations,
+          checkpoint,
+          value,
+          cleanupSettlementLaw,
+        )
+        if (verdict.kind !== `pass`) return verdict
+      }
+      return pass
+    },
+    reached: (_history, observations) => reachedStates(observations),
+    calibrations: [
+      {
+        name: `an obsolete settlement publishes a ready status`,
+        law: cleanupSettlementLaw,
+        history: { constructed: `resolve a replay that wrote before cleanup` },
+        corrupt: (observations) =>
+          corruptObservation<{ statusEventsSinceCleanup: Array<string> }>(
+            observations,
+            `after settlement`,
+            (after) => ({ ...after, statusEventsSinceCleanup: [`ready`] }),
+          ),
+      },
+      {
+        name: `an obsolete settlement calls the subscriber`,
+        law: cleanupSettlementLaw,
+        history: { constructed: `reject a replay that wrote before cleanup` },
+        corrupt: (observations) =>
+          corruptObservation<{ callbacksSinceCleanup: number }>(
+            observations,
+            `after settlement`,
+            (after) => ({ ...after, callbacksSinceCleanup: 1 }),
+          ),
+      },
+    ],
+  })
+})
+
+/**
+ * ### Adapter ownership across replay generations
+ *
+ * One to three subscriptions each hold one demand for the whole source, so
+ * one adapter resource serves them. The adapter starts the resource on its
+ * first live lease and stops it when the last lease is released. Generation 2
+ * is a truncate whose replay loads resolve, reject, or throw; a throw is a
+ * rejection that core releases with `unloadSubset`. Generation 3 is a
+ * successful truncate. Every lease is released exactly once, starts equal
+ * stops at the end, and the resource never stops while another owner holds
+ * a lease.
+ */
+type AdapterOwnershipHistory = {
+  owners: 1 | 2 | 3
+  outcome: `resolve` | `reject` | `throw`
+}
+const adapterOwnershipLaw = `replay keeps adapter lease ownership balanced across generations`
+const adapterOwnershipState = `second-generation replay failed with several owners`
+
+function predictAdapterOwnership(history: AdapterOwnershipHistory) {
+  const { owners, outcome } = history
+  return {
+    acquired: { leases: owners, starts: 1, stops: 0 },
+    // The one owner's old lease retires before its replay starts again.
+    replaying: {
+      versions: Array.from({ length: owners }, () => [2]),
+      ...(owners === 1 ? { starts: 2, stops: 1 } : { stops: 0 }),
+    },
+    replacements: Array.from({ length: owners }, () =>
+      outcome === `resolve` ? `fulfilled` : `rejected with the adapter failure`,
+    ),
+    settledVersions: Array.from({ length: owners }, () => [2]),
+    nextVersions: Array.from({ length: owners }, () => [3]),
+    released: {
+      beforeUnsubscribe: owners,
+      afterFirstUnsubscribe: owners - 1,
+      afterAllUnsubscribe: 0,
+      startsEqualStops: true,
+      eachLoadReleasedOnce: true,
+      releaseErrors: [],
+    },
+  }
+}
+
+async function driveAdapterOwnership(
+  history: AdapterOwnershipHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type Row = { id: number; version: number }
+  const { owners, outcome } = history
+  const liveLeases = new Set<LoadSubsetOptions>()
+  const loads: Array<LoadSubsetOptions> = []
+  const releases: Array<LoadSubsetOptions> = []
+  const releaseErrors: Array<string> = []
+  const pending: Array<ReturnType<typeof createDeferred<void>>> = []
+  const failure = new Error(`adapter startup failed`)
+  let generation = 1
+  let starts = 0
+  let stops = 0
+  let sync!: Parameters<SyncConfig<Row, number>[`sync`]>[0]
+  const source = createCollection<Row, number>({
+    getKey: ({ id }) => id,
+    syncMode: `on-demand`,
+    sync: {
+      sync: (operations) => {
+        sync = operations
+        operations.markReady()
+        return {
+          loadSubset: (options) => {
+            if (liveLeases.size === 0) starts++
+            liveLeases.add(options)
+            operations.begin()
+            operations.write({
+              type: source.has(1) ? `update` : `insert`,
+              value: { id: 1, version: generation },
+            })
+            operations.commit()
+            loads.push(options)
+            if (generation === 2 && outcome === `throw`) throw failure
+            if (generation !== 2) return true
+            const result = createDeferred<void>()
+            pending.push(result)
+            return result.promise
+          },
+          unloadSubset: (options) => {
+            if (!liveLeases.delete(options))
+              releaseErrors.push(`released a lease that was not live`)
+            releases.push(options)
+            if (liveLeases.size === 0) stops++
+          },
+        }
+      },
+    },
+  })
+  const views = Array.from(
+    { length: owners },
+    () => new Map<string | number, number>(),
+  )
+  const subscriptions = views.map((view) =>
+    source.subscribeChanges(
+      (changes) => {
+        for (const change of changes) {
+          if (change.type === `delete`) view.delete(change.key)
+          else view.set(change.key, change.value.version)
+        }
+      },
+      { includeInitialState: false },
+    ),
+  )
+  const versions = () => views.map((view) => [...view.values()])
+  try {
+    for (const subscription of subscriptions) subscription.requestSnapshot({})
+    observe(`acquired`, { leases: liveLeases.size, starts, stops })
+    generation = 2
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    const waiters = Promise.allSettled(
+      subscriptions.map(
+        (subscription) => subscription.pendingTruncateReplacement,
+      ),
+    )
+    await flushPromises()
+    observe(`replaying`, {
+      versions: versions(),
+      ...(owners === 1 ? { starts, stops } : { stops }),
+    })
+    if (owners > 1 && outcome !== `resolve`)
+      observe(`reach`, adapterOwnershipState)
+    for (const result of pending) {
+      if (outcome === `reject`) result.reject(failure)
+      else result.resolve()
+    }
+    const settled = await waiters
+    observe(
+      `replacements`,
+      settled.map((result) =>
+        result.status === `fulfilled`
+          ? result.value === undefined
+            ? `fulfilled`
+            : `fulfilled with a value`
+          : result.reason === failure
+            ? `rejected with the adapter failure`
+            : `rejected with another reason`,
+      ),
+    )
+    await flushPromises()
+    observe(`settled versions`, versions())
+
+    generation = 3
+    sync.begin()
+    sync.truncate()
+    sync.commit()
+    await flushPromises()
+    observe(`next versions`, versions())
+    const beforeUnsubscribe = liveLeases.size
+    subscriptions[0]!.unsubscribe()
+    const afterFirstUnsubscribe = liveLeases.size
+    for (const subscription of subscriptions) subscription.unsubscribe()
+    observe(`released`, {
+      beforeUnsubscribe,
+      afterFirstUnsubscribe,
+      afterAllUnsubscribe: liveLeases.size,
+      startsEqualStops: starts === stops,
+      eachLoadReleasedOnce:
+        releases.length === loads.length &&
+        loads.every(
+          (options) =>
+            releases.filter((released) => released === options).length === 1,
+        ),
+      releaseErrors,
+    })
+  } finally {
+    for (const result of pending) result.resolve()
+    for (const subscription of subscriptions) subscription.unsubscribe()
+    await source.cleanup()
+  }
+}
+
+describe(`CollectionSubscription replay adapter ownership`, () => {
+  oracleProperty({
+    id: `subscription-replay.adapter-ownership`,
+    law: {
+      statement: adapterOwnershipLaw,
+      authority: `Collection loadSubset and unloadSubset contract (each acquisition is released once); maintainer decision that a synchronous adapter throw is a rejection that core releases with unloadSubset.`,
+      limits: `One to three owners of one whole-source demand, a second generation whose replay loads resolve, reject or throw, and a successful third generation.`,
+    },
+    owns: [`src/collection/subscription.ts`, `src/collection/sync.ts`],
+    histories: {
+      arbitrary: fc.record({
+        owners: fc.constantFrom(1 as const, 2 as const, 3 as const),
+        outcome: fc.constantFrom(
+          `resolve` as const,
+          `reject` as const,
+          `throw` as const,
+        ),
+      }),
+      runs: 30,
+      fixedSeeds: [20261221],
+      states: [adapterOwnershipState],
+      constructed: ([`reject`, `throw`] as const).map((outcome) => ({
+        name: `two owners whose second generation replay ${outcome}s`,
+        enters: [adapterOwnershipState],
+        build: (): AdapterOwnershipHistory => ({ owners: 2, outcome }),
+      })),
+    },
+    model: predictAdapterOwnership,
+    driver: driveAdapterOwnership,
+    check: (_history, observations, expected) => {
+      for (const [checkpoint, value] of [
+        [`acquired`, expected.acquired],
+        [`replaying`, expected.replaying],
+        [`replacements`, expected.replacements],
+        [`settled versions`, expected.settledVersions],
+        [`next versions`, expected.nextVersions],
+        [`released`, expected.released],
+      ] as const) {
+        const verdict = judgeObservation(
+          observations,
+          checkpoint,
+          value,
+          adapterOwnershipLaw,
+        )
+        if (verdict.kind !== `pass`) return verdict
+      }
+      return pass
+    },
+    reached: (_history, observations) => reachedStates(observations),
+    calibrations: [
+      {
+        name: `a thrown second-generation lease is never released`,
+        law: adapterOwnershipLaw,
+        history: {
+          constructed: `two owners whose second generation replay throws`,
+        },
+        corrupt: (observations) =>
+          corruptObservation<{ eachLoadReleasedOnce: boolean }>(
+            observations,
+            `released`,
+            (released) => ({ ...released, eachLoadReleasedOnce: false }),
+          ),
+      },
+      {
+        name: `retiring one owner stops the shared resource`,
+        law: adapterOwnershipLaw,
+        history: {
+          constructed: `two owners whose second generation replay rejects`,
+        },
+        corrupt: (observations) =>
+          corruptObservation<{ stops: number }>(
+            observations,
+            `replaying`,
+            (replaying) => ({ ...replaying, stops: 1 }),
+          ),
+      },
+    ],
+  })
+})
+
+/**
+ * ## Does replay stay sound when production reenters itself?
+ *
+ * A raw subscriber, an adapter, and a readiness listener may call back into
+ * the subscription while it replays. The laws above still hold in those
+ * histories, and the `subscription-replay.reentry` property judges them
+ * through a separate step model
+ * (`collection-subscription-replay-reentry-oracle.ts`):
+ *
+ * - Every applied source transaction publishes its effect on rows as one raw
+ *   callback batch, including a truncate that a subscriber callback starts
+ *   from inside a replay acquisition's write, and a write whose callback
+ *   throws. The source commit surfaces that callback's failure, and the
+ *   write stays applied.
+ * - A truncate applied after an acquisition attempt started aborts it, even
+ *   while the attempt's own `loadSubset` call is still running. So does the
+ *   release of its demand. An aborted acquisition's settlement decides
+ *   nothing: it reports no error, holds no readiness, and no replay waits
+ *   for it (glossary, "abort"). This holds for an ordinary acquisition, one
+ *   that a request started, whose own call starts the truncate: the
+ *   truncate's replay acquires its demand again and takes over the hold, so
+ *   readiness returns when that replay settles, even when the aborted
+ *   acquisition's promise never settles. An obsolete or aborted acquisition
+ *   neither satisfies nor blocks readiness
+ *   (progressive-source-readiness P3); the 1.0 RC migration guide states
+ *   that aborted loads no longer hold readiness. The same holds when the
+ *   caller aborts its own request signal during the acquisition's call: the
+ *   load ends, its settlement reports nothing, and the demand stays a
+ *   logical owner that a later truncate replays without acquiring it.
+ * - Readiness waits for every current held acquisition, including a demand
+ *   acquired from an adapter unload while a truncate replaces its peer's
+ *   lease, and a final demand reacquired from its own release, ready event,
+ *   or unload. The pending truncate replacement settles when readiness
+ *   returns: it rejects with the current attempt's reported failure and
+ *   fulfills otherwise.
+ * - A release publishes nothing by itself. The source decides what it
+ *   retains: a delete that the adapter commits from the released lease's
+ *   unload publishes like any applied transaction, for the released
+ *   demand's row or another one, with overlapping predicates or not, and a
+ *   peer replay's later failure does not retract it.
+ * - Every acquisition lease is released exactly once.
+ *
+ * The model keeps one record per acquisition attempt, its abort, and its
+ * lease release, and computes rows, batches, status events, errors and the
+ * replacement's settlement at each top-level step. It is not the replay
+ * implementation: it has no attempt setup, sibling tracking, or publication
+ * gate. The driver observes the public callback rows and batches, the
+ * Collection rows, `status:change`, `loadSubset:error`, `lastError`, the
+ * step's thrown error, each held settlement's signal, the
+ * `pendingTruncateReplacement` promises, and the per-lease unload count.
+ */
+const reentryLaw = `Under subscriber, acquisition, unload and readiness reentry, raw subscriptions publish each applied transaction, aborted acquisitions decide nothing, and readiness and the truncate replacement wait only for current acquisitions.`
+const quietLoad: ReentryLoad = {
+  write: null,
+  result: `sync`,
+  hook: `none`,
+  hookOutcome: `resolve`,
+}
+const reentryStep = (
+  kind: ReentryStep[`kind`],
+  fields: Partial<Omit<ReentryStep, `kind`>> = {},
+): ReentryStep => ({
+  kind,
+  demand: 0,
+  value: 0,
+  pick: 0,
+  outcome: `resolve`,
+  ...fields,
+})
+const loadRow = (
+  loads: ReadonlyArray<Partial<ReentryLoad>>,
+): ReadonlyArray<ReentryLoad> =>
+  Array.from({ length: reentryLoadSlots }, (_, ordinal) => ({
+    ...quietLoad,
+    ...loads[ordinal],
+  }))
+// Each construction keeps the generated history's first row value and
+// outcome, and derives two more distinct values from it, so the hooks match
+// only the write the construction names.
+const reentryValues = (base: ReentryHistory) => {
+  const first = base.steps[0]!.value
+  return {
+    a: first,
+    b: (first + 1) % 4,
+    c: (first + 2) % 4,
+    outcome: base.steps[0]!.outcome,
+  }
+}
+const noHooks = {
+  subscriberHook: { kind: `none`, demand: 0, value: 0 },
+  unloadHook: { kind: `none`, demand: 0, ordinal: 0, target: 0 },
+  readyHook: { kind: `none`, demand: 0 },
+  overlap: false,
+} as const
+const reentryConstructions: Array<{
+  name: string
+  state: string
+  alsoEnters?: ReadonlyArray<string>
+  build: (base: ReentryHistory) => ReentryHistory
+}> = [
+  {
+    name: `a replacement acquisition settles the aborted replay it replaces`,
+    state: reentryStates.settledInsideReplacement,
+    build: (base) => {
+      const { a, b, outcome } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`truncate`),
+          reentryStep(`write`, { value: b }),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([
+            { write: a },
+            { result: `pending` },
+            { result: `pending`, hook: `settle-older`, hookOutcome: outcome },
+          ]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a subscriber truncates at a source write, and the nested replay fails`,
+    state: reentryStates.subscriberTruncateAtWrite,
+    build: (base) => {
+      const { a, b, c } = reentryValues(base)
+      return {
+        ...noHooks,
+        subscriberHook: { kind: `truncate`, demand: 0, value: b },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`write`, { value: b }),
+          reentryStep(`settle`),
+          reentryStep(`settle`, { outcome: `reject` }),
+          reentryStep(`write`, { value: c }),
+        ],
+        loads: [
+          loadRow([{ write: a }, { result: `pending` }, { result: `pending` }]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a subscriber truncates at a replay acquisition's write`,
+    state: reentryStates.subscriberTruncateInLoad,
+    build: (base) => {
+      const { a, b, c } = reentryValues(base)
+      return {
+        ...noHooks,
+        subscriberHook: { kind: `truncate`, demand: 0, value: b },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`settle`),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([
+            { write: a },
+            { write: b, result: `pending` },
+            { write: c, result: `pending` },
+          ]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a replay acquisition truncates before it returns`,
+    state: reentryStates.loadTruncate,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`write`, { value: b }),
+          reentryStep(`settle`, { pick: 1 }),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([
+            { write: a },
+            { result: `pending`, hook: `truncate` },
+            { result: `pending` },
+          ]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a replay superseded at its first demand's acquisition skips its peer`,
+    state: reentryStates.supersededWithPeer,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`truncate`),
+          reentryStep(`settle`, { pick: 1 }),
+          reentryStep(`settle`, { pick: 1 }),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([
+            { write: a },
+            { result: `pending`, hook: `truncate` },
+            { write: b, result: `pending` },
+          ]),
+          loadRow([{ write: a }, { write: b, result: `pending` }, {}]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a subscriber throws at a source commit while replay is held`,
+    state: reentryStates.subscriberThrow,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        subscriberHook: { kind: `throw`, demand: 0, value: b },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`write`, { value: b }),
+          reentryStep(`settle`),
+        ],
+        loads: [loadRow([{ write: a }, { result: `pending` }]), loadRow([])],
+      }
+    },
+  },
+  {
+    name: `a failed demand and its successful peer are released`,
+    state: reentryStates.releaseAfterFailedPeer,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`truncate`),
+          reentryStep(`settle`, { outcome: `reject` }),
+          reentryStep(`settle`),
+          reentryStep(`release`),
+          reentryStep(`release`, { demand: 1 }),
+          reentryStep(`delete`, { demand: 1 }),
+        ],
+        loads: [
+          loadRow([{ write: a }, { write: b, result: `pending` }]),
+          loadRow([{ write: a }, { write: b, result: `pending` }]),
+        ],
+      }
+    },
+  },
+  {
+    name: `an unload of the replaced lease acquires another demand`,
+    state: reentryStates.acquireInUnload,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        unloadHook: { kind: `request`, demand: 0, ordinal: 0, target: 1 },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`settle`, { pick: 1 }),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([{ write: a }, { write: b, result: `pending` }]),
+          loadRow([{ write: b, result: `pending` }]),
+        ],
+      }
+    },
+  },
+  {
+    name: `the final demand is released during replay, then reacquired`,
+    state: reentryStates.reacquireAfterRelease,
+    build: (base) => {
+      const { a, b, c } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`release`),
+          reentryStep(`settle`),
+          reentryStep(`request`),
+        ],
+        loads: [
+          loadRow([
+            { write: a },
+            { write: b, result: `pending` },
+            { write: c },
+          ]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `the final demand is reacquired from its release's ready event`,
+    state: reentryStates.reacquireInReady,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        readyHook: { kind: `request`, demand: 0 },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`release`),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([{ write: a }, { write: b, result: `pending` }]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `the final demand is reacquired from its held lease's unload`,
+    state: reentryStates.reacquireInUnload,
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        unloadHook: { kind: `request`, demand: 0, ordinal: 1, target: 0 },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`release`),
+          reentryStep(`settle`),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([
+            { write: a },
+            { write: b, result: `pending` },
+            { result: `pending` },
+          ]),
+          loadRow([]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a released lease's unload deletes a row while the peer replay is held`,
+    state: reentryStates.unloadDeleteDuringReplay,
+    build: (base) => {
+      const { a, b, outcome } = reentryValues(base)
+      return {
+        ...noHooks,
+        overlap: base.overlap,
+        unloadHook: {
+          kind: `delete`,
+          demand: 0,
+          ordinal: 1,
+          target: base.steps[0]!.demand,
+        },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`truncate`),
+          reentryStep(`release`),
+          reentryStep(`settle`, { pick: 1, outcome }),
+          reentryStep(`settle`),
+        ],
+        loads: [
+          loadRow([{ write: a }, { write: b, result: `pending` }]),
+          loadRow([{ write: a }, { write: b, result: `pending` }]),
+        ],
+      }
+    },
+  },
+  {
+    name: `a released lease's unload deletes a row outside replay`,
+    state: reentryStates.unloadDeleteOutsideReplay,
+    build: (base) => {
+      const { a } = reentryValues(base)
+      return {
+        ...noHooks,
+        overlap: base.overlap,
+        unloadHook: {
+          kind: `delete`,
+          demand: 0,
+          ordinal: 0,
+          target: base.steps[0]!.demand,
+        },
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`release`),
+        ],
+        loads: [loadRow([{ write: a }]), loadRow([{ write: a }])],
+      }
+    },
+  },
+  // The three histories below give demand `two`'s ordinary acquisition a
+  // load that starts a truncate and then holds a promise. The truncate aborts
+  // it during its own call; the replay acquires both demands again.
+  {
+    name: `an ordinary acquisition truncates after a failed replay, and its promise never settles`,
+    state: reentryStates.ordinaryTruncateAfterFailedReplay,
+    alsoEnters: [reentryStates.abortedOrdinaryHeldAfterReplacement],
+    build: (base) => {
+      const { a, b } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`write`, { value: b }),
+          reentryStep(`settle`),
+          reentryStep(`settle`, { pick: 1 }),
+        ],
+        loads: [
+          loadRow([{ write: a }, { result: `throw` }, { result: `pending` }]),
+          loadRow([
+            { result: `pending`, hook: `truncate` },
+            { result: `pending` },
+          ]),
+        ],
+      }
+    },
+  },
+  {
+    name: `an ordinary acquisition truncates while a replay is held`,
+    state: reentryStates.ordinaryTruncateOverHeldReplay,
+    build: (base) => {
+      const { a, b, outcome } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`truncate`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`write`, { value: b }),
+          reentryStep(`settle`, { pick: 1 }),
+          reentryStep(`settle`, { pick: 2 }),
+          reentryStep(`settle`, { outcome }),
+        ],
+        loads: [
+          loadRow([{ write: a }, { result: `pending` }, { result: `pending` }]),
+          loadRow([
+            { result: `pending`, hook: `truncate` },
+            { result: `pending` },
+          ]),
+        ],
+      }
+    },
+  },
+  {
+    name: `an ordinary acquisition truncates, and its promise settles after the replay`,
+    state: reentryStates.ordinaryLoadTruncate,
+    build: (base) => {
+      const { a, outcome } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`settle`),
+          reentryStep(`settle`, { pick: 1 }),
+          reentryStep(`settle`, { outcome }),
+        ],
+        loads: [
+          loadRow([{ write: a }, { result: `pending` }]),
+          loadRow([
+            { result: `pending`, hook: `truncate` },
+            { result: `pending` },
+          ]),
+        ],
+      }
+    },
+  }, // The three histories below abort demand `one`'s caller signal from inside
+  // its ordinary acquisition's own call. The demand stays a logical owner, so
+  // a later truncate replays it without acquiring it.
+  {
+    name: `the caller aborts its request during its acquisition, whose promise never settles`,
+    state: reentryStates.callerAbortedHeld,
+    alsoEnters: [reentryStates.callerAbortInLoad],
+    build: (base) => {
+      const { a } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [
+          reentryStep(`request`),
+          reentryStep(`request`, { demand: 1 }),
+          reentryStep(`truncate`),
+        ],
+        loads: [
+          loadRow([{ write: a, result: `pending`, hook: `abort` }]),
+          loadRow([{ write: a }]),
+        ],
+      }
+    },
+  },
+  {
+    name: `the caller aborts its request during its acquisition, whose promise settles later`,
+    state: reentryStates.callerAbortInLoad,
+    build: (base) => {
+      const { outcome } = reentryValues(base)
+      return {
+        ...noHooks,
+        steps: [reentryStep(`request`), reentryStep(`settle`, { outcome })],
+        loads: [loadRow([{ result: `pending`, hook: `abort` }]), loadRow([])],
+      }
+    },
+  },
+  {
+    name: `the caller aborts its request during its acquisition, which then throws`,
+    state: reentryStates.callerAbortInLoad,
+    build: () => ({
+      ...noHooks,
+      steps: [reentryStep(`request`), reentryStep(`truncate`)],
+      loads: [loadRow([{ result: `throw`, hook: `abort` }]), loadRow([])],
+    }),
+  },
+]
+// Each calibration corrupts one owed observation of its construction's
+// critical step: the wrong answer that a plausible implementation gives.
+const corruptReentryStep = (
+  step: number,
+  change: (checkpoint: ReentryCheckpoint) => ReentryCheckpoint,
+) =>
+  ((observations: ReadonlyArray<Observation>) =>
+    observations.map((observation) =>
+      observation.checkpoint.startsWith(`step ${step}:`)
+        ? {
+            ...observation,
+            value: change(observation.value as ReentryCheckpoint),
+          }
+        : observation,
+    )) as (
+    observations: ReadonlyArray<Observation>,
+  ) => ReadonlyArray<Observation>
+const reentryCalibrations: Array<{
+  name: string
+  construction: string
+  corrupt: (
+    observations: ReadonlyArray<Observation>,
+  ) => ReadonlyArray<Observation>
+}> = [
+  {
+    name: `the replaced replay is still current when its provider settles it`,
+    construction: reentryConstructions[0]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({
+      ...value,
+      settlements: value.settlements.map((settled) => ({
+        ...settled,
+        aborted: false,
+      })),
+    })),
+  },
+  {
+    name: `a nested truncate from a subscriber does not delete the written row`,
+    construction: reentryConstructions[1]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({
+      ...value,
+      rows: value.source.length > 0 ? value.rows : [{ id: `one`, value: 9 }],
+    })),
+  },
+  {
+    name: `readiness returns between reentrant truncate replacements`,
+    construction: reentryConstructions[2]!.name,
+    corrupt: corruptReentryStep(1, (value) => ({
+      ...value,
+      statusChanges: [`loadingSubset`, `ready`, `loadingSubset`],
+    })),
+  },
+  {
+    name: `readiness waits for the replay that truncated before returning`,
+    construction: reentryConstructions[3]!.name,
+    corrupt: corruptReentryStep(3, (value) => ({
+      ...value,
+      status: `loadingSubset`,
+    })),
+  },
+  {
+    name: `the superseded replay starts its peer demand's acquisition`,
+    construction: reentryConstructions[4]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({
+      ...value,
+      loads: [value.loads[0]!, value.loads[1]! + 1],
+    })),
+  },
+  {
+    name: `the source commit swallows the subscriber failure`,
+    construction: reentryConstructions[5]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({ ...value, thrown: null })),
+  },
+  {
+    name: `releasing the failed demand evicts its applied row`,
+    construction: reentryConstructions[6]!.name,
+    corrupt: corruptReentryStep(5, (value) => ({
+      ...value,
+      rows: value.rows.filter(({ id }) => id !== `one`),
+    })),
+  },
+  {
+    name: `readiness ignores the demand acquired from the unload`,
+    construction: reentryConstructions[7]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({ ...value, status: `ready` })),
+  },
+  {
+    name: `reacquisition republishes the retained row`,
+    construction: reentryConstructions[8]!.name,
+    corrupt: corruptReentryStep(4, (value) => ({
+      ...value,
+      batches: [...value.batches, value.batches.at(-1) ?? []],
+    })),
+  },
+  {
+    name: `the ready event's reacquisition starts no acquisition`,
+    construction: reentryConstructions[9]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({
+      ...value,
+      loads: [value.loads[0]! - 1, value.loads[1]!],
+    })),
+  },
+  {
+    name: `readiness waits for the obsolete replay lease`,
+    construction: reentryConstructions[10]!.name,
+    corrupt: corruptReentryStep(3, (value) => ({
+      ...value,
+      status: `ready`,
+      replacements: value.replacements.map(() => `fulfilled`),
+    })),
+  },
+  {
+    name: `the unload's source delete is not published`,
+    construction: reentryConstructions[11]!.name,
+    corrupt: corruptReentryStep(3, (value) => ({ ...value, batches: [] })),
+  },
+  {
+    name: `the peer replay's failure retracts the unload's delete`,
+    construction: reentryConstructions[11]!.name,
+    corrupt: corruptReentryStep(4, (value) => ({
+      ...value,
+      rows: [...value.rows, { id: `one`, value: 9 }],
+    })),
+  },
+  {
+    name: `readiness waits for the ordinary acquisition that its own truncate aborted`,
+    construction: reentryConstructions[13]!.name,
+    corrupt: corruptReentryStep(5, (value) => ({
+      ...value,
+      status: `loadingSubset`,
+      statusChanges: [],
+    })),
+  },
+  {
+    name: `the replay skips the demand whose ordinary acquisition it aborted`,
+    construction: reentryConstructions[14]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({
+      ...value,
+      loads: [value.loads[0]!, value.loads[1]! - 1],
+    })),
+  },
+  {
+    name: `the ordinary acquisition is still current when its promise settles`,
+    construction: reentryConstructions[15]!.name,
+    corrupt: corruptReentryStep(4, (value) => ({
+      ...value,
+      settlements: value.settlements.map((settled) => ({
+        ...settled,
+        aborted: false,
+      })),
+    })),
+  },
+  {
+    name: `readiness waits for the acquisition whose caller aborted it`,
+    construction: reentryConstructions[16]!.name,
+    corrupt: corruptReentryStep(0, (value) => ({
+      ...value,
+      status: `loadingSubset`,
+      statusChanges: [`loadingSubset`],
+    })),
+  },
+  {
+    name: `the caller-aborted acquisition holds readiness until it settles`,
+    construction: reentryConstructions[17]!.name,
+    corrupt: corruptReentryStep(0, (value) => ({
+      ...value,
+      status: `loadingSubset`,
+      statusChanges: [`loadingSubset`],
+    })),
+  },
+  {
+    name: `the caller-aborted acquisition's rejection passes through loading`,
+    construction: reentryConstructions[18]!.name,
+    corrupt: corruptReentryStep(0, (value) => ({
+      ...value,
+      statusChanges: [`loadingSubset`, `ready`],
+    })),
+  },
+  {
+    name: `the truncate acquires the demand whose caller aborted it`,
+    construction: reentryConstructions[18]!.name,
+    corrupt: corruptReentryStep(1, (value) => ({
+      ...value,
+      loads: [value.loads[0]! + 1, value.loads[1]!],
+    })),
+  },
+  {
+    name: `release evicts rows by predicate membership beside the source's delete`,
+    construction: reentryConstructions[12]!.name,
+    corrupt: corruptReentryStep(2, (value) => ({
+      ...value,
+      batches: [
+        ...value.batches,
+        [{ type: `delete`, key: `one`, value: { id: `one`, value: 9 } }],
+      ],
+    })),
+  },
+]
+
+describe(`CollectionSubscription replay reentry oracle`, () => {
+  oracleProperty({
+    id: `subscription-replay.reentry`,
+    law: {
+      statement: reentryLaw,
+      authority: `2026-10-30 raw Collection publication decision; glossary "abort", "acquisition attempt", and "acquisition release"; docs/contributing/oracle-reviews/progressive-source-readiness-tla/README.md P3, "An obsolete or aborted acquisition neither satisfies nor blocks readiness. A truncate replacement takes over the hold."; docs/guides/migrate-to-1-0-rc.md, "aborted loads no longer hold readiness, and core ignores their later promise results"; the replay laws stated above.`,
+      limits: `Two demands, up to eight top-level steps, four scripted acquisitions per demand, one subscriber, unload (request or source delete), and ready hook each, and disjoint or overlapping demand predicates. An acquisition whose load table starts a truncate holds a promise; one that then returns \`true\` or throws is not generated. A caller aborts its request only from inside an ordinary acquisition's own call, never from a replay acquisition or after a truncate in that call. Not judged: the unload point of a held or failed lease after a truncate, of a lease whose call a truncate interrupts, or of a caller-aborted lease, and the replacement's settlement while a sibling stays held after a current failure.`,
+    },
+    owns: [`src/collection/subscription.ts`],
+    histories: {
+      arbitrary: reentryHistoryArbitrary,
+      runs: 50,
+      fixedSeeds: [20261217],
+      states: reentryConstructions.flatMap(({ state, alsoEnters = [] }) => [
+        state,
+        ...alsoEnters,
+      ]),
+      constructed: reentryConstructions.map(
+        ({ name, state, alsoEnters = [], build }) => ({
+          name,
+          enters: [state, ...alsoEnters],
+          build,
+        }),
+      ),
+    },
+    resolve: resolveReentryHistory,
+    model: reentryModel,
+    driver: runReentryHistory,
+    check: (_plan, observations, expected) =>
+      checkReentry(reentryLaw, observations, expected),
+    calibrations: reentryCalibrations.map(
+      ({ name, construction, corrupt }) => ({
+        name,
+        law: reentryLaw,
+        history: { constructed: construction },
+        corrupt,
+      }),
+    ),
+  })
 })

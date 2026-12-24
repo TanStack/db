@@ -1,0 +1,16 @@
+{
+  "packages/electric-db-collection/tests/electric-causal-outage-oracle.ts": "606659606624fee3a8da39e2ae5342179979f9137c86a0c4c1b64fe678c08dd8",
+  "packages/electric-db-collection/tests/electric-causal-outage-timestamps.ts": "d173b5c9b1c652b007327c09d2e9838821f53c5601aab05a2a37354f77378a8f",
+  "packages/electric-db-collection/tests/electric-causal-outage-comparison.test.ts": "220bbfaa2937eed87c05498a29a7e280dc865c6456af93ba2a640084b3d0bcd3",
+  "packages/electric-db-collection/tests/electric-oracle-lifecycle.ts": "b69ccdef7fcc04b02652292e2d1a8d1bb64157cf426482b5c14a20399fe0960d",
+  "packages/browser-db-sqlite-persistence/tests/electric-causal-outage-observations.ts": "857455a697f29f3cf9b669a50fc401118ad690688ec4d050e7e36c3cd835b6bf",
+  "packages/browser-db-sqlite-persistence/tests/electric-causal-outage-recording.ts": "0af813f91ca39548c7545f1eff808649f98bc8dff590589bee42043bf8396f92",
+  "packages/browser-db-sqlite-persistence/tests/electric-causal-outage-recording.test.ts": "be604af43ed8de80a619afc00193f031394c39bab5de4e9db37e7bca0c3e0fc0",
+  "packages/browser-db-sqlite-persistence/tests/electric-causal-outage-sdk-driver.ts": "e48d5a643bf5d4b2511a25f74b3847572cf51d7babd726ec1f5d9f33fcd4b278",
+  "packages/browser-db-sqlite-persistence/tests/multi-tab-electric-oracle.test.ts": "37cf4a5427557c344b145638889c2df80d6c99db14a04986ab7607ea1116a063",
+  "packages/browser-db-sqlite-persistence/tests/electric-source-delivery-sdk-oracle.test.ts": "3747bdb6e8ce7fde7837c5c75dd67a96fd3f52b64bad53b48c08a05803efea1f",
+  "packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk-oracle.browser.test.ts": "9633aaaf223bddc70aa1547aac4f70bf5f3aacff67cdb28f2af05481042ef9af",
+  "packages/browser-db-sqlite-persistence/e2e/electric-source-delivery-sdk.opfs.ts": "69bd30b45cfc7bcdc5eaebcd0945aeb8d64653c9272c0f3fc43317d4f7852b7b",
+  "packages/db/tests/oracle-config.ts": "d083892c2f1906abf1d98a83734682287234800a72c198ecfb3468eb0eb280c9",
+  "packages/db/tests/oracle-replay-manifest.ts": "38fee30c4cd16f9cdeace8cdf98a5fe4e992f1f953f0d350378379d603ce1da3"
+}

@@ -22,7 +22,12 @@
 import { fc } from '@fast-check/vitest'
 import { createCollection, whenSyncAccepted } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
 import {
   createCoordinatorHarness,
   createEventGate,
@@ -47,13 +52,52 @@ type TargetNotice = {
   value: number
 }
 const heldTargetLaw = `a targeted peer notice validates the accepted row behind a hold`
+const heldTargetWorkLaw = `a targeted notice reads rows only where owed and does not repeat its read without a moved certificate`
+// The storage read sequence is an implementation choice (maintainer
+// decision 2026-12-17). The model owes a bound, not a sequence: the reads
+// that the earlier law owed (a row-bearing read, a resume snapshot with rows
+// or a subset page, and a collection metadata read) plus at most one extra
+// metadata-only certificate read per attempt. A state that owes no rows
+// reads none. No durable write lands during these reads, so no certificate
+// moves and the notice has one attempt.
+type TargetReads = {
+  rowSnapshots: number
+  metadataSnapshots: number
+  pages: number
+  metadata: number
+}
+type TargetReadBound = { rowsOwed: boolean; metadataOwed: boolean }
+type TargetRow = { id: string; title: string; detail: string }
+type HeldTargetExpected = {
+  beforeRelease: TargetRow | undefined
+  afterRelease: TargetRow | undefined
+  reads: TargetReadBound
+}
+const targetReadBoundExcess = (
+  reads: TargetReads,
+  { rowsOwed, metadataOwed }: TargetReadBound,
+): string | undefined => {
+  const attempts = 1
+  const owedPerAttempt = Number(rowsOwed) + Number(metadataOwed)
+  const rowReads = reads.rowSnapshots + reads.pages
+  const storageReads = rowReads + reads.metadataSnapshots + reads.metadata
+  if (!rowsOwed && rowReads > 0)
+    return `the notice read rows where none are owed`
+  if (rowsOwed && rowReads === 0) return `the notice did not read its owed rows`
+  if (
+    rowReads > attempts * Number(rowsOwed) ||
+    storageReads > attempts * (owedPerAttempt + 1)
+  )
+    return `the notice repeated its read without a moved certificate`
+  return undefined
+}
 
-oracleProperty<TargetNotice, unknown>({
+oracleProperty<TargetNotice, HeldTargetExpected>({
   id: `persistence.targeted-notice-for-held-row`,
   law: {
-    statement: `A targeted notice whose row differs from a held accepted row must publish the complete durable row after the hold ends. An equal hint needs no new row read. An unseen row can enter active demand with every durable field even if its notice names only a patch. Retired demand leaves unseen rows unobserved and starts no read. An eager receiver with a complete baseline can apply a contiguous, complete insert without another read.`,
-    authority: `Sync metadata session decisions D11, D15, and D18. The persisted row is the authority for the complete effect of a targeted hint.`,
-    limits: `One eager or on-demand receiver with an unbounded request and one contiguous peer notice. The held cases queue one source insert behind a local edit. The unseen row cases exercise active or retired demand and a sparse update hint.`,
+    statement: `A targeted notice whose row differs from a held accepted row must publish the complete durable row after the hold ends, after at least one durable row read. An equal hint reads no rows. An unseen row can enter active demand with every durable field even if its notice names only a patch. Retired demand leaves unseen rows unobserved and reads no rows for them. An eager receiver with a complete baseline can apply a contiguous, complete insert without a row read. A read attempt makes at most the reads it owes plus one metadata-only certificate read, and without a moved certificate the notice does not repeat its read.`,
+    authority: `Sync metadata session decisions D11, D15, and D18. The persisted row is the authority for the complete effect of a targeted hint. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: the storage read sequence is an implementation choice and read counts are not a public guarantee; the oracle checks only that no rows are read where none are owed and that a reload repeats at most once per moved certificate.`,
+    limits: `One eager or on-demand receiver with an unbounded request and one contiguous peer notice. The held cases queue one source insert behind a local edit. The unseen row cases exercise active or retired demand and a sparse update hint. No durable write lands during a read, so no history moves a certificate. The read bound does not distinguish which kind of row-bearing or metadata-only read the receiver uses.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.invalidateFromTargetedTxUnsafe`,
@@ -87,10 +131,12 @@ oracleProperty<TargetNotice, unknown>({
       beforeRelease:
         admitted || state === `complete eager insert` ? row : undefined,
       afterRelease: row,
+      // A differing held hint owes a durable row read, and active demand
+      // owes a page read of the unseen row and its collection metadata. No
+      // other state owes a read.
       reads: {
-        snapshots: state === `different held hint` ? 1 : 0,
-        pages: admitted ? 1 : 0,
-        metadata: admitted ? 1 : 0,
+        rowsOwed: state === `different held hint` || admitted,
+        metadataOwed: admitted,
       },
     }
   },
@@ -152,7 +198,12 @@ oracleProperty<TargetNotice, unknown>({
       const wasUnpublished =
         adapter.rows.has(row.id) === held && !collection.base.has(row.id)
       const counts = () => ({
-        snapshots: adapter.loadResumeSnapshotCalls.length,
+        rowSnapshots: adapter.loadResumeSnapshotCalls.filter(
+          ({ includeRows }) => includeRows !== false,
+        ).length,
+        metadataSnapshots: adapter.loadResumeSnapshotCalls.filter(
+          ({ includeRows }) => includeRows === false,
+        ).length,
         pages: adapter.loadSubsetCalls.length,
         metadata: adapter.loadCollectionMetadataCalls.length,
       })
@@ -186,11 +237,12 @@ oracleProperty<TargetNotice, unknown>({
       observe(`held target result`, {
         beforeRelease,
         afterRelease: collection.base.get(row.id),
-        reads: {
-          snapshots: after.snapshots - before.snapshots,
-          pages: after.pages - before.pages,
-          metadata: after.metadata - before.metadata,
-        },
+      })
+      observe(`held target reads`, {
+        rowSnapshots: after.rowSnapshots - before.rowSnapshots,
+        metadataSnapshots: after.metadataSnapshots - before.metadataSnapshots,
+        pages: after.pages - before.pages,
+        metadata: after.metadata - before.metadata,
       })
       if (wasUnpublished) observe(`held target route`, state)
     } finally {
@@ -202,14 +254,30 @@ oracleProperty<TargetNotice, unknown>({
     trace.flatMap(({ checkpoint, value }) =>
       checkpoint === `held target route` ? [value as string] : [],
     ),
-  check: (_, trace, expected) =>
-    differs(
-      `held target result`,
-      heldTargetLaw,
-      trace.find(({ checkpoint }) => checkpoint === `held target result`)
-        ?.value,
-      expected,
-    ) ?? pass,
+  check: (_, trace, { reads: bound, ...rows }) => {
+    const reads = trace.find(
+      ({ checkpoint }) => checkpoint === `held target reads`,
+    )?.value as TargetReads | undefined
+    const excess = reads
+      ? targetReadBoundExcess(reads, bound)
+      : `the notice reads were not observed`
+    return (
+      differs(
+        `held target result`,
+        heldTargetLaw,
+        trace.find(({ checkpoint }) => checkpoint === `held target result`)
+          ?.value,
+        rows,
+      ) ??
+      (excess === undefined
+        ? undefined
+        : violation(`held target reads`, excess, heldTargetWorkLaw, {
+            actual: reads,
+            expected: bound,
+          })) ??
+      pass
+    )
+  },
 })
 
 // A complete list of deletes can publish while SQLite's next read is held.
@@ -276,14 +344,15 @@ oracleProperty<DeletionEnvelope, unknown>({
     const releaseRead = createEventGate()
     let holdRead = false
     let enteredRead = false
-    const readMetadata = adapter.loadCollectionMetadata
-    if (!readMetadata) throw new Error(`Expected provider metadata read`)
-    adapter.loadCollectionMetadata = async (...args) => {
+    // A full reload reads collection metadata inside its resume snapshot; the
+    // standalone loadCollectionMetadata read is no longer called.
+    const readSnapshot = adapter.loadResumeSnapshot.bind(adapter)
+    adapter.loadResumeSnapshot = async (...args) => {
       if (holdRead) {
         enteredRead = true
         await releaseRead.promise
       }
-      return readMetadata(...args)
+      return readSnapshot(...args)
     }
     const collection = createCollection(
       persistedCollectionOptions<Todo, string>({

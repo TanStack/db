@@ -1,0 +1,5 @@
+{
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-absent-peer-campaign-oracle.ts": "1715280e93bdcf3125b2c4e0b79c99b275622e9bfed943070a8c9c25d222cc1a",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-receiving-premises.ts": "aa0cf30f47e86d59db8d757ffe411c229425ecc96a9846ea9bf58ebc1893c7ec",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-receiving-premises.test.ts": "3912cb1b8ec6266e360ada4b8e34f3711b9948f18d068bd97b90462122223a4c"
+}

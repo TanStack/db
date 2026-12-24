@@ -32,7 +32,12 @@ import {
 } from '@tanstack/db'
 import { persistedCollectionOptions } from '../src'
 import { resolvePersistedStorageTarget } from '../src/persisted'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property'
 import {
   atPersistedOracleCheckpoint,
   createCoordinatorHarness,
@@ -475,7 +480,10 @@ oracleProperty<number, unknown>({
  * A contiguous targeted notice that needs a row read must also wait for a
  * source that reserves the next commit before that read can start.
  * Gap recovery defers its request to the peer while a source already
- * owns the next commit.
+ * owns the next commit. When replay cannot cover the live notice, the
+ * notice's named metadata is the peer's metadata for the row it changed.
+ * Row metadata exists only with its row (decision 23), so the peer stores it
+ * with that row, and the receiver shows it once recovery restores the row.
  */
 const peerReplayRoutes = [
   `full notice`,
@@ -529,8 +537,8 @@ oracleProperty<
 >({
   id: `persistence.peer-replay-publishes-row-outcome`,
   law: {
-    statement: `After a notice or a gap reply drains, the receiving Collection shows the changed peer row or its deletion. A targeted read that enters after a source reservation waits before publishing. If the reservation is already open when a gap arrives, the receiver waits before requesting replay. When replay cannot cover a live notice, the receiver restores durable rows and still applies the notice's named metadata. A failed request is reported. An already applied notice does not start another replay, and the next contiguous notice after detailed replay needs no new replay.`,
-    authority: `Sync metadata session decisions D11 and D15, and the persisted-read reservation law under RFC #1659.`,
+    statement: `After a notice or a gap reply drains, the receiving Collection shows the changed peer row or its deletion. A targeted read that enters after a source reservation waits before publishing. If the reservation is already open when a gap arrives, the receiver waits before requesting replay. When replay cannot cover a live notice, the receiver restores durable rows and shows the metadata that the notice names for the changed row. A failed request is reported. An already applied notice does not start another replay, and the next contiguous notice after detailed replay needs no new replay.`,
+    authority: `Sync metadata session decisions D11 and D15, and the persisted-read reservation law under RFC #1659. Sync metadata decision D23 (2026-12-08): row metadata exists only with its row; a receiving tab applies a peer's row metadata only to rows it holds, and a row it does not hold gets its metadata from storage when the row is loaded. The notice therefore names metadata for the row the peer changed, and storage holds it with that row.`,
     limits: `One eager Collection, controlled coordinator and storage, at most one cached row. The full and targeted notices are contiguous; the keys-only and detailed replies recover a two-position gap. A targeted notice can list a delete and a creation without their order, or an equal value whose durable row has since changed.`,
   },
   owns: [
@@ -618,6 +626,7 @@ oracleProperty<
       const updated = peerReplayRow(value)
       if (deletion) adapter.rows.delete(initial.id)
       else adapter.rows.set(updated.id, updated)
+      if (hasLiveMetadata) adapter.rowMetadata.set(updated.id, { value })
       const readEntered = createEventGate()
       const releaseRead = createEventGate()
       const readSettled = createEventGate()
@@ -694,7 +703,7 @@ oracleProperty<
                   changedRows,
                   deletedKeys,
                   rowMetadataMutations: hasLiveMetadata
-                    ? [{ type: `set`, key: `ghost`, value: { value } }]
+                    ? [{ type: `set`, key: updated.id, value: { value } }]
                     : undefined,
                 }),
           },
@@ -754,7 +763,7 @@ oracleProperty<
       }
       observe(peerReplayCut, { row: collection.base.get(initial.id), receipt })
       if (!reserved) observe(`peer pull attempts`, coordinator.pullSinceCalls)
-      observe(peerLiveNoticeCut, source.metadata?.row.get(`ghost`))
+      observe(peerLiveNoticeCut, source.metadata?.row.get(initial.id))
       observe(
         peerReplayDiagnosticCut,
         warn.mock.calls.filter(([, error]) => error instanceof Error).length,
@@ -882,7 +891,9 @@ oracleProperty<ScopedPeer, unknown>({
     storageScopes:
       kind === `recovery starts while notice waits for its scope` ? 2 : 0,
     cacheReads: 0,
-    metadata: undefined,
+    // The notice's payload is not applied: neither its row nor its metadata
+    // reaches the view.
+    peer: { row: undefined, metadata: undefined },
     status: `ready`,
     source: { row: { id: `live`, title: `Live ${rank}` }, metadata: { rank } },
   }),
@@ -952,10 +963,15 @@ oracleProperty<ScopedPeer, unknown>({
           ? { requiresFullReload: true }
           : {
               requiresFullReload: false,
-              changedRows: [],
+              // The peer names a row with its metadata (decision 23: metadata
+              // exists only with its row), so applying the payload would
+              // show both.
+              changedRows: [
+                { key: `peer`, value: { id: `peer`, title: `Peer ${rank}` } },
+              ],
               deletedKeys: [],
               rowMetadataMutations: [
-                { type: `set`, key: `ghost`, value: { rank } },
+                { type: `set`, key: `peer`, value: { rank } },
               ],
             }),
       })
@@ -983,7 +999,10 @@ oracleProperty<ScopedPeer, unknown>({
           .map(({ refetch }) => refetch),
         storageScopes,
         cacheReads: cacheReads() - beforeRead,
-        metadata: source.metadata?.row.get(`ghost`),
+        peer: {
+          row: collection.base.get(`peer`),
+          metadata: source.metadata?.row.get(`peer`),
+        },
         status: collection.status,
       }
       resumeRecovery.resolve()
@@ -1025,9 +1044,10 @@ oracleProperty<ScopedPeer, unknown>({
 })
 
 // In a paginated demand a deletion can shift the window without naming
-// any row in the replacement window. Its metadata-only neighbor has no
-// row effect and can publish without reading the page again. A new
-// acquisition of a still-warm page settles synchronously after either notice.
+// any row in the replacement window. Its metadata-only neighbor names
+// metadata for a row the page holds; it has no row effect and can publish
+// without reading the page again. A new acquisition of a still-warm page
+// settles synchronously after either notice.
 const pageKinds = [`limit`, `offset`, `cursor`] as const
 const pageNoticeKinds = [`row delete`, `metadata only`] as const
 const pageDemandRoutes = [
@@ -1063,12 +1083,17 @@ const pageNoticeCases = pageKinds.flatMap((page) =>
   ),
 )
 const pageNoticeLaw = `a paginated demand reflects its durable page after a row changes`
+// The metadata-only notice names the first row of the page. Row metadata
+// exists only with its row (decision 23), so the peer writes it for a row
+// that storage and this page both hold.
+const pageNamedKey = (page: (typeof pageKinds)[number]) =>
+  page === `offset` ? `2` : `1`
 
 oracleProperty<PageNotice, unknown>({
   id: `persistence.paged-peer-notice-window`,
   law: {
-    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice leaves the page unchanged and publishes its named metadata without another page read. A new local acquisition of the same demand joins a retained page synchronously without reading storage again. If the last acquisition retired before the read finished, the next local acquisition needs a fresh read. A source commit buffered during that read settles when the read finishes, without another notice or load. While a newer peer notice waits to read, a fresh acquisition cannot settle synchronously from the older page.`,
-    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11, D15 and D16. The persisted follower contract reloads a paginated subset after a row invalidation. The hydrated demand contract permits a synchronous warm acquisition when the upstream load also settles synchronously. Demand coverage ends when its last acquisition retires. Sync metadata decision D12 binds a source commit to the read active at commit.`,
+    statement: `A row deletion can shift an active persisted page. Read the requested page again before publishing the result. An unchanged cached sibling can still accept a later seed. A metadata-only notice for a row in the page leaves the page unchanged and publishes its named metadata without another page read. A new local acquisition of the same demand joins a retained page synchronously without reading storage again. If the last acquisition retired before the read finished, the next local acquisition needs a fresh read. A source commit buffered during that read settles when the read finishes, without another notice or load. While a newer peer notice waits to read, a fresh acquisition cannot settle synchronously from the older page.`,
+    authority: `LoadSubsetOptions pagination and sync metadata decisions D4, D11 and D15. Sync metadata decision D23 (2026-12-08): row metadata exists only with its row, and a receiving tab applies a peer's row metadata only to rows it holds, so the metadata-only notice names a row of the held page and a deletion leaves no metadata for the row it removes. The persisted follower contract reloads a paginated subset after a row invalidation. The hydrated demand contract permits a synchronous warm acquisition when the upstream load also settles synchronously. Demand coverage ends when its last acquisition retires. Sync metadata decision D12 binds a source commit to the read active at commit.`,
     limits: `One active on-demand page with a controlled provider. The cursor includes rows after a stable boundary. The source either owns demand or pushes rows without a demand callback. Only the latter admits a local synchronous reacquisition through this coordinator. One peer deletion can overlap the source insert of an unrelated key or a second peer deletion.`,
   },
   owns: [
@@ -1207,7 +1232,9 @@ oracleProperty<PageNotice, unknown>({
           return task(adapter)
         }
       }
+      const namedKey = pageNamedKey(page)
       if (deleted) adapter.rows.delete(`1`)
+      else adapter.rowMetadata.set(namedKey, { peer: value })
       const retiresDuringRead = demand === `retired during the read`
       const holdsRead = pageNeedsHeldRead(demand)
       const sourceCommit =
@@ -1229,7 +1256,7 @@ oracleProperty<PageNotice, unknown>({
             deletedKeys: deletedKey ? [deletedKey] : [],
             rowMetadataMutations: deletedKey
               ? []
-              : [{ type: `set`, key: `rowless`, value: { peer: value } }],
+              : [{ type: `set`, key: namedKey, value: { peer: value } }],
           },
           undefined,
           id,
@@ -1274,7 +1301,7 @@ oracleProperty<PageNotice, unknown>({
           title: collection.base.get(insertedKey)?.title,
         },
         pageReads: adapter.loadSubsetCalls.length - before,
-        metadata: source.metadata?.row.get(`rowless`),
+        metadata: source.metadata?.row.get(namedKey),
       }
       let secondNoticeAcquisition:
         { synchronous: boolean; keys: Array<string> } | undefined
@@ -1414,19 +1441,13 @@ oracleProperty<BaselineOverlap, unknown>({
         await holdOlderRead()
         return result
       }
-    } else {
-      const metadata = adapter.loadCollectionMetadata
-      if (!metadata)
-        throw new Error(`The fixture needs a collection metadata read`)
-      adapter.loadCollectionMetadata = async (...args) => {
-        const result = await metadata(...args)
-        await holdOlderRead()
-        return result
-      }
     }
     const snapshot = adapter.loadResumeSnapshot
     adapter.loadResumeSnapshot = async (target, context) => {
       const result = await snapshot(target, context)
+      // Without restarts, the peer reload's collection metadata arrives in its
+      // resume snapshot; that read is the older read the hold keeps open.
+      if (!restarts) await holdOlderRead()
       if (holdStartup && context?.includeRows === false) {
         holdStartup = false
         startupEntered.resolve()
@@ -1560,6 +1581,9 @@ oracleProperty<BaselineOverlap, unknown>({
 // An unmounted receiver does not see the database reset. The next run
 // starts on the replacement epoch, where row versions start over. Delayed
 // replay of the earlier epoch cannot hide a current commit from this run.
+// Row metadata exists only with its row (decision 23): the old replay names
+// metadata for the retired row it writes, and the current peer writes
+// metadata for the current row that the fallback reload loads.
 const oldReplayStates = [
   `detailed replay admitted after cleanup`,
   `fallback reload admitted after cleanup`,
@@ -1573,8 +1597,8 @@ const oldReplayLaw = `an old replay cannot publish in the replacement sync run`
 oracleProperty<OldReplay, Array<string | undefined>>({
   id: `persistence.restarted-receiver-accepts-current-notice`,
   law: {
-    statement: `An old replay still waiting to enter storage cannot restore retired metadata or prevent the restarted Collection from accepting a commit from the replacement storage epoch.`,
-    authority: `The collection reset contract and sync-run invalidation (project glossary).`,
+    statement: `An old replay still waiting to enter storage cannot restore the retired row's metadata or prevent the restarted Collection from accepting a commit from the replacement storage epoch. When the current notice cannot be replayed, the durable fallback loads the current row with the metadata the peer stored for it.`,
+    authority: `The collection reset contract and sync-run invalidation (project glossary). Sync metadata decision D23 (2026-12-08): row metadata exists only with its row, and a row this tab does not hold gets its metadata from storage when the row is loaded. Decision D11: a peer's write in this run is a source write.`,
     limits: `Controlled coordinator and storage with an eager receiving Collection. The old reply is available before scope admission, or the pull rejects and uses the durable fallback.`,
   },
   owns: [
@@ -1662,7 +1686,7 @@ oracleProperty<OldReplay, Array<string | undefined>>({
           changedRows: metadata ? [] : [{ key: row.id, value: row }],
           deletedKeys: [],
           rowMetadataMutations: metadata
-            ? [{ type: `set`, key: `undemanded`, value: `peer metadata` }]
+            ? [{ type: `set`, key: row.id, value: `peer metadata` }]
             : [],
         },
         undefined,
@@ -1694,7 +1718,7 @@ oracleProperty<OldReplay, Array<string | undefined>>({
               changedRows: [{ key: retired.id, value: retired }],
               deletedKeys: [],
               rowMetadataMutations: [
-                { type: `set`, key: `retired-only`, value: `old metadata` },
+                { type: `set`, key: retired.id, value: `old metadata` },
               ],
               collectionMetadataMutations: [],
             },
@@ -1732,7 +1756,7 @@ oracleProperty<OldReplay, Array<string | undefined>>({
         latestRowVersion: currentVersion,
       }
       if (lateResponse) {
-        adapter.rowMetadata.set(`undemanded`, `peer metadata`)
+        adapter.rowMetadata.set(current.id, `peer metadata`)
         coordinator.setPullSinceResponse({
           type: `rpc:pullSince:res`,
           rpcId: `current-pull`,
@@ -1753,8 +1777,8 @@ oracleProperty<OldReplay, Array<string | undefined>>({
       await drain()
       observe(`live rows after current notice`, [
         ...[...collection.keys()].sort(),
-        ...(lateResponse ? [source.metadata?.row.get(`undemanded`)] : []),
-        source.metadata?.row.get(`retired-only`),
+        ...(lateResponse ? [source.metadata?.row.get(current.id)] : []),
+        source.metadata?.row.get(retired.id),
       ])
       observe(`retired replay timing`, timing)
     } finally {
@@ -1986,7 +2010,7 @@ oracleProperty<RotationReply, unknown>({
   law: {
     statement: `After scoped recovery starts or a claim expires, a reply for that claim publishes no retired metadata and leaves the Collection usable under its replacement claim.`,
     authority: `Persisted cache claim and sync run invalidation in the project glossary, and the cache rotation contract in the oracle coverage map.`,
-    limits: `One managed on-demand Collection with a controlled coordinator and storage. An explicit rotation can make the old storage scope reject. An expired claim rejects renewal and the previous cache has a rowless named metadata reply. The provider supplies no further remote rows during rotation.`,
+    limits: `One managed on-demand Collection with a controlled coordinator and storage. An explicit rotation can make the old storage scope reject. An expired claim rejects renewal, and its reply names metadata for a row that the previous cache stores. The provider supplies no further remote rows during rotation.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.recoverFromSeqGapUnsafe`],
   histories: {
@@ -2066,9 +2090,12 @@ oracleProperty<RotationReply, unknown>({
             latestRowVersion: 2,
             changedRows: expires ? [] : [{ key: retired.id, value: retired }],
             deletedKeys: [],
-            rowMetadataMutations: expires
-              ? [{ type: `set` as const, key: retired.id, value: { rank } }]
-              : [],
+            // The reply names metadata for the retired row, which it carries
+            // or the old cache stores (decision 23: metadata exists only with
+            // its row).
+            rowMetadataMutations: [
+              { type: `set` as const, key: retired.id, value: { rank } },
+            ],
             collectionMetadataMutations: [],
           },
         ],
@@ -2096,6 +2123,8 @@ oracleProperty<RotationReply, unknown>({
     try {
       await collection.stateWhenReady()
       await collection._sync.loadSubset({})
+      // The missed commit stored the retired row in the old cache.
+      if (expires) adapter.rows.set(retired.id, retired)
       coordinator.emit({
         type: `tx:committed`,
         term: 1,
@@ -2322,8 +2351,12 @@ oracleProperty<{ rank: number }, unknown>({
 // handoff instead invalidates the pending source receipt. An accepted row
 // delete ends the authority of an earlier seed. After reload, recovery can
 // supply an object the previous run deleted if it now exists in storage.
-// An accepted source write held by optimism survives that run's retirement.
-// Its metadata still wins over a later hydration seed.
+// While an optimistic write persists, the source can set metadata for the
+// stored row before this tab has loaded it. That set is legal because the
+// row is durable, but it reaches storage only: this tab reads no metadata for
+// a row outside its view, and the set never lands on a row that a later
+// hydration seed supplies. It survives the run's retirement in storage, and
+// the later seed supplies the view's row and metadata.
 const baselineHandoffLaw = `a recovery handoff belongs to its original sync run`
 const baselineHandoffPaths = [
   `current recovery`,
@@ -2349,8 +2382,8 @@ const deletesPriorSeed = (path: BaselineHandoff[`path`]) =>
 oracleProperty<BaselineHandoff, unknown>({
   id: `persistence.failed-read-recovery-during-reload`,
   law: {
-    statement: `A queued partial source update can recover its missing fields and metadata after a failed subset read. Reload during the handoff aborts the retired source receipt, preserves other accepted writes and publishes none of the aborted data. A prior run's deleted seed leaves no authority over a new cached row.`,
-    authority: `Sync metadata session decisions D4, D9, D12 and D21, and project glossary (sync run invalidation and reload).`,
+    statement: `A queued partial source update can recover its missing fields and metadata after a failed subset read. Reload during the handoff aborts the retired source receipt, preserves other accepted writes and publishes none of the aborted data. An accepted metadata set for a stored row outside the view stays in storage across the reload, shows no metadata while the row is outside the view, and does not land on the row a later seed supplies. A prior run's deleted seed leaves no authority over a new cached row.`,
+    authority: `Sync metadata session decisions D4, D9, D12 and D21, and project glossary (sync run invalidation and reload). Decision D23 (2026-12-08): row metadata exists only with its row. Maintainer decision 2026-12-10: "its row" means the row in this tab's view, for reads, so a tab reads no metadata for a row it lacks in view. Maintainer decision 2026-12-11: a sync metadata.row.set is legal when the row is in view or, for a persisted collection, in durable storage. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: a persisted set applies to the row its own transaction leaves or to the stored row, never lands on a row that a seed or peer supplies afterward, and such a set goes only to storage.`,
     limits: `One controlled durable row and a failed bounded subset read. Reload occurs before the failed read or reentrantly in the Collection's getKey callback during the handoff to core.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
@@ -2379,11 +2412,12 @@ oracleProperty<BaselineHandoff, unknown>({
       row: interrupted
         ? undefined
         : { id: `cached`, title: `Update ${rank}`, detail: `Durable ${rank}` },
-      metadata: held ? { source: rank } : interrupted ? undefined : { rank },
+      metadata: interrupted ? undefined : { rank },
       lateSeed: held
         ? {
             row: { id: `cached`, title: `Late seed ${rank}` },
-            metadata: { source: rank },
+            metadata: { seed: rank },
+            stored: { source: rank },
           }
         : freshSeed
           ? {
@@ -2526,15 +2560,11 @@ oracleProperty<BaselineHandoff, unknown>({
           collection.stateWhenReady(),
           `initial source ready while optimistic write persists`,
         )
+        if (collection.base.has(row.id) || !adapter.rows.has(row.id))
+          throw new Error(`the set must name a stored row outside the view`)
         source.begin()
         source.metadata!.row.set(row.id, { source: rank })
         await whenSyncAccepted(source.commit())
-        if (
-          source.metadata?.row.get(row.id) === undefined ||
-          collection.base.has(row.id)
-        )
-          throw new Error(`the first source metadata write did not remain held`)
-        adapter.rowMetadata.set(row.id, { rank })
       }
       const loading = Promise.resolve(collection._sync.loadSubset({ limit: 1 }))
       void loading.catch(() => undefined)
@@ -2575,7 +2605,9 @@ oracleProperty<BaselineHandoff, unknown>({
         row: collection.base.get(row.id),
         metadata: source.metadata?.row.get(row.id),
       }
-      let lateSeed: { row: Todo | undefined; metadata: unknown } | undefined
+      let lateSeed:
+        | { row: Todo | undefined; metadata: unknown; stored?: unknown }
+        | undefined
       if (held || freshSeed) {
         client.hydrate({
           collections: [
@@ -2602,6 +2634,7 @@ oracleProperty<BaselineHandoff, unknown>({
         lateSeed = {
           row: collection.base.get(row.id),
           metadata: source.metadata?.row.get(row.id),
+          ...(held ? { stored: adapter.rowMetadata.get(row.id) } : {}),
         }
       }
       observe(`source after failed read`, { ...afterRead, lateSeed })
@@ -2628,6 +2661,14 @@ oracleProperty<BaselineHandoff, unknown>({
 // The pull establishes which writes it can name. The receiving read can
 // observe a later durable delete. A provider that omits getStreamPosition
 // still supplies that cut through loadResumeSnapshot.
+//
+// Row metadata exists only with its row (decision 23). The peer's notice
+// therefore names metadata for a durable row, `named`, that matches the
+// active filter, so the receiver holds it whenever it holds any row. With
+// no retained rows (`retired empty`) the receiver holds none and shows no
+// metadata for it. The unrelated row `undelivered` is durable but never
+// demanded: the receiver does not hold it, so neither a delivered notice
+// nor an undelivered write gives it metadata here.
 const positionProviders = [`stream position`, `resume snapshot`] as const
 const positionDemands = [
   `active filter`,
@@ -2643,8 +2684,8 @@ const specialPositionDemands = [
   `active indexed filter`,
 ] as const
 const positionReplay = [
-  `complete rowless deletion`,
-  `unrelated rowless set`,
+  `complete deletion`,
+  `unrelated set`,
   `unrelated row delete`,
   `beyond the read`,
   `short prefix`,
@@ -2669,7 +2710,7 @@ const positionState = ({
   replay,
   outsideChange,
 }: Omit<PositionHistory, `value`>) =>
-  `${provider}, ${demand}, ${advanced ? (replay === `unrelated rowless set` ? `later set` : `later delete`) : `no later write`}, ${managed ? `managed` : `unmanaged`}${replay ? `, replay ${replay}` : ``}${outsideChange ? `, outside row ${outsideChange}` : ``}`
+  `${provider}, ${demand}, ${advanced ? (replay === `unrelated set` ? `later set` : `later delete`) : `no later write`}, ${managed ? `managed` : `unmanaged`}${replay ? `, replay ${replay}` : ``}${outsideChange ? `, outside row ${outsideChange}` : ``}`
 const positionScenarios: Array<Omit<PositionHistory, `value`>> = [
   ...positionProviders.flatMap((provider) =>
     positionDemands.flatMap((demand) =>
@@ -2708,7 +2749,7 @@ const positionScenarios: Array<Omit<PositionHistory, `value`>> = [
   ),
 ]
 const positionLaw = `the receiver resolves the delivered metadata at its durable cut`
-const positionWorkLaw = `the provider reads the position without extra rows and asks for available replay through a later cut`
+const positionWorkLaw = `the provider reads no rows where none are owed, repeats the reload at most once per moved certificate, and asks for available replay through a later cut`
 const outsideTitle = `outside active demand`
 const enteredTitle = `inside active demand`
 const outsideSeedTitle = `outside hydration seed`
@@ -2717,6 +2758,51 @@ type PositionRead =
   | `snapshot without rows`
   | `snapshot with rows`
   | `replay suffix`
+// The storage read sequence is an implementation choice (maintainer
+// decision 2026-12-17). The model owes a bound, not a sequence: whether the
+// reload owes a row-bearing read at all, how many read attempts it may take,
+// and how many replay requests it owes. One attempt makes at most the reads
+// the earlier law owed (a row-bearing read and a position read) plus one
+// metadata-only certificate read, and holds at most one row-bearing read. A
+// later durable write that lands while the active read runs moves the
+// certificate and buys one more attempt.
+type PositionReadBound = {
+  rowsOwed: boolean
+  positionOwed: boolean
+  attempts: number
+  replays: number
+}
+const positionReadBoundExcess = (
+  reads: ReadonlyArray<PositionRead>,
+  { rowsOwed, positionOwed, attempts, replays }: PositionReadBound,
+): string | undefined => {
+  const owedPerAttempt = Number(rowsOwed) + Number(positionOwed)
+  const rowReads = reads.filter((read) => read === `snapshot with rows`).length
+  const storageReads = reads.filter((read) => read !== `replay suffix`).length
+  const replayReads = reads.length - storageReads
+  if (!rowsOwed && rowReads > 0)
+    return `the reload read rows where none are owed`
+  if (rowsOwed && rowReads === 0) return `the reload did not read its owed rows`
+  if (rowReads > attempts || storageReads > attempts * (owedPerAttempt + 1))
+    return `the reload repeated more often than its certificate moved`
+  if (replayReads !== replays)
+    return `the reload did not ask for the available replay exactly once`
+  return undefined
+}
+const readBoundVerdict = (
+  reads: ReadonlyArray<PositionRead> | undefined,
+  bound: PositionReadBound,
+) => {
+  const excess = reads
+    ? positionReadBoundExcess(reads, bound)
+    : `the provider reads were not observed`
+  return excess === undefined
+    ? undefined
+    : violation(`provider reads after the gap`, excess, positionWorkLaw, {
+        actual: reads,
+        expected: bound,
+      })
+}
 type PositionOutcome = {
   receiver: {
     status: `ready`
@@ -2724,18 +2810,18 @@ type PositionOutcome = {
     row: string | undefined
     outside: { title: string; metadata: unknown } | undefined
     metadata: { peer: number } | undefined
-    undeliveredMetadata: { earlier: number } | undefined
+    undeliveredMetadata: unknown
   }
-  reads: Array<PositionRead>
+  reads: PositionReadBound
   indexRead: true | undefined
 }
 
 oracleProperty<PositionHistory, PositionOutcome>({
   id: `persistence.gap-trigger-across-provider-positions`,
   law: {
-    statement: `A keys-only gap keeps a delivered rowless metadata set until a later durable delete supersedes it. The suffix settles that named key. It does not publish a set or a clear from an undelivered write to an unrelated, out-of-scope row. A row previously accepted outside active demand stays visible until a durable delete, and the active read wins if that row enters demand after validation. A bounded filtered read and an unconfirmed seed outside a filter do not require full validation. A validation snapshot renews the provider usage of active indexes. Reuse a complete retired-demand snapshot for its position. Otherwise use the stream position operation when available, or read a resume snapshot without rows. Ask the provider for available replay when the read sees a later position. The receiver stays ready and its source can commit.`,
-    authority: `PersistenceAdapter capability contract, the Chromium OPFS reload work contract, sync metadata session decisions D11 and D16, and the Collection's applied receipt.`,
-    limits: `Controlled on-demand provider, a complete or filtered validation, and one later delete. The managed provider needs an explicit request to materialize rows. An accepted row outside the active predicate can be deleted before validation or enter demand after validation. Replay can supply a complete suffix, provide only partial information, or include another write after the active read. The paginated histories compare their demanded row and provider work. Row retention outside that page stays outside their comparison.`,
+    statement: `A keys-only gap keeps the metadata that a delivered notice names for a held row until a later durable delete of that row supersedes it. The suffix settles that named key through the position the read observed: an unrelated write in the suffix leaves it, and a write after that position does not reach it. The receiver shows no metadata for a row it does not hold, whether a delivered notice or an undelivered write names that row. A row previously accepted outside active demand stays visible until a durable delete, and the active read wins if that row enters demand after validation. A bounded filtered read and an unconfirmed seed outside a filter do not require full validation. A validation snapshot renews the provider usage of active indexes. The reload reads no rows where none are owed: only a validation of accepted rows outside active demand, or of accepted rows without demand, owes a row-bearing read. Each read attempt makes at most the reads it owes, rows where owed and a position, plus one metadata-only certificate read, and the reload repeats at most once for each later durable write that moves the certificate during its read. Ask the provider for available replay, once, when the read sees a later position. The receiver stays ready and its source can commit.`,
+    authority: `PersistenceAdapter capability contract, the Chromium OPFS reload work contract, and the Collection's applied receipt. Sync metadata session decision D11: a peer's write in this run is a source write. Decision D23 (2026-12-08, which retires decision 16): row metadata exists only with its row; metadata.row.get(k) is undefined while row k is missing; a receiving tab applies a peer's row metadata only to rows it holds, and a row it does not hold gets its metadata from storage when it is loaded. Maintainer decision 2026-12-10: a tab reads no metadata for a row it lacks in view. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-17: the storage read sequence is an implementation choice and read counts are not a public guarantee; the oracle checks only that no rows are read where none are owed and that a reload repeats at most once per moved certificate.`,
+    limits: `Controlled on-demand provider, a complete or filtered validation, and one later delete. The managed provider needs an explicit request to materialize rows. An accepted row outside the active predicate can be deleted before validation or enter demand after validation. Replay can supply a complete suffix, provide only partial information, or include another write after the active read. The write after the read sets the held named row's metadata, because a write to a row the read saw deleted has no observable metadata (decision 23); that history deletes the unrelated row in its suffix. The paginated histories compare their demanded row and provider work. Row retention outside that page stays outside their comparison. The read bound does not distinguish the stream position operation from a metadata-only snapshot, and it does not count subset page reads.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.reloadActiveSubsetsUnsafe`,
@@ -2771,23 +2857,28 @@ oracleProperty<PositionHistory, PositionOutcome>({
       }),
     })),
   },
-  model: ({ provider, demand, advanced, replay, outsideChange, value }) => {
+  model: ({ demand, advanced, replay, outsideChange, value }) => {
     // An active filter still owes validation of the previously accepted
-    // outside row. The independent position read owes no more row data.
-    const position =
-      provider === `stream position`
-        ? `stream position`
-        : `snapshot without rows`
-    const reads: Array<PositionRead> = []
+    // outside row, and retired demand validates its accepted rows. No other
+    // demand owes a row-bearing read. With active demand the later write
+    // lands during the read and moves its certificate; with retired demand
+    // it lands before the read starts.
     const comparesOutside = !demand.startsWith(`filtered `)
-    if (
-      demand === `active filter` ||
-      demand === `active indexed filter` ||
-      demand === `retired row`
-    )
-      reads.push(`snapshot with rows`)
-    if (demand !== `retired row`) reads.push(position)
-    if (advanced && replay) reads.push(`replay suffix`)
+    const reads: PositionReadBound = {
+      rowsOwed:
+        demand === `active filter` ||
+        demand === `active indexed filter` ||
+        demand === `retired row`,
+      // A complete retired-demand snapshot supplies its own position.
+      positionOwed: demand !== `retired row`,
+      attempts:
+        advanced &&
+        (demand === `active filter` ||
+          demand === `all accepted rows match the filter`)
+          ? 2
+          : 1,
+      replays: advanced && replay ? 1 : 0,
+    }
     return {
       receiver: {
         status: `ready`,
@@ -2808,14 +2899,20 @@ oracleProperty<PositionHistory, PositionOutcome>({
                       : outsideTitle,
                   metadata: { cached: value },
                 },
+        // The receiver holds the named row unless it retained no rows. A
+        // later durable delete of that row leaves no metadata (D23); an
+        // unrelated suffix write, or a write after the read's position,
+        // leaves the delivered set.
         metadata:
-          advanced &&
-          replay !== `unrelated rowless set` &&
-          replay !== `unrelated row delete`
+          demand === `retired empty` ||
+          (advanced &&
+            replay !== `unrelated set` &&
+            replay !== `unrelated row delete` &&
+            replay !== `beyond the read`)
             ? undefined
             : { peer: value },
-        undeliveredMetadata:
-          replay === `unrelated row delete` ? { earlier: value } : undefined,
+        // The receiver never holds the undelivered row (D23).
+        undeliveredMetadata: undefined,
       },
       reads,
       indexRead: demand === `active indexed filter` ? true : undefined,
@@ -2840,26 +2937,33 @@ oracleProperty<PositionHistory, PositionOutcome>({
       indexed ||
       demand === `active filter` ||
       demand === `all accepted rows match the filter`
-    const deletingUnrelated = replay === `unrelated row delete`
+    const deletingUnrelated =
+      replay === `unrelated row delete` || replay === `beyond the read`
     const hadEarlierMetadata =
-      replay === `complete rowless deletion` || deletingUnrelated
+      replay === `complete deletion` || replay === `unrelated row delete`
+    // The unrelated row is stored with the earlier write when that write
+    // names it, and otherwise with the missed write.
+    const storesUnseenEarly = replay === `unrelated row delete`
+    const storesUnseenWithMissedRow =
+      replay === `unrelated set` || replay === `beyond the read`
     const triggerVersion = hadEarlierMetadata ? 3 : 2
     const deleteVersion = triggerVersion + 1
     const futureVersion = deleteVersion + 1
     const id = `gap-position-${value}`
     const signal = { id: `signal`, title: `missed row ${value}` }
-    const ghost = { id: `ghost`, title: `absent` }
+    const named = { id: `named`, title: `named row` }
     const undeliveredMetadata = {
       type: `set` as const,
       key: `undelivered`,
       value: { other: value },
     }
     const unseen = { id: undeliveredMetadata.key, title: `not demanded` }
-    const deletedRow = deletingUnrelated ? unseen : ghost
+    const deletedRow = deletingUnrelated ? unseen : named
     const outside = { id: `outside`, title: outsideTitle }
     const adapter = createRecordingAdapter([
       { ...signal, title: `before the missed notice` },
       outside,
+      named,
     ])
     adapter.rowMetadata.set(outside.id, { cached: value })
     const coordinator = createCoordinatorHarness()
@@ -2948,7 +3052,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
               rowMetadataMutations: [],
               collectionMetadataMutations: [],
             }
-            if (replay === `unrelated rowless set`)
+            if (replay === `unrelated set`)
               return {
                 ...changes,
                 changedKeys: [undeliveredMetadata.key],
@@ -2970,7 +3074,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
                 deltas: [deletion],
               }
             const rowMetadataMutations = [
-              { type: `set` as const, key: ghost.id, value: { future: value } },
+              { type: `set` as const, key: named.id, value: { future: value } },
             ]
             version = futureVersion
             await adapter.applyCommittedTx(target, {
@@ -3002,7 +3106,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
     const commitLaterChange = async () => {
       if (!advanced || version !== triggerVersion) return
       version = deleteVersion
-      if (replay === `unrelated rowless set`) {
+      if (replay === `unrelated set`) {
         await adapter.applyCommittedTx(target, {
           txId: `later set`,
           term: 1,
@@ -3039,7 +3143,9 @@ oracleProperty<PositionHistory, PositionOutcome>({
       const matching = options.where
         ? rows.filter(
             ({ key, value: row }) =>
-              key === signal.id || row.title === enteredTitle,
+              key === signal.id ||
+              key === named.id ||
+              row.title === enteredTitle,
           )
         : rows
       const offset = options.offset ?? 0
@@ -3096,7 +3202,9 @@ oracleProperty<PositionHistory, PositionOutcome>({
       if (hasFilter) {
         const idField = new IR.PropRef([`id`])
         await collection._sync.loadSubset({
-          ...(demand === `filtered limit` ? { limit: 1 } : {}),
+          // The page holds the signal row and the named row (decision 23
+          // gives metadata only to a held row); the limit keeps it bounded.
+          ...(demand === `filtered limit` ? { limit: 2 } : {}),
           ...(demand === `filtered offset` ? { offset: 0 } : {}),
           ...(demand === `filtered cursor`
             ? {
@@ -3112,6 +3220,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
               new IR.PropRef([`id`]),
               new IR.Value(signal.id),
             ]),
+            new IR.Func(`eq`, [new IR.PropRef([`id`]), new IR.Value(named.id)]),
             new IR.Func(`eq`, [
               new IR.PropRef([`title`]),
               new IR.Value(enteredTitle),
@@ -3145,28 +3254,36 @@ oracleProperty<PositionHistory, PositionOutcome>({
           )
       }
       if (hadEarlierMetadata) {
+        // The earlier peer write names metadata for the row that the later
+        // delete removes. For the named row the receiver holds, the notice
+        // shows it. The unrelated row arrives with this write, outside every
+        // demand, so the receiver holds neither the row nor its metadata.
         version = 1
         const earlier = { earlier: value }
         const rowMetadataMutations = [
           { type: `set` as const, key: deletedRow.id, value: earlier },
         ]
         await adapter.applyCommittedTx(target, {
-          txId: `earlier rowless metadata`,
+          txId: `earlier metadata`,
           term: 1,
           seq: version,
           rowVersion: version,
-          mutations: [],
+          mutations: storesUnseenEarly
+            ? [{ type: `insert` as const, key: unseen.id, value: unseen }]
+            : [],
           rowMetadataMutations,
         })
         coordinator.emit(
           {
             type: `tx:committed`,
-            txId: `earlier rowless metadata`,
+            txId: `earlier metadata`,
             term: 1,
             seq: version,
             latestRowVersion: version,
             requiresFullReload: false,
-            changedRows: [],
+            changedRows: storesUnseenEarly
+              ? [{ key: unseen.id, value: unseen }]
+              : [],
             deletedKeys: [],
             rowMetadataMutations,
           },
@@ -3176,8 +3293,10 @@ oracleProperty<PositionHistory, PositionOutcome>({
         await flushAsyncWork()
         const accepted = source.metadata?.row.get(deletedRow.id) as
           { earlier?: number } | undefined
-        if (accepted?.earlier !== value)
-          throw new Error(`the earlier metadata must be visible before the gap`)
+        if ((accepted?.earlier === value) === storesUnseenEarly)
+          throw new Error(
+            `the earlier metadata must be visible exactly when the receiver holds its row`,
+          )
       }
       version = triggerVersion - 1
       await adapter.applyCommittedTx(target, {
@@ -3187,7 +3306,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
         rowVersion: version,
         mutations: [
           { type: `update`, key: signal.id, value: signal },
-          ...(deletingUnrelated
+          ...(storesUnseenWithMissedRow
             ? [{ type: `insert` as const, key: unseen.id, value: unseen }]
             : []),
           ...(outsideChange === `deleted`
@@ -3195,6 +3314,10 @@ oracleProperty<PositionHistory, PositionOutcome>({
             : []),
         ],
       })
+      // The peer stores the metadata it names with the named row.
+      const namedMetadata = [
+        { type: `set` as const, key: named.id, value: { peer: value } },
+      ]
       version = triggerVersion
       await adapter.applyCommittedTx(target, {
         txId: `named metadata`,
@@ -3202,6 +3325,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
         seq: version,
         rowVersion: version,
         mutations: [],
+        rowMetadataMutations: namedMetadata,
       })
       coordinator.setPullSinceResponse({
         type: `rpc:pullSince:res`,
@@ -3211,7 +3335,9 @@ oracleProperty<PositionHistory, PositionOutcome>({
         latestSeq: triggerVersion,
         latestRowVersion: triggerVersion,
         requiresFullReload: false,
-        changedKeys: deletingUnrelated ? [signal.id, unseen.id] : [signal.id],
+        changedKeys: storesUnseenWithMissedRow
+          ? [signal.id, unseen.id]
+          : [signal.id],
         deletedKeys: outsideChange === `deleted` ? [outside.id] : [],
       })
       coordinator.emit(
@@ -3224,9 +3350,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
           requiresFullReload: false,
           changedRows: [],
           deletedKeys: [],
-          rowMetadataMutations: [
-            { type: `set`, key: ghost.id, value: { peer: value } },
-          ],
+          rowMetadataMutations: namedMetadata,
         },
         undefined,
         id,
@@ -3262,7 +3386,7 @@ oracleProperty<PositionHistory, PositionOutcome>({
                 metadata: source.metadata?.row.get(outside.id),
               }
             : undefined,
-        metadata: source.metadata?.row.get(ghost.id),
+        metadata: source.metadata?.row.get(named.id),
         undeliveredMetadata: source.metadata?.row.get(undeliveredMetadata.key),
       })
       observe(`provider reads after the gap`, reads)
@@ -3293,12 +3417,10 @@ oracleProperty<PositionHistory, PositionOutcome>({
         ?.value,
       expected.receiver,
     ) ??
-    differs(
-      `provider reads after the gap`,
-      positionWorkLaw,
+    readBoundVerdict(
       trace.find(
         ({ checkpoint }) => checkpoint === `provider reads after the gap`,
-      )?.value,
+      )?.value as ReadonlyArray<PositionRead> | undefined,
       expected.reads,
     ) ??
     differs(

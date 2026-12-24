@@ -1,0 +1,290 @@
+{
+  "date": "2026-12-07",
+  "head": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+  "scope": "Bounded native diagnostic only; primary generated and OPFS/Electron gates remain open",
+  "sourceHashes": {
+    "packages/db-sqlite-persistence-core/src/broadcast-coordinator.ts": "1bdac2fd84e5ef579c361bf79f1d3304575db062bd5d3e18dcf99459d24cfdc0",
+    "packages/db-sqlite-persistence-core/src/sqlite-core-adapter.ts": "c9f4d2287259b6bdf8218f3076deefcf94cbb5aadaa900b96f903d07061b8d4d",
+    "packages/db-sqlite-persistence-core/src/persisted.ts": "7402746599e0ca73aea600b0d2b27b8977a057eda5fca470de97f7bcb6627e69",
+    "packages/browser-db-sqlite-persistence/src/browser-coordinator.ts": "90749cfb206f9d6adc285e4d5b0bd3f41f399e98c2ba5f210ac7bbddfff6f793",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-sqlite-driver.ts": "6fb0d5e985fd1977054950b53d1c88d8047604fb0a5280a010e71cc9f7d3d5d8"
+  },
+  "artifacts": {
+    "probe.mjs": "620006886e2d9eea9cdbe9f420d1f5138073d1c1dc6cff2645906a73be197721",
+    "summary.json": "ee99070d755205a3142416533a34467fab54754cfc8b9823ce5c6e088e0256ed",
+    "expired-receiver-held-write.json": "343faacf235a5f1b8771b7188ea6a3439d7dc00dda93719d2201921977448c7a",
+    "source-hashes.json": "c80c71091c9aaf757074341fa5188a1679c3bbf8ca8600df5a86a510ce89746d",
+    "integrity-after.json": "991a703a7d928c2feecd64e07c1eae133fa2cab99c80878aa324638264cb1cd5",
+    "probe.ts": "93b191a4025c70165030a47b3d3e78554f810c601e33bbdcbe39b9c7726f4083",
+    "expired-receiver-before-source.json": "abdfe53134a172010391eb4cfbc3810bb63bc6a2436723900114cb01610fccc8",
+    "README.md": "994136391de80c4bed964ac705b92175aef31a8d515bbd527f837a2241f29432",
+    "expired-setup-live-receiver.json": "7fec6880282b4dffe29a7e30dabb907e2aba6b41cf4898a324fade5de0d4957d",
+    "checked-observations.json": "c1176354f2fd533d4c57e793ab680b2c7f4bfc9316d1c4f5413e25261604b6ea",
+    "check-observations.mjs": "87bb5224cab26dbd733254b560b7ba97a7a9f92e3ffa08018061b87dab4cd4b3",
+    "build.mjs": "23a139c860379e5803c9ad5ae1203d39c81a0140472e6773b4e815891ce3b623",
+    "databases.json": "e67cc2bcfbf4df8e4b289c3c5e432b3e1bf20171df4519bc474e563bedcf7b49",
+    "archive.mjs": "ffa431886914405bbacad55465fdb3fe12fb700a2720be7e7bc342fd3bd346ab",
+    "valid-retired-receiver.json": "27003ddade6cf0f4ae940cd4c312de5fec7fab04a50dd95a4da07f8fb7c12f43"
+  },
+  "profiles": 4,
+  "checkpoints": 21,
+  "verifiedFiniteFacts": 23,
+  "independentInstrumentReviews": {
+    "lineage-branch-controls-r7": {
+      "source-hashes-after.log": "e0c0e410df85c88e90c99431670e436522189093c8a84d1783fe9cb0058b3737",
+      "source-hashes-before.log": "e0c0e410df85c88e90c99431670e436522189093c8a84d1783fe9cb0058b3737",
+      "README.md": "ef8ca1011a97cda1ffbccf15381aec7422d816537bd29e4b42fdd75bc7684a69",
+      "branch-controls.test.ts": "58c69c84dbdc51501f70e7353a361eaffa5c441cf69199bfed22095c0632ed48",
+      "lineage-sources-r7.json": "76dd603df433a027b0f000d36b5d44ab86d2b6268363fe59167cff172320f2ee",
+      "branch-controls.config.ts": "2ee77eaa55bfed77a8b02f658d6281908ae76fb80b9bad9b97b8685bc34dad83",
+      "branch-controls-results.json": "efe79477c4cc1a332db64b158a676de5792635bfc683a1ffc1e0f2bf3fe82a40"
+    },
+    "lineage-teardown-review-r1": {
+      "REVIEW.md": "2e0e30bc0e27ac87b8f99bf4c5b3d8a3b567efa107f96f25a0cdbdf1e57e1255"
+    },
+    "metadata-cleanup-results-r4": {
+      "metadata-cleanup-probe-r4.test.ts": "6ef529a74aa3e511a4523419e81df0838a222c3a9ea3d9754a7b3eeaef1c539e",
+      "metadata-recorder-delivery-generation-r4-with-controls.patch": "a81ed5aa55a3471b07337c50890ceb99456e55afb77e24feb10cab3ca2e9e84e",
+      "metadata-cleanup-probe-r3.json": "303d6c02bdbc4e452e2589b30fa8d443a3e7d28cce9b4b492303695b90bea1ae",
+      "metadata-recorder-delivery-generation-r4-mutant-recorder.ts": "f4b0daf3764d8708b8cee96490e2168337397d73dff2e20cfa6c6afe0f6cf5d5",
+      "metadata-recorder-controls-r4-status.json": "f93fc32342700b35d519c4be139dd11cec727a490b50475a05a8c92a17939043",
+      "metadata-cleanup-probe-r2.json": "53f455530bf2267ac3ee137ac392580fcc9b6bf9d8a556e7cebf32ff052f66e3",
+      "metadata-recorder-controls-r4.json": "ab766b1f3ccf7a69218e4fb4425be17939c6f493c871894c65af9a1e70401b77",
+      "metadata-cleanup-probe-r2-status.json": "872302d2340832e604bd6e0342b72bc065f73d96814f5bfba4443a14da48ffd0",
+      "metadata-cleanup-probe-r1-status.json": "7e25ebf049b7df87f21fd3a7f56679450223782d248e37e553ee6eca8cbc9397",
+      "metadata-cleanup-probe-r4-audit.json": "99f9a542ca6eb67d2cf223af0ea9b466efe4c6b03d6b7bbf7487eb404a3abee9",
+      "metadata-cleanup-probe-r3-records.json": "89cabefcc88ac6d8160d5146489497d38ce9435619111f58da10bf91a5efd596",
+      "metadata-cleanup-probe-r4-records.json": "ec751c6a3de08e3300ebc3585d0a833c1e7cd052a550d9dafb9f242bb1c618de",
+      "metadata-recorder-mutant-r4-status.json": "671d0b73f08a04a11cce0cbce544f678f4aff49e87c928a9e49d49cd69605caf",
+      "metadata-cleanup-probe-r2-records.json": "e7d7a830ccffd9d18759f195eaf79c81bff7d78d447296ed2f3933c11b64b4a7",
+      "metadata-cleanup-probe-r1-sources.json": "4c454f4c9de7fc52523b644d08a2527645de327f46c344572fc59fc72af395da",
+      "metadata-cleanup-probe-r4.json": "bcddef26c982369ba89edafbcf7de1b32b9b76c7d280f6cd853c1d73ec6cc49f",
+      "metadata-recorder-late-delivery.test.ts": "0ad36868956002a59b74fdb28f62dcea6c7105745b793026d880b154e57765af",
+      "metadata-cleanup-probe-r4-status.json": "3e326d116d4be898f8f11a612e6d57012523ac8a89452d739654d53680d3b0b6",
+      "metadata-cleanup-probe-r3-status.json": "f072423672a648e467000b36bf0efaacf64969b1bdcc209e03f8161bf5818b52",
+      "metadata-cleanup-probe-r3-sources.json": "91f2bad90d812d32263db52947ff127225cc26cedaaaee4463f69d82c7ef5fa7",
+      "metadata-cleanup-probe-r4-sources.json": "388a0873cb990b1e6e891ebd7187840574758efd52d1daf1be683ff1260a1e9b",
+      "metadata-cleanup-probe-r3.test.ts": "847b84b5e30b350ded9d8b5fa1ae56106ebea38a858e964eb378d2d868f887a0",
+      "metadata-recorder-mutant-r4.json": "2e79205e350553ff89bbfd3dd88005cac8b46a5e930edbcf9ddd0c460b521880",
+      "metadata-cleanup-probe-r2.test.ts": "715e5c9446ab0b8d3559fd0623daa635b0b9b7e1bbf94a8b8ae26c0a262a4ec6",
+      "metadata-recorder-delivery-generation-r4-candidate-recorder.ts": "9ae8f5a6ee7215b75abad6dc2b4bafca34b73ae1493eeb5bb052f5875b65430a",
+      "metadata-cleanup-probe-r4-integrity.json": "1ca45913387fff66fc41cc875e1dda4b8e161f24fc25e4b9f87b946a069a8a98",
+      "metadata-cleanup-probe-r1-records.json": "b8c13aa529f9221ab76c5d141e00ca61e562e6aeb2b719251ec8e61fb0f7c939",
+      "metadata-cleanup-probe-r2-sources.json": "f5f9a4010587d53e9866fd7cacb1b6e8d120305690fb3dd64a55d901e188193d",
+      "metadata-cleanup-probe-artifact-sources.json": "5e4925ba61efbc6459a8b3a0125e2be406afee46255e235b565c632508579cd6",
+      "metadata-recorder-delivery-generation-r4.patch": "484561f0c235c41cbfb9d7e0278a53bea9af16772f136e730e6d3b5cbcfc5acd",
+      "metadata-cleanup-probe-r1.json": "607a17e10f2baf8119e53b8ee79cc58c56b96551da8e8c6c61ce24ff310fbe12",
+      "metadata-cleanup-probe.test.ts": "954f16c733a33184b745d053f038384ece56e4765a7eaf985f0a63a04d6d3664",
+      "metadata-recorder-delivery-generation-r4-candidate-driver.ts": "b682a09fad7700df6f512b2a8d7178d7bc1b28c1e1eb284e5a6fefff500daa67"
+    }
+  },
+  "generatedAuthoringR13": {
+    "scope": "six registrations under verification; no complete receiving or closure credit yet",
+    "workspaceManifestSha256": "e8806a209870416cc406915d1397ec2c295b337c2602cc79e060f64ad164f84a",
+    "selectedLocalInputHashes": {
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-cache-lineage-oracle.browser.test.ts": "8ece6b02467e91f5c84d26476487894da80c2dcc31afce1ce91dc636de6a9a06",
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-cache-lineage.opfs.html": "972cd746f8e8106fc18f571591076af9f0af7f651e636234cb6dcfec9ae0e8ea",
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-cache-lineage.opfs.ts": "b39936dd614e1fccf9d7b18f88fac6945e9b0864da9006cfec5720375ffceee1",
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-cleanup-lineage-oracle.browser.test.ts": "1b0fbde0d025013971920a774394a6238e04351372423c0b3d6aabd9aeed6f17",
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-cleanup-lineage.opfs.html": "0a6ac48ad79151f31c0f2add262b9c84dc2220bef9ab2317c60357b28dd973b2",
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-cleanup-lineage.opfs.ts": "ab3674ed362c9b1a3fde8316f98644d85722d342c2a6f9a478e9071f061a97b4",
+      "packages/browser-db-sqlite-persistence/e2e/sync-metadata-session.opfs.ts": "71dfb55e75b952140687e74db743b35c8962393f42b86be48776c99be44336bc",
+      "packages/browser-db-sqlite-persistence/vitest.adapter-oracles.config.ts": "55fe8ccc9188008cc722a18b5541e9393290d180fa3c3f913c5d7d7b43a0cf32",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-campaign-oracle.ts": "ba36aa6e6e9dc712c62f0d5a3fa634f4fa3704970d4cc5fc2c7527470f452f94",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-check-oracle.ts": "a7c770447c0f13eb4c3533dc8afd6e847c3a9789b215d800f8d011c98051c0e2",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-controls.ts": "c9b0d8e012a5c95c5741c432a2050b0c415dd4d475c4fc45ebbfb5c671d9f29c",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-driver.ts": "1cb262df05014d07b7095e7aaa6b0b49806f8011b671f235d5abdaf4830f4070",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-model.test.ts": "db0a8737bd4b18769744eeb24d61d993b67bc35f25dd9c11ca1d14eef77ea8e8",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-native-driver.ts": "d816a19f4550ed66226c3f41b02bbea59955a49cd8704b1eb30a3fb9d7567344",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-oracle.test.ts": "18db14573049b10d0ca72f23364eeca76cbe2372e8a0a47dbaf1921fa4a4fd58",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-oracle.ts": "21c4abf9d313f9e3fd11479b9ed8b40b5d5522b6b7b2b20086d3155706b9270e",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cache-lineage-recording.test.ts": "aaaa062a92c3cbc357e7b547e130f3281dcadd25a233cb055e044106b86bb210",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-campaign-oracle.ts": "8689b604fdba80e957d38021a4f800b8cbb1a1dbd9df8002276749f582632578",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-check-oracle.ts": "9a0379293a03d2f05a93ebb575206513e3a6be7c0c38c667a2329045fa7c3a05",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-driver.ts": "9d748c05baad38ea12fd1df4d2924d90f246600f5fa5b2871ab2977f6df5c326",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-oracle.test.ts": "29f676d5add9130d1368ca481bffc53fd1deb2ee7e79813e063b3e74c9587a82",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-cleanup-lineage-oracle.ts": "2c688c618d19821313103fed5e2c75d37a71d311246b777f470abfdbe5d4055c",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-recovery-recorder.test.ts": "13442333efa2eaf31dd29ea38ad66cedce8d727488378316f3ad1cb4050c1f4a",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-recovery-recorder.ts": "b6abb8b0fe9d643d3f9fae5f847d18b58aa01081d33638616ffb44e597fa66d3",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-session-page-driver.ts": "feaccc55630116955f530d4c7da61f2140847ae2eadb2c5a2429dd8d452982e0",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-session-receiving-driver.ts": "b41bf16f18843168db2fb5d8c63dd727656749754aab08f650e5a5b93b546378",
+      "packages/db-sqlite-persistence-core/tests/sync-metadata-session-sqlite-driver.ts": "0a15c5662b3c0e148d9ac4e57e2e20e164a093676e33b463c9ffe3594525507e",
+      "packages/db-sqlite-persistence-core/vite.config.ts": "6e72f892970713673deea6d77f77b50176fcf3eeab871a6bcae1b700dbcd20c1",
+      "packages/db/tests/oracle-config.ts": "3fa0fa472bac0b097654ad445d8ee3289f16ca3cb23efdac4639918172c199fb",
+      "packages/db/tests/oracle-replay-manifest.ts": "4ae7477d1754ed4e8ec037869efbb3306ba086d58c8816285d31ff845f21a515",
+      "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-cache-lineage/main.ts": "f85757a2d849d7ed5ea185b97d7fa2b1866d26d26f2174b7f865639b350c5d37",
+      "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-cache-lineage/renderer.ts": "b5025651e0f722db734e1dbde84b0695c5595fb809c51840b107a1ef5ed1add7",
+      "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-session/renderer.ts": "40431eff1b5fe8516fccbed75b49e8600da5b3721abeaede595fc56de69e2b8a",
+      "packages/electron-db-sqlite-persistence/tests/sync-metadata-cache-lineage-oracle.electron.e2e.test.ts": "b45240328101393e35c58334a8656c344b64c8f2653056d1cafa00e4bb34dfa7",
+      "packages/electron-db-sqlite-persistence/tests/sync-metadata-cleanup-lineage-oracle.electron.e2e.test.ts": "69b68480882b65711d797316835db78b8f41769423ebc4fe39bb7c0ee77bd3cc",
+      "packages/electron-db-sqlite-persistence/tsconfig.json": "f5cbc07482d4ac24da484e42c24e4a49958c37c03c5d72c0de3d2327d0a49d70"
+    },
+    "productionIntegritySha256": "b26d0160bdea32a9a56d91004e00a08482805f1c4637f2d08bff38d2472af4be"
+  },
+  "completedReceivingR13": {
+    "scope": "Completed bounded lineage receiving on unchanged production; three instrument review findings repaired in successor authoring; no whole-cluster closure.",
+    "units": {
+      "native": {
+        "pass": 399,
+        "fail": 0
+      },
+      "opfs": {
+        "pass": 381,
+        "fail": 0
+      },
+      "electron": {
+        "pass": 381,
+        "fail": 0
+      }
+    },
+    "perHost": {
+      "cache": {
+        "profiles": 40,
+        "normal": 82,
+        "calibration": 131,
+        "repeatability": 43
+      },
+      "cleanup": {
+        "profiles": 24,
+        "normal": 50,
+        "calibration": 48,
+        "repeatability": 27
+      }
+    },
+    "effectiveSource": "whole-source-lineage-r13.json overridden by lineage-sources-r13.json (36 formatted inputs)",
+    "rawPerHost": {
+      "cache": 633,
+      "cleanup": 358
+    },
+    "nativeMutants": {
+      "oldDetail": {
+        "baseline": 4,
+        "comparisonRed": 4,
+        "restored": 4
+      },
+      "expiryRead": {
+        "baseline": 2,
+        "comparisonRed": 2,
+        "restored": 2
+      }
+    },
+    "limits": [
+      "Actual expired-write observations take terminal refusal; abandonment remains synthetic whole-checker calibration only.",
+      "Bounded native mutants do not establish every receiving route or arbitrary overlap.",
+      "Final instrument review identified active-status, current-renewal expiry and cut-specific callback evidence gaps; r13 does not establish their closure."
+    ],
+    "artifacts": {
+      "lineage-r13-independent-receiving-review/REVIEW.md": "afa733fc1142dd01abddffe610c8b685b7d9b8ffe1a67e9831d9c5cadfcf39e7",
+      "lineage-r13-independent-review/review.md": "2c8d9a8248528022625bd5f26cb663617599321f03da523f7f0d6c52ecc58781",
+      "lineage-r13-independent-review/complete-evidence-summary.json": "4ce22be70b56ed2481083c248841a6c6101dbf27baec1cebd30b279ff965a25d",
+      "lineage-r13-independent-mutant-review/REVIEW.md": "f6d5d6a200ccfab114b97a8f1070d4c19b4f0569ec026d57bae0912587d2f778",
+      "lineage-reach-review-r13/README.md": "d66462fdad9a4c8f8aff17bc8132d064133ccd9c9eebfd2112b7a7d80afee4ac",
+      "production-integrity-lineage-r14.json": "78949d0f785443c38d750558df231792cdf4fc8f782fe1030b8c94395309a9e4"
+    }
+  },
+  "completedReceivingR14b": {
+    "reports": {
+      "native": {
+        "numTotalTests": 807,
+        "numPassedTests": 807,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      },
+      "opfs": {
+        "numTotalTests": 776,
+        "numPassedTests": 776,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      },
+      "electron": {
+        "numTotalTests": 776,
+        "numPassedTests": 776,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    "perHost": {
+      "cache": {
+        "campaign": 194,
+        "calibration": 310,
+        "repeatability": 99
+      },
+      "cleanup": {
+        "campaign": 50,
+        "calibration": 96,
+        "repeatability": 27
+      }
+    },
+    "ordinaryNative": 31,
+    "selectedSourceCount": 37,
+    "remainingFindings": [
+      "cleanup qualifier overconstrains token allocation",
+      "intermediate obsolete-callback status underchecked",
+      "changed-generation follower forwarding missing"
+    ],
+    "scope": "Complete bounded receiving on original469 production files; three additional review findings addressed in R15 authoring, no cluster closure.",
+    "artifacts": {
+      "lineage-sources-r14b.json": "06fd036faa56cee7c2017cf66e1196ff0f92ef10b0aeb38b77026f530a97795a",
+      "lineage-runners-r14b.json": "595b811483449c65b40ad285052b316fe9efa57e85f9a7d9d433e67dd67d7720",
+      "lineage-controls-r14b.json": "0f169a42be6fc00653d8f13154123003d2adec0322e0ab868394a1fafdc1ee6e",
+      "lineage-native-r14b.json": "e367facc64060a7e76b3b581b98a453bf4d8a8891a41591caf85c0693a308fe6",
+      "lineage-native-r14b-status.json": "dc1b46362e8513b3700c6f3ac85aadfb821e93f204ca7c9c77426d22b9ffb87b",
+      "lineage-opfs-r14b.json": "0951612a59a0fd03cd4e4fd464b719645bc58f9707b515fd345465e2ea6c4254",
+      "lineage-opfs-r14b-status.json": "685c8d8815a3a0fa8834f9641b43de85a4d785c515254a4d9a28bb66b0824d12",
+      "lineage-electron-r14b.json": "8126d6001cd1852f6fdd31e35fb36f49c7c5ceb95d98149bcd40f52e28b09503",
+      "lineage-electron-r14b-status.json": "7e3cdcf8209d6bb887021f426786eb3bcb260e9d205ed0e51d95dac6f897fbf3",
+      "final-lint-lineage-r14b-status.json": "c47afdad97379a883e871a6a40f796054d27a6d5bde0130a938a2edf0a822044",
+      "production-integrity-lineage-r14b.json": "78949d0f785443c38d750558df231792cdf4fc8f782fe1030b8c94395309a9e4",
+      "lineage-r14-independent-mutant-review/review.md": "92d19c5cd8440ceb18589f299d1311c4e88f8f4e1dc27818a9c9a3bb8fdbe94d"
+    }
+  },
+  "completedReceivingR16": {
+    "date": "2026-12-08",
+    "reports": {
+      "opfs": {
+        "numTotalTests": 1120,
+        "numPassedTests": 1120,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      },
+      "electron": {
+        "numTotalTests": 1120,
+        "numPassedTests": 1120,
+        "numFailedTests": 0,
+        "numPendingTests": 0
+      }
+    },
+    "perHost": {
+      "cache": {
+        "campaign": 306,
+        "calibration": 486,
+        "repeatability": 155
+      },
+      "cleanup": {
+        "campaign": 50,
+        "calibration": 96,
+        "repeatability": 27
+      }
+    },
+    "rawRecordsPerHost": {
+      "cacheNormal": 2332,
+      "cacheCalibration": 486,
+      "cleanupNormal": 406,
+      "cleanupCalibration": 96,
+      "malformed": 0,
+      "normalBindingIssues": 0
+    },
+    "runnerInputs": 38,
+    "runnerInputMismatches": 0,
+    "outerTimeoutSeconds": 21600,
+    "scope": "R15b laws, histories, drivers, checks and budgets plus two Electron owns literals; checkout rebuilt after an Arclet home erasure; no cluster closure.",
+    "artifacts": {
+      "lineage-opfs-r16.log": "27111eb2a50f98617068d3b18f92e1fc53a1cb79699a741e6c3d5c4c89dd5a89",
+      "lineage-opfs-r16.json": "148939c080fce6aa1c79200aeacc77356222e14f55f8d3b777ef43afbb137dc3",
+      "lineage-opfs-r16-status.json": "61371a6f1d07a62390809f1d625383dd6f393e57540445852e635d9b94cdb945",
+      "lineage-electron-r16.log": "066b85de44ae69ce7234b3f933949118b9308a35332bee00d7793a7851823e28",
+      "lineage-electron-r16.json": "c4282855c4f7921ab13649e1f98f86def13038a55ef1311411fe8d8c73035c84",
+      "lineage-electron-r16-status.json": "4a97a6d741b232be06cebb247bb17a747cc11c30162ac4b2901ab1f6221a1666"
+    }
+  }
+}

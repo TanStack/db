@@ -125,6 +125,8 @@ export function createBrowserWASQLitePersistence(
     const adapter = createSQLiteCorePersistenceAdapter({
       ...adapterBaseOptions,
       driver,
+      sourceProgressAdmission:
+        resolvedCoordinator instanceof BrowserCollectionCoordinator,
       schemaMismatchPolicy: resolvedSchemaMismatchPolicy,
       ...(schemaVersion === undefined ? {} : { schemaVersion }),
     })

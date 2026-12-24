@@ -8,24 +8,19 @@
  *
  * ```ts
  * collection.subscribeChanges(callback)                   // → exact insert, update and delete batches, in per-key causal order
- * begin(); truncate(); write(row); commit()               // → the rows stay private until every gating attempt succeeds; the last public snapshot stays visible
- * subscription.releaseSnapshot(where)                     // → retires the replacement and publishes its rows, when it releases the final owner and the current attempt has not failed
+ * begin(); truncate(); write(row); commit()               // → the truncate's deletes and each accepted replacement write publish as they apply
+ *                                                         // → a later replay failure or retirement retracts no applied source write
  * subscription.requestLimitedSnapshot({ orderBy, limit }) // → never resends a key already sent
  * collection.cleanup()                                    // → a deferral it interrupts cannot suppress a later sync run's batches
  * ```
  *
- * The lifecycle grammar decides which acquisition attempt is current. This
- * file adds the row-publication node. A truncate opens a private replacement;
- * source writes accumulate there until every gating attempt succeeds. Replay
- * failure keeps the replacement and later source changes private while the
- * last public snapshot remains visible. Releasing the final logical subset
- * owner retires the replacement, since nothing can complete it. A
- * replacement whose current attempt has not failed then publishes the rows
- * it holds, so the subscriber does not keep values the source replaced or
- * deleted during it. One that failed stays private, as a failed replay does
- * until an authoritative replay succeeds, even after its failed owner was
- * released. A later request delivers its installed row, so a row that the
- * subscriber still shows at an older value is updated then.
+ * The lifecycle grammar decides which acquisition attempt is current. The
+ * October 30 raw Collection decision makes the row model independent of
+ * replay success. A truncate publishes its applied deletes. An accepted
+ * replacement write publishes while its acquisition or a sibling is held.
+ * Failure and retirement change readiness and ownership without retracting
+ * source writes. Restart can retain the old subscriber fold until the next
+ * applied source transaction, which reconciles it to the new run's rows.
  * The `Collection.subscribeChanges` API contract in `../src/collection/index.ts`
  * is the authority for callback batches and their per-key causal order. The
  * public Collection lifecycle and shared lifecycle grammar specify cleanup,
@@ -41,11 +36,11 @@
  *
  * `source` holds currently installed source rows; `visible` is the public
  * snapshot.
- * `replacement` is the private replacement. `retainedKeys` and `sentKeys` are
- * model-only projections of rows retained after cleanup and keys already sent
- * to this subscriber; neither represents a production ownership state.
- * `PublicationPhase` combines the private replacement and acquisition
- * settlement into one test-case label. It is not a Collection status.
+ * `retainedKeys` and `sentKeys` are model-only projections of cleanup-kept
+ * rows and keys already sent to this subscriber. Raw callbacks follow the
+ * applied source transaction even when replay completion is pending or failed
+ * (October 30 raw Collection decision). The phase labels describe the separate
+ * replay verdict so coverage crosses each timing boundary.
  *
  * The reference state uses plain Maps and batches. It does not copy the
  * subscription implementation. After every command, the driver compares exact
@@ -88,11 +83,13 @@ import {
   oracleRoute,
   readOracleRunConfig,
 } from './oracle-config.js'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import { subscriptionComparison } from './collection-subscription-property-registration.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
 } from './oracle-assertion-adapter.js'
 import { flushPromises } from './utils.js'
 import {
@@ -157,6 +154,8 @@ type RuntimeAttempt = {
   signal: AbortSignal | undefined
   settled: boolean
   current: boolean
+  // The load applied its row itself; a later settlement writes nothing.
+  wroteInLoad?: boolean
 }
 
 type RuntimeOwner = {
@@ -167,23 +166,11 @@ type RuntimeOwner = {
   attemptId?: number
 }
 
-type Replacement = {
-  syncRunGeneration: number
-  replayGeneration: number
-  rows: Map<RowKey, Row>
-  failed: boolean
-  // A current attempt failed, even if its owner has been released since.
-  // Only full retirement reads it: with owners left, a released owner's
-  // failure cannot stop a successful replacement.
-  everFailed: boolean
-}
-
 type PublicationModel = {
   source: Map<RowKey, Row>
   visible: Map<RowKey, Row>
-  // Public rows carried across a discarded source/replay, not yet refreshed.
+  // Public rows carried across cleanup until the source applies again.
   retainedKeys: Set<RowKey>
-  replacement?: Replacement
   batches: Array<Array<PublicationChange>>
   sentKeys: Set<RowKey>
 }
@@ -203,6 +190,8 @@ type PublicationObservation = {
   visibleBefore: Array<Row>
   writtenRows: Array<Row>
   currentAttempts: number
+  // The callback batches this command produced, in delivery order.
+  batches: Array<Array<PublicationChange>>
 }
 
 type PublicationMismatch = {
@@ -215,6 +204,18 @@ type PublicationMismatch = {
 
 type PublicationRunOptions = {
   withoutLoader?: boolean
+  // `sync-success`: every load writes its demanded row inside `loadSubset`
+  // and returns `true`, so the subset is complete when the call returns.
+  acquisition?: LifecycleModel[`acquisitionMode`]
+  // Also compare subscription and Collection status, load errors, and
+  // unloads with the lifecycle model after every command.
+  observeLifecycle?: boolean
+  // Calibration only: a wrong subscriber that rewrites each delivered batch,
+  // or that reports loading while any transport is still unsettled.
+  corruptObserved?: (
+    batch: Array<PublicationChange>,
+  ) => Array<PublicationChange>
+  waitForAbortedWork?: boolean
   continueAfterMismatch?: boolean
   historyName?: string
   mismatches?: Array<PublicationMismatch>
@@ -227,28 +228,30 @@ type PublicationRunOptions = {
 }
 
 function recordSourceWrite(publication: PublicationModel, row: Row): void {
-  // This driver requests raw future changes (includeInitialState: false).
-  // After retiring private work, an unseen source row can still be updated.
-  // Retained public rows take precedence when reconciling a stale snapshot.
-  const previous =
-    publication.visible.get(row.id) ?? publication.source.get(row.id)
+  const previousSource = publication.source.get(row.id)
+  const previousPublic = publication.visible.get(row.id)
+  const previous = previousPublic ?? previousSource
   if (previous?.value === row.value && !Object.is(previous.value, row.value)) {
     zeroSignWrites++
   }
   publication.source.set(row.id, cloneRow(row))
-  publication.retainedKeys.delete(row.id)
-  // The same value publishes nothing; -0 and 0 are distinct row values
-  // (maintainer decision, 2026-10-29).
-  if (previous !== undefined && Object.is(previous.value, row.value)) return
+  // An applied transaction after cleanup establishes the new raw source and
+  // reconciles the retained subscriber fold. Equality uses Object.is.
+  if (publication.retainedKeys.size > 0) {
+    publishIfChanged(publication, new Map(publication.source))
+    publication.retainedKeys.clear()
+    return
+  }
+  if (previousSource && Object.is(previousSource.value, row.value)) return
   publication.visible.set(row.id, cloneRow(row))
   publication.sentKeys.add(row.id)
   publication.batches.push([
-    previous
+    previousSource
       ? {
           type: `update`,
           key: row.id,
           value: cloneRow(row),
-          previousValue: cloneRow(previous),
+          previousValue: cloneRow(previousSource),
         }
       : { type: `insert`, key: row.id, value: cloneRow(row) },
   ])
@@ -263,22 +266,18 @@ const mapsEqual = (
     ([id, row]) => right.has(id) && Object.is(right.get(id)!.value, row.value),
   )
 
-function publicationPhase(
-  publication: PublicationModel,
-  lifecycle: LifecycleModel,
-): PublicationPhase {
-  if (!publication.replacement) return `public`
-  if (publication.replacement.failed) return `private-failed`
-  const currentAttemptIds = new Set(
-    lifecycle.owners.flatMap(({ aborted, attemptId }) =>
-      aborted || attemptId === undefined ? [] : [attemptId],
-    ),
-  )
-  return lifecycle.attempts.some(
-    ({ id, outcome }) => currentAttemptIds.has(id) && outcome !== undefined,
-  )
-    ? `private-settling`
-    : `private-pending`
+function publicationPhase(lifecycle: LifecycleModel): PublicationPhase {
+  if (!lifecycle.publicationBarrierOpen) return `public`
+  const current = lifecycle.owners.flatMap(({ attemptId }) => {
+    if (attemptId === undefined) return []
+    const attempt = lifecycle.attempts[attemptId]!
+    return attempt.endedByAbort ? [] : [attempt]
+  })
+  if (current.some(({ outcome }) => outcome === `reject`))
+    return `replay-failed`
+  return current.some(({ outcome }) => outcome !== undefined)
+    ? `replay-settling`
+    : `replay-pending`
 }
 
 function publicationDiff(
@@ -321,48 +320,6 @@ function publishIfChanged(
   publication.sentKeys = new Set(next.keys())
 }
 
-function finishReplacement(
-  publication: PublicationModel,
-  lifecycle: LifecycleModel,
-): void {
-  const replacement = publication.replacement
-  if (!replacement) return
-  const currentAttempts = lifecycle.owners.flatMap(({ aborted, attemptId }) =>
-    aborted || attemptId === undefined ? [] : [lifecycle.attempts[attemptId]!],
-  )
-  replacement.failed = currentAttempts.some(
-    ({ outcome }) => outcome === `reject`,
-  )
-  replacement.everFailed ||= replacement.failed
-  if (lifecycle.publicationBarrierOpen) return
-  if (replacement.failed) {
-    replacement.failed = true
-    if (currentAttempts.length === 0) {
-      publication.replacement = undefined
-    }
-  } else if (
-    // A canceled-only reset can establish an empty replacement once older
-    // transports settle. Releasing every owner instead retires the work.
-    lifecycle.owners.length > 0 &&
-    currentAttempts.every(({ outcome }) => outcome === `resolve`)
-  ) {
-    publishIfChanged(publication, new Map(replacement.rows))
-    publication.retainedKeys.clear()
-    publication.replacement = undefined
-  } else if (lifecycle.owners.length === 0 && !replacement.everFailed) {
-    // Releasing the final owner retires a replay that has not failed. Nothing
-    // can complete it, so it publishes the rows it holds rather than keep
-    // values the source has replaced or deleted.
-    publishIfChanged(publication, new Map(replacement.rows))
-    publication.retainedKeys.clear()
-    publication.replacement = undefined
-  } else {
-    // Retire private publication work, not the source's independently applied state.
-    publication.replacement = undefined
-    publication.retainedKeys = new Set(publication.visible.keys())
-  }
-}
-
 function projectPublication(
   publication: PublicationModel,
   lifecycle: LifecycleModel,
@@ -370,7 +327,25 @@ function projectPublication(
   effect: LifecycleEffect,
   priorPublicationCount: number,
   eagerRestart: boolean,
+  startedAttempts: ReadonlyArray<LifecycleAttempt> = [],
 ): void {
+  // A synchronous acquisition (`sync-success`) applies its demanded row
+  // before `loadSubset` returns `true`: LoadSubsetFn says success means the
+  // requested subset is complete. Each such load is one applied source
+  // transaction, so it publishes as an ordinary source write. A request reads
+  // its local snapshot after the load returns, so the write comes first; a
+  // truncate or restart starts its replay loads after its own publication
+  // (lifecycle grammar, truncate-replay and restart-run rows).
+  const applySynchronousLoads = (): void => {
+    if (!lifecycle.active || lifecycle.unsubscribed) return
+    for (const attempt of startedAttempts)
+      if (attempt.outcome === `resolve` && !attempt.endedByAbort)
+        recordSourceWrite(publication, {
+          id: attempt.demand,
+          value: attempt.id,
+        })
+  }
+  if (command.type === `request`) applySynchronousLoads()
   if (
     command.type === `truncate` &&
     lifecycle.active &&
@@ -384,56 +359,27 @@ function projectPublication(
         cloneRow(command.replacement),
       )
     }
-    if (lifecycle.publicationBarrierOpen) {
-      publication.replacement = {
-        syncRunGeneration: lifecycle.syncRunGeneration,
-        replayGeneration: lifecycle.replayGeneration,
-        rows: new Map(publication.source),
-        failed: false,
-        everFailed: false,
-      }
+    if (publication.retainedKeys.size > 0) {
+      publishIfChanged(publication, new Map(publication.source))
     } else {
-      publication.replacement = undefined
-      if (
-        publication.retainedKeys.size === 0 &&
-        (eagerRestart || lifecycle.owners.length === 0)
-      ) {
-        // Without held publications or replay demand this is a raw source
-        // transaction: all old source rows are deleted, even if never shown.
-        // A same-key replacement keeps its delete/insert pair in one callback.
-        const changes: Array<PublicationChange> = [
-          ...[...previousSource].map(([key, value]) => ({
-            type: `delete` as const,
-            key,
-            value: cloneRow(value),
-          })),
-          ...[...publication.source].map(([key, value]) => ({
-            type: `insert` as const,
-            key,
-            value: cloneRow(value),
-          })),
-        ]
-        if (changes.length > 0) publication.batches.push(changes)
-        publication.visible = new Map(publication.source)
-        publication.sentKeys = new Set(publication.source.keys())
-      } else {
-        // Held publications need a replacement diff, not raw source deletes.
-        publishIfChanged(publication, new Map(publication.source))
-      }
-      publication.retainedKeys.clear()
+      // A truncate and its row writes form one applied raw transaction.
+      const changes: Array<PublicationChange> = [
+        ...[...previousSource].map(([key, value]) => ({
+          type: `delete` as const,
+          key,
+          value: cloneRow(value),
+        })),
+        ...[...publication.source].map(([key, value]) => ({
+          type: `insert` as const,
+          key,
+          value: cloneRow(value),
+        })),
+      ]
+      if (changes.length > 0) publication.batches.push(changes)
+      publication.visible = new Map(publication.source)
+      publication.sentKeys = new Set(publication.source.keys())
     }
-  } else if (
-    command.type === `restart` &&
-    lifecycle.publications > priorPublicationCount &&
-    lifecycle.publicationBarrierOpen
-  ) {
-    publication.replacement = {
-      syncRunGeneration: lifecycle.syncRunGeneration,
-      replayGeneration: lifecycle.replayGeneration,
-      rows: new Map(),
-      failed: false,
-      everFailed: false,
-    }
+    publication.retainedKeys.clear()
   } else if (
     command.type === `source` &&
     lifecycle.active &&
@@ -442,64 +388,32 @@ function projectPublication(
     const previousValue = publication.source.get(command.key)
     if (command.action === `delete`) {
       publication.source.delete(command.key)
-      publication.replacement?.rows.delete(command.key)
-      if (!publication.replacement && previousValue) {
-        const deletedValue = publication.retainedKeys.has(command.key)
-          ? (publication.visible.get(command.key) ?? previousValue)
-          : previousValue
+      if (publication.retainedKeys.size > 0) {
+        publishIfChanged(publication, new Map(publication.source))
+        publication.retainedKeys.clear()
+      } else if (previousValue) {
         publication.visible.delete(command.key)
-        publication.retainedKeys.delete(command.key)
         publication.sentKeys.delete(command.key)
         publication.batches.push([
-          {
-            type: `delete`,
-            key: command.key,
-            value: cloneRow(deletedValue),
-          },
+          { type: `delete`, key: command.key, value: cloneRow(previousValue) },
         ])
       }
     } else {
-      const row = {
-        id: command.key,
-        value: command.value,
-      }
-      if (publication.replacement) {
-        publication.source.set(command.key, row)
-        publication.replacement.rows.set(command.key, row)
-      } else {
-        recordSourceWrite(publication, row)
-      }
+      recordSourceWrite(publication, { id: command.key, value: command.value })
     }
   } else if (command.type === `cleanup`) {
     publication.retainedKeys = new Set(publication.visible.keys())
     publication.source.clear()
-    publication.replacement = undefined
-  } else if (command.type === `release` || command.type === `abort`) {
-    // Release changes demand, not source retention. Releasing alone never
-    // changes the subscriber's rows; a source write, a successful
-    // replacement, or a later request does. An abort ends the owner's load
-    // (maintainer decision): the replacement no longer waits for it.
-    finishReplacement(publication, lifecycle)
   } else if (command.type === `settle` && effect.attemptId !== undefined) {
     const attempt = lifecycle.attempts[effect.attemptId]!
     const isCurrent = lifecycle.owners.some(
       ({ attemptId }) => attemptId === attempt.id,
     )
-    if (command.outcome === `resolve` && isCurrent && !attempt.aborted) {
-      const row = { id: attempt.demand, value: command.value ?? attempt.id }
-      const replacement = publication.replacement
-      if (
-        replacement &&
-        replacement.syncRunGeneration === attempt.syncRunGeneration &&
-        replacement.replayGeneration === attempt.replayGeneration
-      ) {
-        publication.source.set(row.id, row)
-        replacement.rows.set(row.id, row)
-      } else {
-        recordSourceWrite(publication, row)
-      }
-    }
-    finishReplacement(publication, lifecycle)
+    if (command.outcome === `resolve` && isCurrent && !attempt.aborted)
+      recordSourceWrite(publication, {
+        id: attempt.demand,
+        value: command.value ?? attempt.id,
+      })
   }
 
   // This fixture marks an eager restart ready with its complete (empty) source.
@@ -558,6 +472,7 @@ function projectPublication(
       publication.sentKeys.add(row.id)
     }
   }
+  if (command.type !== `request`) applySynchronousLoads()
 }
 
 const sourceMutationArbitrary: fc.Arbitrary<SourceMutation> = fc.oneof(
@@ -928,11 +843,14 @@ async function runRestartReceiver(
     oracleAssertion(`lifecycle publication comparison at 910`, () =>
       expect([...source.values()].map(cloneRow)).toEqual(nextRows),
     )
-    oracleAssertion(`lifecycle publication comparison at 911`, () =>
-      expect(shown).toEqual(prior),
+    const next = selected(nextRows)
+    oracleAssertion(`restart commit publishes while acquisition is held`, () =>
+      expect(shown).toEqual(next),
     )
     oracleAssertion(`lifecycle publication comparison at 912`, () =>
-      expect(batches.slice(start)).toEqual([]),
+      expect(normalizePublicationOrder(batches.slice(start))).toEqual(
+        normalizePublicationOrder([publicationDiff(prior, next)]),
+      ),
     )
     const observedRelation = observeRestartRow(
       prior.get(`a`),
@@ -942,13 +860,12 @@ async function runRestartReceiver(
       expect(observedRelation).toBe(relation),
     )
     reached = `${path}:${observedRelation}`
+    const published = batches.length
     gate.resolve()
     await flushPromises()
-    const next = selected(nextRows)
-    oracleAssertion(`lifecycle publication comparison at 922`, () =>
-      expect(normalizePublicationOrder(batches.slice(start))).toEqual(
-        normalizePublicationOrder([publicationDiff(prior, next)]),
-      ),
+    oracleAssertion(
+      `acquisition settlement does not republish the restart commit`,
+      () => expect(batches.slice(published)).toEqual([]),
     )
     oracleAssertion(`lifecycle publication comparison at 925`, () =>
       expect(shown).toEqual(next),
@@ -985,7 +902,18 @@ async function runPublicationHistory(
 ): Promise<Array<PublicationObservation>> {
   const check = runOptions.continueAfterMismatch ? expect.soft : expect
   const observations: Array<PublicationObservation> = []
-  const lifecycle = createLifecycleModel()
+  const lifecycle = createLifecycleModel(runOptions.acquisition)
+  const synchronousLoads = runOptions.acquisition === `sync-success`
+  // Set while a truncate whose replay load cleans up the Collection runs.
+  let reentrantCleanup:
+    | {
+        outcome: NonNullable<
+          Extract<PublicationCommand, { type: `truncate` }>[`reentrantCleanup`]
+        >
+        entered: boolean
+        cleanup?: Promise<void>
+      }
+    | undefined
   const publication: PublicationModel = {
     source: new Map(),
     visible: new Map(),
@@ -1059,7 +987,7 @@ async function runPublicationHistory(
                 ),
               )
             }
-            attempts.set(id, {
+            const attempt: RuntimeAttempt = {
               id,
               ownerId: owner.id,
               demand,
@@ -1067,11 +995,38 @@ async function runPublicationHistory(
               operations,
               deferred,
               signal: options.signal,
-              settled: false,
+              settled: synchronousLoads,
               current: true,
-            })
+            }
+            attempts.set(id, attempt)
             attemptForOptions.set(options, id)
             owner.attemptId = id
+            if (synchronousLoads) {
+              writeAttemptInLoad(attempt)
+              return true
+            }
+            if (reentrantCleanup && !reentrantCleanup.entered) {
+              // The adapter applies its replay row, then ends the sync run
+              // from inside its own load before the load settles.
+              reentrantCleanup.entered = true
+              writeAttemptInLoad(attempt)
+              attempt.wroteInLoad = true
+              for (const candidate of owners) {
+                if (candidate.attemptId !== undefined)
+                  attempts.get(candidate.attemptId)!.current = false
+                candidate.attemptId = undefined
+              }
+              active = false
+              reentrantCleanup.cleanup = collection.cleanup()
+              if (reentrantCleanup.outcome === `return`) {
+                attempt.settled = true
+                return true
+              }
+              if (reentrantCleanup.outcome === `throw`) {
+                attempt.settled = true
+                throw new Error(`replay load failed after its cleanup`)
+              }
+            }
             return deferred.promise
           },
           unloadSubset: (options) => {
@@ -1092,7 +1047,7 @@ async function runPublicationHistory(
   const errorEvents: Array<unknown> = []
   const subscription = collection.subscribeChanges(
     (changes) => {
-      const batch = changes.map((change): PublicationChange => {
+      const delivered = changes.map((change): PublicationChange => {
         const key: unknown = change.key
         if (key !== `a` && key !== `b` && key !== `c` && key !== `d`) {
           throw new Error(`publication used an unknown row key`)
@@ -1106,6 +1061,9 @@ async function runPublicationHistory(
             : { previousValue: cloneRow(change.previousValue) }),
         }
       })
+      const batch = runOptions.corruptObserved
+        ? runOptions.corruptObserved(delivered)
+        : delivered
       for (const change of batch) {
         const id = change.key
         if (change.type === `delete`) visible.delete(id)
@@ -1119,8 +1077,9 @@ async function runPublicationHistory(
     subscription.on(`status:change`, ({ previousStatus, status }) => {
       statusEvents.push({ previousStatus, status })
     })
-    subscription.on(`loadSubset:error`, ({ error }) => errorEvents.push(error))
   }
+  if (runOptions.terminal || runOptions.observeLifecycle)
+    subscription.on(`loadSubset:error`, ({ error }) => errorEvents.push(error))
   const captureTerminal = (): TerminalPublicationSnapshot => ({
     batches: clonePublicationBatches(observedBatches),
     visible: [...visible.values()].map(cloneRow),
@@ -1153,6 +1112,24 @@ async function runPublicationHistory(
     if (receipt !== true) await receipt
     rows?.set(attempt.demand, value)
     return cloneRow(value)
+  }
+
+  // A load that applies its own row before it returns: one complete source
+  // transaction inside `loadSubset`. Its receipt is awaited after the command.
+  const loadReceipts: Array<Promise<void>> = []
+  function writeAttemptInLoad(attempt: RuntimeAttempt): void {
+    const rows = sourceRows.get(attempt.syncRunGeneration)
+    const previous = rows?.get(attempt.demand)
+    const value = { id: attempt.demand, value: attempt.id }
+    attempt.operations.begin()
+    attempt.operations.write({
+      type: previous ? `update` : `insert`,
+      value,
+      ...(previous ? { previousValue: previous } : {}),
+    })
+    const receipt = attempt.operations.commit()
+    if (receipt !== true) loadReceipts.push(receipt)
+    rows?.set(attempt.demand, value)
   }
 
   const assertPublications = (
@@ -1209,7 +1186,7 @@ async function runPublicationHistory(
     for (const [index, authored] of history.entries()) {
       const command = withFlippedZero(authored, publication)
       const priorPublicationCount = lifecycle.publications
-      const phaseBefore = publicationPhase(publication, lifecycle)
+      const phaseBefore = publicationPhase(lifecycle)
       const pendingAttemptsBefore = [...attempts.values()].filter(
         ({ current, settled }) => current && !settled,
       ).length
@@ -1241,6 +1218,7 @@ async function runPublicationHistory(
         owners.push(runtimeOwner!)
       const runtimeAttempt =
         command.type === `settle` ? selectRuntimeAttempt(command) : undefined
+      const attemptCountBefore = lifecycle.attempts.length
       const effect =
         command.type === `source`
           ? ({} satisfies LifecycleEffect)
@@ -1319,7 +1297,9 @@ async function runPublicationHistory(
             effect.attemptId
           ] as LifecycleAttempt
           if (command.outcome === `resolve`) {
-            const written = await writeAttempt(runtimeAttempt, command.value)
+            const written = runtimeAttempt.wroteInLoad
+              ? undefined
+              : await writeAttempt(runtimeAttempt, command.value)
             if (written) writtenRows.push(written)
             runtimeAttempt.deferred.resolve()
           } else {
@@ -1335,6 +1315,11 @@ async function runPublicationHistory(
           owner.attemptId = undefined
         }
         const operations = operationsBySyncRun.get(syncRun)
+        if (command.reentrantCleanup)
+          reentrantCleanup = {
+            outcome: command.reentrantCleanup,
+            entered: false,
+          }
         operations?.begin()
         operations?.truncate()
         if (command.replacement) {
@@ -1374,6 +1359,8 @@ async function runPublicationHistory(
       }
 
       await flushPromises()
+      await Promise.all(loadReceipts.splice(0))
+      const startedAttempts = lifecycle.attempts.slice(attemptCountBefore)
       projectPublication(
         publication,
         lifecycle,
@@ -1381,7 +1368,36 @@ async function runPublicationHistory(
         effect,
         priorPublicationCount,
         runOptions.withoutLoader ?? false,
+        startedAttempts,
       )
+      if (command.type === `truncate` && command.reentrantCleanup) {
+        // The model's replay load applies its row and then ends the sync
+        // run, exactly as an applied source write followed by `cleanup`.
+        const replay = startedAttempts.find(({ endedByAbort }) => !endedByAbort)
+        const entered = reentrantCleanup?.entered ?? false
+        await reentrantCleanup?.cleanup
+        await flushPromises()
+        reentrantCleanup = undefined
+        oracleAssertion(`lifecycle publication reentrant cleanup`, () =>
+          check(entered, `replay load entered`).toBe(replay !== undefined),
+        )
+        if (replay) {
+          recordSourceWrite(publication, {
+            id: replay.demand,
+            value: replay.id,
+          })
+          writtenRows.push({ id: replay.demand, value: replay.id })
+          const cleanup = { type: `cleanup` } as const
+          projectPublication(
+            publication,
+            lifecycle,
+            cleanup,
+            reduceLifecycle(lifecycle, cleanup),
+            lifecycle.publications,
+            false,
+          )
+        }
+      }
       // Public retention never rewrites the independently installed source.
       // The publication model stops tracking source commands after unsubscribe;
       // its callback-silence assertions below still cover that suffix.
@@ -1416,6 +1432,40 @@ async function runPublicationHistory(
           ),
         ),
       )
+      if (runOptions.observeLifecycle) {
+        // Readiness, load errors, and released acquisitions follow the
+        // shared lifecycle model. A transport still held by aborted work is
+        // not gating: an abort ended that load.
+        const unsettled = [...attempts.values()].some(({ settled }) => !settled)
+        const status =
+          runOptions.waitForAbortedWork && unsettled
+            ? `loadingSubset`
+            : subscription.status
+        oracleAssertion(`lifecycle publication status comparison`, () =>
+          check(
+            {
+              ...(lifecycle.unsubscribed ? {} : { status }),
+              collectionStatus: collection.status,
+              errors: errorEvents.length,
+              sameErrors: errorEvents.every(
+                (error, at) => error === lifecycle.errors[at]?.error,
+              ),
+              lastError: subscription.lastError === lifecycle.lastError,
+              unloads: [...unloads].sort((left, right) => left - right),
+            },
+            `lifecycle after command ${index}: ${JSON.stringify(command)}`,
+          ).toEqual({
+            ...(lifecycle.unsubscribed ? {} : { status: lifecycle.status }),
+            collectionStatus: lifecycle.collectionStatus,
+            errors: lifecycle.errors.length,
+            sameErrors: true,
+            lastError: true,
+            unloads: lifecycle.unloads
+              .map(({ attemptId }) => attemptId)
+              .sort((left, right) => left - right),
+          }),
+        )
+      }
       observations.push({
         index,
         command: command.type,
@@ -1433,6 +1483,9 @@ async function runPublicationHistory(
         currentAttempts: [...attempts.values()].filter(
           ({ current, signal }) => current && !signal?.aborted,
         ).length,
+        batches: clonePublicationBatches(
+          observedBatches.slice(observedPublicationCount),
+        ),
       })
     }
     if (runOptions.terminal) {
@@ -1554,11 +1607,8 @@ async function runPublicationProduct(
           command: `settle`,
           executed: true,
           settlement: scenario.settlement,
-          publications:
-            scenario.settlement === `resolve` &&
-            scenario.phase !== `private-failed`
-              ? 1
-              : 0,
+          // The keyed fold already compares the exact batches from the
+          // settlement's applied source commit, including equal-value silence.
         }),
       )
     }
@@ -1584,8 +1634,8 @@ async function runPublicationProduct(
       )
     } else {
       const ownerCount =
-        scenario.phase === `private-settling` ||
-        scenario.phase === `private-failed`
+        scenario.phase === `replay-settling` ||
+        scenario.phase === `replay-failed`
           ? 2
           : 1
       oracleAssertion(`lifecycle publication comparison at 1699`, () =>
@@ -1778,9 +1828,8 @@ function expectedSelection(
 // rows a subscription publishes to subscribers, in subscription.ts and in the
 // Collection state that holds the rows, across replay, restart, and cleanup.
 describe(`CollectionSubscription lifecycle publication oracle`, () => {
-  // A local snapshot selects source rows for this subscriber. Selection and
-  // publication are distinct: replay can hold a selection privately, while
-  // every subscription mode tracks keys delivered through public callbacks.
+  // A local snapshot selects applied source rows for this subscriber, even
+  // during replay. Every subscription tracks the keys already delivered.
   // For these static, distinct-ranked rows, the reference model selects the
   // requested predicate's rows, then the first unselected ordered row. A
   // callback consumer must never receive a second insert for a present key.
@@ -2175,7 +2224,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       ],
     ],
     [
-      `a row retained by a failed replay and deleted before the next one`,
+      `a row applied during a failed replay and deleted before the next one`,
       [
         { type: `source`, key: `a`, action: `upsert`, value: 1 },
         { type: `request`, demand: `a` },
@@ -2209,7 +2258,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       ],
     ],
     [
-      `an undemanded row retained by a failed replay and deleted before the next one`,
+      `an undemanded row deleted between failed and later replay`,
       [
         { type: `source`, key: `c`, action: `upsert`, value: 1 },
         { type: `request`, demand: `a` },
@@ -2610,7 +2659,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
       options: { continueAfterMismatch: true },
     },
     {
-      name: `keeps later source changes private after a failed replay`,
+      name: `publishes later source changes after a failed replay`,
       commands: [
         { type: `request`, demand: `a` },
         {
@@ -2634,7 +2683,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     // Law 9: a failed replay stays private until an authoritative replay
     // succeeds, even after its failed owner is released and nothing remains.
     {
-      name: `keeps a failed replay private when its final owner releases`,
+      name: `keeps applied source rows when the last failed owner releases`,
       commands: [
         { type: `source`, key: `a`, action: `upsert`, value: 1 },
         { type: `request`, demand: `a` },
@@ -2734,7 +2783,7 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     // Seed 2018803696, path 65:10:2:10:13:12:12:0:0:0. A canceled-only
     // truncate does not discharge the earlier replay's publication wait.
     {
-      name: `keeps a restarted snapshot private while canceled replay work settles`,
+      name: `publishes a restarted snapshot while canceled replay work settles`,
       commands: [
         { type: `source`, key: `a`, action: `upsert`, value: 0 },
         { type: `cleanup` },
@@ -3099,4 +3148,423 @@ describe(`CollectionSubscription lifecycle publication oracle`, () => {
     check: forwardAssertionJudgment,
     timeout: 120_000,
   })
+})
+
+/** A genuine rejection survives a later abort. Reversing those events ends
+ * the load before its outcome can decide the replay. The pending peer keeps
+ * the replay boundary open at the focal applied source write. Raw row truth
+ * still comes from runPublicationHistory's independent transaction model.
+ */
+const abortAuthorityState = `source write after abort with a pending peer`
+const abortAuthorityLaw = `replay phase preserves failures settled before abort`
+oracleProperty({
+  id: `subscription-lifecycle.publication-abort-authority`,
+  law: {
+    statement: abortAuthorityLaw,
+    authority: `Lifecycle grammar's endedByAbort contract; ARCHITECTURE Replay participants and failure.`,
+    limits: `Two retained demands and one source write after reject/abort in either order.`,
+  },
+  owns: [`src/collection/subscription.ts`],
+  histories: {
+    arbitrary: fc.record({
+      rejectFirst: fc.boolean(),
+      swap: fc.boolean(),
+      value: fc.integer(),
+    }),
+    fixedSeeds: [20261130],
+    runs: 20,
+    states: [abortAuthorityState],
+    constructed: [false, true].map((rejectFirst) => ({
+      name: `reject ${rejectFirst ? `before` : `after`} abort`,
+      enters: [abortAuthorityState],
+      build: (history: {
+        rejectFirst: boolean
+        swap: boolean
+        value: number
+      }) => ({ ...history, rejectFirst }),
+    })),
+  },
+  resolve: (history) => ({ history }),
+  model: ({ history }) =>
+    history.rejectFirst ? `replay-failed` : `replay-pending`,
+  driver: async ({ history }, observe) => {
+    const demand = history.swap ? `b` : `a`
+    const peer = history.swap ? `a` : `b`
+    const reject: LifecycleCommand = {
+      type: `settle`,
+      demand,
+      scope: `current`,
+      age: `oldest`,
+      outcome: `reject`,
+    }
+    const abort: LifecycleCommand = { type: `abort`, demand }
+    const commands: Array<PublicationCommand> = [
+      { type: `request`, demand },
+      { type: `request`, demand: peer },
+      {
+        type: `settle`,
+        demand,
+        scope: `current`,
+        age: `oldest`,
+        outcome: `resolve`,
+      },
+      {
+        type: `settle`,
+        demand: peer,
+        scope: `current`,
+        age: `oldest`,
+        outcome: `resolve`,
+      },
+      { type: `truncate` },
+      ...(history.rejectFirst ? [reject, abort] : [abort, reject]),
+      { type: `source`, key: `c`, action: `upsert`, value: history.value },
+    ]
+    const focal = (await runPublicationHistory(commands)).at(-1)!
+    if (focal.executed && focal.pendingAttemptsBefore === 1)
+      observe(abortAuthorityState, true)
+    observe(`phase at focal source write`, focal.phaseBefore)
+  },
+  check: (_plan, observations, expected) => {
+    if (
+      !observations.some(
+        ({ checkpoint, value }) =>
+          checkpoint === abortAuthorityState && value === true,
+      )
+    )
+      return violation(
+        `abort authority reach`,
+        `focal source write with pending peer absent`,
+        abortAuthorityLaw,
+      )
+    const actual = observations.find(
+      ({ checkpoint }) => checkpoint === `phase at focal source write`,
+    )?.value
+    return actual === expected
+      ? pass
+      : violation(
+          `phase at focal source write`,
+          `${String(actual)} instead of ${expected}`,
+          abortAuthorityLaw,
+        )
+  },
+  reached: (_plan, observations) =>
+    observations
+      .filter(
+        ({ checkpoint, value }) =>
+          checkpoint === abortAuthorityState && value === true,
+      )
+      .map(({ checkpoint }) => checkpoint),
+  calibrations: [
+    {
+      name: `an aborted late rejection cannot supply genuine failure evidence`,
+      law: abortAuthorityLaw,
+      history: { constructed: `reject after abort` },
+      corrupt: (observations) =>
+        observations.map((observation) =>
+          observation.checkpoint === `phase at focal source write`
+            ? { ...observation, value: `replay-failed` }
+            : observation,
+        ),
+    },
+    {
+      name: `missing focal abort authority cut`,
+      law: abortAuthorityLaw,
+      history: { constructed: `reject after abort` },
+      corrupt: (observations) =>
+        observations.filter(
+          ({ checkpoint }) => checkpoint !== abortAuthorityState,
+        ),
+    },
+  ],
+})
+
+/**
+ * ## Replay boundaries that the command grammar cannot reach
+ *
+ * Three replay boundaries need a load that behaves differently from the
+ * deferred transports of `publicationCommandHistoryArbitrary`. Each runs
+ * through `runPublicationHistory`, so the row model, the lifecycle model, and
+ * the comparison are the ones above.
+ *
+ * - A synchronous refetch: every load writes its demanded row inside
+ *   `loadSubset` and returns `true`. A truncate publishes its deletes as one
+ *   applied transaction, and its replay load publishes the reinserted row as
+ *   another, so the subscriber sees each delete before the insert of the same
+ *   key. A design that waits for the replay and publishes only the net change
+ *   loses the delete.
+ * - Adapter cleanup inside a replay load: the load applies its row, cleans up
+ *   the Collection, then returns, throws, or settles later. The applied row
+ *   stays public (raw publication decision), the retired load reports no
+ *   error, and readiness does not wait for it.
+ * - An aborted origin: a truncate aborts the initial or an earlier replay
+ *   load. That load settles before or after the current replacement, with
+ *   either outcome. An abort ended it (lifecycle grammar), so it holds
+ *   neither readiness nor publication, and its late result changes nothing.
+ *
+ * The lifecycle observation (`observeLifecycle`) adds subscription and
+ * Collection status, load errors, and released acquisitions to the row
+ * comparison. The generated record varies the outcome, the order, the
+ * origin, and an independent prior row; each boundary has constructed
+ * histories, so every campaign reaches it.
+ */
+type RefetchBoundaryHistory = {
+  boundary: `synchronous-refetch` | `replay-cleanup` | `aborted-origin`
+  outcome: `return` | `throw` | `resolve` | `reject`
+  origin: `initial` | `replay`
+  order: `old-first` | `current-first`
+  priorIndependentRow: boolean
+  value: number
+}
+const refetchBoundaryLaw = `replay boundary publication`
+const synchronousRefetchState = `synchronous refetch publishes its truncate deletes first`
+const replayCleanupState = `adapter cleanup inside a replay load keeps its applied row`
+const abortedBeforeState = `aborted load settles before the current replacement`
+const abortedAfterState = `aborted load settles after the current replacement`
+
+function refetchBoundaryPlan(history: RefetchBoundaryHistory): {
+  commands: Array<PublicationCommand>
+  options: PublicationRunOptions
+} {
+  const settle = (
+    demand: DemandName,
+    scope: `current` | `obsolete`,
+    outcome: `resolve` | `reject`,
+    value?: number,
+  ): PublicationCommand => ({
+    type: `settle`,
+    demand,
+    scope,
+    age: `oldest`,
+    outcome,
+    ...(value === undefined ? {} : { value }),
+  })
+  const prior: Array<PublicationCommand> = history.priorIndependentRow
+    ? [{ type: `source`, key: `c`, action: `upsert`, value: history.value }]
+    : []
+  if (history.boundary === `synchronous-refetch`)
+    return {
+      options: { acquisition: `sync-success`, observeLifecycle: true },
+      commands: [
+        ...prior,
+        { type: `request`, demand: `a` },
+        { type: `request`, demand: `b` },
+        { type: `truncate` },
+        { type: `source`, key: `a`, action: `upsert`, value: history.value },
+        { type: `truncate` },
+        { type: `unsubscribe` },
+      ],
+    }
+  if (history.boundary === `replay-cleanup`) {
+    const { outcome } = history
+    return {
+      options: { observeLifecycle: true },
+      commands: [
+        ...prior,
+        { type: `request`, demand: `a` },
+        settle(`a`, `current`, `resolve`, history.value),
+        { type: `truncate`, reentrantCleanup: outcome },
+        ...(outcome === `resolve` || outcome === `reject`
+          ? [settle(`a`, `obsolete`, outcome)]
+          : []),
+        { type: `unsubscribe` },
+      ],
+    }
+  }
+  // Return and throw are synchronous outcomes; a held aborted transport can
+  // only resolve or reject, so they read as resolve and reject here.
+  const oldOutcome =
+    history.outcome === `resolve` || history.outcome === `return`
+      ? `resolve`
+      : `reject`
+  const old = settle(`b`, `obsolete`, oldOutcome)
+  return {
+    options: { observeLifecycle: true },
+    commands: [
+      ...prior,
+      { type: `request`, demand: `b` },
+      { type: `source`, key: `b`, action: `upsert`, value: history.value },
+      ...(history.origin === `replay`
+        ? [settle(`b`, `current`, `resolve`), { type: `truncate` } as const]
+        : []),
+      { type: `truncate` },
+      ...(history.order === `old-first` ? [old] : []),
+      settle(`b`, `current`, `resolve`, history.value + 1),
+      { type: `request`, demand: `a` },
+      settle(`a`, `current`, `resolve`, history.value + 1),
+      ...(history.order === `current-first` ? [old] : []),
+      { type: `unsubscribe` },
+    ],
+  }
+}
+
+// Reach is read from the run's own observations, never from the plan.
+function refetchBoundaryReach(
+  history: RefetchBoundaryHistory,
+  commands: ReadonlyArray<PublicationCommand>,
+  observations: ReadonlyArray<PublicationObservation>,
+): Array<string> {
+  if (history.boundary === `synchronous-refetch`) {
+    const truncate = observations.find(({ command }) => command === `truncate`)
+    const changes = truncate?.batches.flat() ?? []
+    const deleted = changes.findIndex(
+      ({ type, key }) => type === `delete` && key === `a`,
+    )
+    const inserted = changes.findIndex(
+      ({ type, key }) => type === `insert` && key === `a`,
+    )
+    return deleted >= 0 && inserted > deleted ? [synchronousRefetchState] : []
+  }
+  if (history.boundary === `replay-cleanup`) {
+    const truncate = observations.find(({ command }) => command === `truncate`)
+    return truncate?.collectionStatus === `cleaned-up` &&
+      truncate.writtenRows.some(({ id }) => id === `a`)
+      ? [replayCleanupState]
+      : []
+  }
+  const settles = observations.filter(
+    ({ index, executed }) => executed && commands[index]?.type === `settle`,
+  )
+  const old = settles.findIndex(
+    ({ index }) =>
+      (commands[index] as { scope?: string } | undefined)?.scope === `obsolete`,
+  )
+  if (old < 0) return []
+  const currentBefore = settles
+    .slice(0, old)
+    .some(
+      ({ index }) =>
+        (commands[index] as { demand?: string } | undefined)?.demand === `b` &&
+        index > commands.findIndex(({ type }) => type === `truncate`),
+    )
+  return [currentBefore ? abortedAfterState : abortedBeforeState]
+}
+
+const refetchBoundaryArbitrary: fc.Arbitrary<RefetchBoundaryHistory> =
+  fc.record({
+    boundary: fc.constantFrom(
+      `synchronous-refetch` as const,
+      `replay-cleanup` as const,
+      `aborted-origin` as const,
+    ),
+    outcome: fc.constantFrom(
+      `return` as const,
+      `throw` as const,
+      `resolve` as const,
+      `reject` as const,
+    ),
+    origin: fc.constantFrom(`initial` as const, `replay` as const),
+    order: fc.constantFrom(`old-first` as const, `current-first` as const),
+    priorIndependentRow: fc.boolean(),
+    value: fc.integer({ min: 0, max: 5 }),
+  })
+
+async function runRefetchBoundary(
+  history: RefetchBoundaryHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  corrupt: Partial<PublicationRunOptions> = {},
+): Promise<void> {
+  const { commands, options } = refetchBoundaryPlan(history)
+  const observations = await runPublicationHistory(commands, {
+    ...options,
+    ...corrupt,
+  })
+  for (const state of refetchBoundaryReach(history, commands, observations))
+    observe(`reach`, state)
+}
+
+const refetchBoundaryDriver =
+  (corrupt: Partial<PublicationRunOptions> = {}) =>
+  (
+    plan: { history: RefetchBoundaryHistory },
+    observe: (checkpoint: string, value: unknown) => void,
+  ) =>
+    recordAssertionJudgment(refetchBoundaryLaw, plan, observe, () =>
+      runRefetchBoundary(plan.history, observe, corrupt),
+    )
+
+oracleProperty({
+  id: `subscription-lifecycle.publication-replay-boundaries`,
+  law: {
+    statement: `Each command publishes the exact coherent callback batches and public rows predicted by the independent publication model, and status, load errors, and releases follow the lifecycle model, when a replay load is synchronous, cleans up its Collection from inside the load, or was aborted by a newer replay.`,
+    authority: `Collection.subscribeChanges, LoadSubsetFn ("success means the requested subset is complete"), the 2026-10-30 raw Collection publication decision, and the shared lifecycle grammar ("an abort ends the load", cleanup ends the sync run).`,
+    limits: `One or two demands, one prior independent row, the three boundaries above, and outcomes return, throw, resolve, and reject; no source writes interleaved inside a load other than its own row, and no real provider.`,
+  },
+  owns: [`src/collection/subscription.ts`, `src/collection/state.ts`],
+  histories: {
+    arbitrary: refetchBoundaryArbitrary,
+    runs: 30,
+    fixedSeeds: [20261217],
+    states: [
+      synchronousRefetchState,
+      replayCleanupState,
+      abortedBeforeState,
+      abortedAfterState,
+    ],
+    constructed: [
+      {
+        name: `synchronous refetch after a truncate`,
+        enters: [synchronousRefetchState],
+        build: (history): RefetchBoundaryHistory => ({
+          ...history,
+          boundary: `synchronous-refetch`,
+        }),
+      },
+      ...([`return`, `throw`, `resolve`, `reject`] as const).map((outcome) => ({
+        name: `adapter cleanup inside a replay load, then ${outcome}`,
+        enters: [replayCleanupState],
+        build: (history: RefetchBoundaryHistory): RefetchBoundaryHistory => ({
+          ...history,
+          boundary: `replay-cleanup`,
+          outcome,
+        }),
+      })),
+      ...([`initial`, `replay`] as const).flatMap((origin) =>
+        ([`old-first`, `current-first`] as const).map((order) => ({
+          name: `aborted ${origin} load settles ${order}`,
+          enters: [
+            order === `old-first` ? abortedBeforeState : abortedAfterState,
+          ],
+          build: (history: RefetchBoundaryHistory): RefetchBoundaryHistory => ({
+            ...history,
+            boundary: `aborted-origin`,
+            origin,
+            order,
+          }),
+        })),
+      ),
+    ],
+  },
+  resolve: (history) => ({ history }),
+  model: recordedAssertionJudgment,
+  driver: refetchBoundaryDriver(),
+  check: forwardAssertionJudgment,
+  calibrations: [
+    {
+      name: `a synchronous refetch that publishes only the net change`,
+      law: refetchBoundaryLaw,
+      history: { constructed: `synchronous refetch after a truncate` },
+      driver: refetchBoundaryDriver({
+        corruptObserved: (batch) =>
+          batch.filter(({ type }) => type !== `delete`),
+      }),
+    },
+    {
+      name: `an obsolete load result that retracts the applied replay row`,
+      law: refetchBoundaryLaw,
+      history: {
+        constructed: `adapter cleanup inside a replay load, then reject`,
+      },
+      driver: refetchBoundaryDriver({
+        corruptObserved: (batch) =>
+          batch.filter(({ type, key }) => type !== `insert` || key !== `a`),
+      }),
+    },
+    {
+      name: `readiness that waits for an aborted load`,
+      law: refetchBoundaryLaw,
+      history: { constructed: `aborted initial load settles current-first` },
+      driver: refetchBoundaryDriver({ waitForAbortedWork: true }),
+    },
+  ],
+  timeout: 120_000,
 })

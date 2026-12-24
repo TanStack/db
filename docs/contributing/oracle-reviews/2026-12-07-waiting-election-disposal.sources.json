@@ -1,0 +1,133 @@
+{
+  "productionAndAuthority": {
+    "packages/db-sqlite-persistence-core/src/broadcast-coordinator.ts": "1bdac2fd84e5ef579c361bf79f1d3304575db062bd5d3e18dcf99459d24cfdc0",
+    "packages/db-sqlite-persistence-core/src/sqlite-core-adapter.ts": "c9f4d2287259b6bdf8218f3076deefcf94cbb5aadaa900b96f903d07061b8d4d",
+    "packages/db-sqlite-persistence-core/src/persisted.ts": "7402746599e0ca73aea600b0d2b27b8977a057eda5fca470de97f7bcb6627e69",
+    "packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts": "64f4193612a0ae9eee2396b220f0f47f32b31467e7531019516b06851b0f843d"
+  },
+  "diagnosticArtifactHashes": {
+    "probe.ts": "293f016531ab79e61f3c7ebad72766111e476dc3276d5fa620657adee1c9954c",
+    "probe.log": "ecbb2c9039f1092c1742d4713fb36f2b7b89a3ad568cd8cee1785278969eaa93",
+    "source-integrity-after.json": "4f21e4d278306ebb7064d183092296e5c81bea649f864b7c45e78f2e88c709ef"
+  },
+  "generatedR5": {
+    "head": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+    "scope": "Browser Node fixed-seed only; other-host and random execution pending",
+    "localInputs": {
+      "packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts": "00c87ca6bc91d4666d3b698e6f915225a20e22698c6f4f6e344e02a04c1681ce",
+      "packages/db-sqlite-persistence-core/tests/reload-writer-wait-campaign-oracle.ts": "caa6213d648a55abf2251b46dee4a2775e13011ed46998bccabb3f56796c7b30",
+      "packages/browser-db-sqlite-persistence/tests/reload-class-oracle.test.ts": "92d66777486aac344de956c2413325bac14dd72c4285f12b8b93b136036133a4",
+      "packages/browser-db-sqlite-persistence/e2e/reload-class.opfs.ts": "28bc7051d06dcc2a5e4f41ff78e2ce3d064b06715b7430f2d1f74f5b85c7ecff",
+      "packages/browser-db-sqlite-persistence/e2e/reload-reconciliation-oracle.browser.test.ts": "f3bed2343bcb28be2038f7fd6190eae3a12fad84ecec73929559caa4e12a9008",
+      "packages/electron-db-sqlite-persistence/tests/reload-class-oracle.test.ts": "c1b9458aafd664a0af3df7c01be5cbb2394cc8a5710b4a3ae4577a2b6ef378b4",
+      "packages/electron-db-sqlite-persistence/tests/e2e/reload-class/renderer.ts": "ec185a1f2540484addc6effabb92b2c1ebfa662eae0a7832c6e7aa0641809a1e",
+      "packages/electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts": "59cf738d9faa20d1922cbb5b00204097e2d6c3a0e9fe3507abe34bc997711c1f",
+      "packages/db/tests/oracle-config.ts": "1d0ec20740f181652fe9bdb47c7fc88b54fae09dfd4f07e304090a4272115526",
+      "packages/db/tests/oracle-replay-manifest.ts": "1d47935b809b2c52a6e9677bbd4703b65c6c59040666ac88c938a3d1e42e7a31",
+      "packages/browser-db-sqlite-persistence/tests/reload-class-native-driver.ts": "e492b1289c605be98629f8377a09e00708e6845b75f0bd96e90e9fbca9729c99",
+      "packages/browser-db-sqlite-persistence/tests/reload-writer-wait-recording.test.ts": "63a3413eec45cb12ce5d4a7deca29bf6b0a029fd533306762f0b84ff3a8ec91d",
+      "packages/db-sqlite-persistence-core/tests/reload-writer-wait-recording.ts": "230eb214dc760722799c8e94f3b453cc80ebdbd1af914698ec9353acba3cae6a"
+    },
+    "independentReportSha256": "b18271629a7d5aac360de691c66f1b4c5a6b9e6af2658b84756f031f8d979d66",
+    "ordinaryControlsPassed": 4,
+    "liveCampaignUnitsPassed": 4,
+    "disposedAndGeneratedComparisonRed": 5,
+    "normalRawObservations": 47
+  },
+  "reviewedR7AndR8": {
+    "r7": {
+      "scope": "complete four-route campaigns",
+      "frozenSources": {
+        "packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts": "a7ae952d5564dcb65cb8a6356e04a8d1eaa44141657de55c274b199c3b068df0",
+        "packages/db-sqlite-persistence-core/tests/reload-writer-wait-campaign-oracle.ts": "efe84ec336a669dec03e5394cd6232e154e348152e2ff3e119443ae1bdd1c004",
+        "packages/browser-db-sqlite-persistence/tests/reload-class-oracle.test.ts": "c5f1f962b5ffc4b2cd8f51f8dbe68b25e336451b938e9e694a952fc66aa07db0",
+        "packages/browser-db-sqlite-persistence/e2e/reload-class.opfs.ts": "28bc7051d06dcc2a5e4f41ff78e2ce3d064b06715b7430f2d1f74f5b85c7ecff",
+        "packages/browser-db-sqlite-persistence/e2e/reload-reconciliation-oracle.browser.test.ts": "6aaabc62f6bb886163b750436fb2e780a8c1dc5b8a7f229cca2c5efb35544dd4",
+        "packages/electron-db-sqlite-persistence/tests/reload-class-oracle.test.ts": "7596180f664c164cdee61b6aa1773ea2b5a6797ff68d84b084cba2e3dcbf92c5",
+        "packages/electron-db-sqlite-persistence/tests/e2e/reload-class/renderer.ts": "ec185a1f2540484addc6effabb92b2c1ebfa662eae0a7832c6e7aa0641809a1e",
+        "packages/electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts": "34b64475ced5504ce3346330fa5fe4d2d859b9a6b63abba8a667b69f4670e555",
+        "packages/db/tests/oracle-config.ts": "1d0ec20740f181652fe9bdb47c7fc88b54fae09dfd4f07e304090a4272115526",
+        "packages/db/tests/oracle-replay-manifest.ts": "1d47935b809b2c52a6e9677bbd4703b65c6c59040666ac88c938a3d1e42e7a31",
+        "packages/browser-db-sqlite-persistence/tests/reload-class-native-driver.ts": "2a0eefe863fb5a51b5715faa1e79bf8856d2153808b865974ae9a577e60652e8",
+        "packages/browser-db-sqlite-persistence/tests/reload-writer-wait-recording.test.ts": "d2b54a455cbf3539d16e2da3f32f0094e22deffc776bfe95102654db0027cfd9",
+        "packages/db-sqlite-persistence-core/tests/reload-writer-wait-recording.ts": "d1a381cc10fff3c2b95f329f41202f4e7b8ecd9880f511edb021bb6f5c5340a5",
+        "packages/electron-db-sqlite-persistence/tests/reload-class-electron-driver.ts": "1bb500f6a87db41dd57101c561f88549c0fbf6da9b944897deec968b64beb7c7",
+        "packages/electron-db-sqlite-persistence/tests/reload-writer-wait-recording.electron.e2e.test.ts": "b710b06fb95b65c33fbea5930720c2d7220708695101540441ea5a8210407b97",
+        "packages/browser-db-sqlite-persistence/e2e/reload-writer-wait-recording.browser.test.ts": "efdfe066ae4e54d72396bb667f3582aa28b27fd4bff4279527b2deb3659cf6dc",
+        "packages/browser-db-sqlite-persistence/vitest.adapter-oracles.config.ts": "9a8e5d05937fd927f632296f3bd2170313385dbe68a7f0144507d9c260fdd6e0"
+      },
+      "artifactHashes": {
+        "independent-review-r7.md": "836d7ddba0d82f0a6252cb93f43dd1c95def0388f0633d1206d6d335b504d5c6",
+        "independent-review-r7.json": "2959c5e4bec75ab041b5d4b9ed5996f79a9b7ca9fe76293d90f0411c029210f5",
+        "artifacts/writer-electron-full-r7.json": "1abf91f4d3e6524398177ac48e97a7de9e395ab5a40beb51827d429c3069b43b",
+        "artifacts/writer-review-replay-r6-electron-app-status.json": "18c6c284a75534f5c8558894cff3e6568ebc5193fb476f47421b6cc2cf04fdd7",
+        "artifacts/writer-electron-controls-r7.json": "64a2f574e8e3a8b5fa5dae098ce382e0a7ec82ce46714a3cae7f0132ec00fcf0",
+        "artifacts/writer-opfs-controls-r7-status.json": "16cd24b9fac81b4846ee10d716e6191119934d46b22a8b735e37170afac10de6",
+        "artifacts/writer-review-replay-r6-electron-app.json": "f9de7ada2d9a8d0adfb5c2df2d324986ee67f7b583272c6e41222313be32bbb7",
+        "artifacts/writer-electron-full-r7-status.json": "7322d0ed61567b73bbe500fd46e003a5b48f189cf9255156c737121afdbf7843",
+        "artifacts/writer-recording-r7-status.json": "c3314233156ce8705b4918877a13e388fab20c9442b2116e2e8baa250853a5d0",
+        "artifacts/writer-types-r7-status.json": "a0e0a0ac6ac58988c54c2659220042f50c870bb1a6f233ba24354fc76507d1ac",
+        "artifacts/writer-review-replay-r6-electron-node.json": "c64462e631e93425a54d9ff26d9ee0673b19f453599a88d688523449f6486d1f",
+        "artifacts/writer-opfs-controls-r7.json": "965ec6ec7f959b6fd7d73b4fcd048db37cd7e82ce40745b505fc1543c5c520d9",
+        "artifacts/writer-electron-controls-r7-status.json": "aab295abfb9d937fd6d31e60e62f81041f41ebe79aecfcc4e981653696b5934b",
+        "artifacts/writer-review-replay-r6-chromium-opfs-status.json": "d6d1339eba616d43a60bbea3e685799164c3fa69e9417e5d5397622641460cfb",
+        "artifacts/writer-opfs-full-r7-independent-audit.json": "d40e19af504d31a821a80c5974b11f6a723c5ee7e3b9e8cae471bac2de0dd562",
+        "artifacts/writer-review-replay-r6-browser-node-status.json": "ea4d88de6f10f413bc23080f6c47745feac4bfde6dfc5c9d076bf493bd4a1f1c",
+        "artifacts/writer-review-replay-r6-chromium-opfs.json": "03d3fbbe74834ea0a05b3cbfb0eb4b39178505ff87538b068d07555c599a5ddb",
+        "artifacts/writer-sources-r7.json": "92960f12592a3a351ecf576abdba91e8536babe90288662318477602c9cc103f",
+        "artifacts/writer-lint-r7-status.json": "090985ef275185b144d5e60ae4f072a7ea3b0d7d9c0905de177cc9efbbad5e00",
+        "artifacts/writer-opfs-full-r7-status.json": "11d6ae7667c7e9ff80a9cf88f6d489536284537c17f5daa6730d0d04b9e08855",
+        "artifacts/post-primary-integrity-r7.json": "f95b8d49a176cf43dd8efdeed3eee78b7d553afe76f9c13e2592cbc60607fe19",
+        "artifacts/writer-review-replay-r6-electron-node-status.json": "b2447af0eed242bc0b5aef75e3b069cb958abec1cff402325198f832773a3baf",
+        "artifacts/writer-native-full-r7-independent-audit.json": "1fe8cbfcd28b96558411c8b50b841597cc7836a544b568e240b5929b889774f9",
+        "artifacts/writer-opfs-full-r7.json": "2fa7ca3e80f670a049013a5fb70a1e1741207ddff55869efca8db14eb28e5c53",
+        "artifacts/writer-electron-full-r7-independent-audit.json": "a352195aa271b8c20f5353be7e23d05d78deaa486551d567f989906a0e87fa87",
+        "artifacts/writer-native-full-r7.json": "7b5c5f98f3eff6ed94f317e08ba2d4bf160714c195914760a22bcbf740b7b59e",
+        "artifacts/writer-recording-r7.json": "9e0f8ea5c117cb19766cb2cf3deed6fb83f738d9fad77be5e608983e2f2966df",
+        "artifacts/writer-electron-types-r7-status.json": "9cdb009dd45633e008b17c98a1a8bf2d4953bfeb3b16bb6c91450ba8e911ed2e",
+        "artifacts/writer-native-full-r7-status.json": "2f29b7296926eef4b4b20991a2e288ddfb4772f5a20b5bb5b4f43c286e45a1c9",
+        "artifacts/writer-review-replay-r6-browser-node.json": "ab5324692a745e40a700699fb16bcf37ce0fce38ba39d83ef561bda06b1d25ac"
+      }
+    },
+    "r8": {
+      "scope": "ordinary controls plus targeted below-baseline calibration; no full r8 campaign credit",
+      "frozenSources": {
+        "packages/db-sqlite-persistence-core/tests/reload-class-oracle.ts": "a7ae952d5564dcb65cb8a6356e04a8d1eaa44141657de55c274b199c3b068df0",
+        "packages/db-sqlite-persistence-core/tests/reload-writer-wait-campaign-oracle.ts": "e754faa5685c5c080afa0d3460bd446a7f50f6e32f21fb968988dea326e6c996",
+        "packages/browser-db-sqlite-persistence/tests/reload-class-oracle.test.ts": "c5f1f962b5ffc4b2cd8f51f8dbe68b25e336451b938e9e694a952fc66aa07db0",
+        "packages/browser-db-sqlite-persistence/e2e/reload-class.opfs.ts": "28bc7051d06dcc2a5e4f41ff78e2ce3d064b06715b7430f2d1f74f5b85c7ecff",
+        "packages/browser-db-sqlite-persistence/e2e/reload-reconciliation-oracle.browser.test.ts": "6aaabc62f6bb886163b750436fb2e780a8c1dc5b8a7f229cca2c5efb35544dd4",
+        "packages/electron-db-sqlite-persistence/tests/reload-class-oracle.test.ts": "7596180f664c164cdee61b6aa1773ea2b5a6797ff68d84b084cba2e3dcbf92c5",
+        "packages/electron-db-sqlite-persistence/tests/e2e/reload-class/renderer.ts": "ec185a1f2540484addc6effabb92b2c1ebfa662eae0a7832c6e7aa0641809a1e",
+        "packages/electron-db-sqlite-persistence/tests/reload-class-oracle.electron.e2e.test.ts": "34b64475ced5504ce3346330fa5fe4d2d859b9a6b63abba8a667b69f4670e555",
+        "packages/db/tests/oracle-config.ts": "1d0ec20740f181652fe9bdb47c7fc88b54fae09dfd4f07e304090a4272115526",
+        "packages/db/tests/oracle-replay-manifest.ts": "1d47935b809b2c52a6e9677bbd4703b65c6c59040666ac88c938a3d1e42e7a31",
+        "packages/browser-db-sqlite-persistence/tests/reload-class-native-driver.ts": "2a0eefe863fb5a51b5715faa1e79bf8856d2153808b865974ae9a577e60652e8",
+        "packages/browser-db-sqlite-persistence/tests/reload-writer-wait-recording.test.ts": "0a2463493869b178af6b2728948847b99dcbc835addde0f60c9cd30f7e838099",
+        "packages/db-sqlite-persistence-core/tests/reload-writer-wait-recording.ts": "d1a381cc10fff3c2b95f329f41202f4e7b8ecd9880f511edb021bb6f5c5340a5",
+        "packages/electron-db-sqlite-persistence/tests/reload-class-electron-driver.ts": "1bb500f6a87db41dd57101c561f88549c0fbf6da9b944897deec968b64beb7c7",
+        "packages/electron-db-sqlite-persistence/tests/reload-writer-wait-recording.electron.e2e.test.ts": "b710b06fb95b65c33fbea5930720c2d7220708695101540441ea5a8210407b97",
+        "packages/browser-db-sqlite-persistence/e2e/reload-writer-wait-recording.browser.test.ts": "efdfe066ae4e54d72396bb667f3582aa28b27fd4bff4279527b2deb3659cf6dc",
+        "packages/browser-db-sqlite-persistence/vitest.adapter-oracles.config.ts": "9a8e5d05937fd927f632296f3bd2170313385dbe68a7f0144507d9c260fdd6e0"
+      },
+      "artifactHashes": {
+        "artifact-hashes.json": "b1c2e568f1eca3f2159d6332d5c0eaf8b500ded385d4f58109f31fe087259ad6",
+        "parsed-results.json": "619bb116382ece4cfa37407a7f3957389a9ad7b5ba4443205e01b85b6778488f",
+        "review.md": "1d4a8f574d147a05f12dedd1cc4440753249830a839dbf1d4b7e47af275b700b",
+        "artifacts/writer-opfs-full-r8.json": "f52bc8001e0dbd1c35b2b87a7874b40b7fde3222d842131c7d26b0a6fcabd5b6",
+        "artifacts/writer-electron-full-r8-status.json": "0b24ee4ffc3dcefd9f82b132eadf48708eae5a4e16ba76aaaad6655776bc31c5",
+        "artifacts/writer-recording-r8-status.json": "2fce7e6c4fcbb2760ee179cf40d00130071ca7d45965f0cd053f82f3a7647f7c",
+        "artifacts/writer-native-full-r8.json": "1a92c7011eb762a91038f98dc2f515592780af5b48895fe11ab36df4b0e5e134",
+        "artifacts/writer-recording-r8.json": "7fc680b9cc3c5a617e99ffd9b9158770e7e81a3d629ec8f06f14362b71704b98",
+        "artifacts/writer-electron-controls-r8-status.json": "9bced2a452ac8b42c50b5881c81dd793c0d37faafa13291ee785561e6f2cd032",
+        "artifacts/writer-sources-r8.json": "63a441c503fae34f6b7a6cc3b683f24aa48c624b825280a2fbf825900b92288d",
+        "artifacts/writer-opfs-controls-r8-status.json": "fdfbf4bdb90d7b2afc4257f8ef4ed7955835a301b3e0937312618108b3ece9f8",
+        "artifacts/writer-opfs-controls-r8.json": "bba0ff72801967c16454f9dea7b1b40ff9b978e4ce4ee2c3b0e88670af789989",
+        "artifacts/writer-native-full-r8-status.json": "5a359e472a4312d5fa98e1a0999a51ebbe6e55daecec5d22e9496fd2c84aed97",
+        "artifacts/writer-opfs-full-r8-status.json": "c552f27d299847bc3c20149861e37a9353063ea9097ee927449a55e36cd4791e",
+        "artifacts/writer-electron-full-r8.json": "413c1add841d0399d149d2dbafccae1cb912c241ae75acabd6d93578e24fb709",
+        "artifacts/writer-electron-controls-r8.json": "0065db1bae3d5a823f1c9896734c01a612186266c089d2c7a4b14f8b2b8faebd"
+      }
+    }
+  }
+}

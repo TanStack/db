@@ -864,6 +864,14 @@ export class CollectionStateManager<
     return this.getProjectedSyncedRow(this.pendingSyncedProjection, key)
   }
 
+  /** Whether the source's own view holds the row: accepted and open writes. */
+  hasAcceptedSyncedRow(key: TKey): boolean {
+    return (
+      this.getProjectedSyncedRow(this.pendingSyncedProjection, key) !==
+      undefined
+    )
+  }
+
   /**
    * Accept a committed transaction in commit order: after every accepted
    * transaction and ahead of every open one. A transaction begun inside an
@@ -1011,14 +1019,19 @@ export class CollectionStateManager<
 
   private rebuildAutomaticRowMetadataWrites(
     transaction: PendingSyncedTransaction<TOutput, TKey>,
+    landsOnMissingRow: ReadonlySet<TKey>,
   ): void {
     // A rebuild can reclassify an operation. Last write wins: each key's
     // last explicit write holds unless a later operation writes the key.
+    // Row metadata lives with its row, so an explicit write that now lands
+    // on a missing row never happened.
     const explicit = transaction.explicitRowMetadataWrites
     const writes = transaction.rowMetadataWrites
     for (const operation of transaction.operations)
       writes.delete(operation.key as TKey)
-    for (const [key, last] of explicit) writes.set(key, last.write)
+    for (const [key, last] of explicit)
+      if (landsOnMissingRow.has(key)) writes.delete(key)
+      else writes.set(key, last.write)
     transaction.operations.forEach((operation, position) => {
       const key = operation.key as TKey
       if (position < (explicit.get(key)?.position ?? 0)) return
@@ -1060,8 +1073,26 @@ export class CollectionStateManager<
         projection.truncated = true
       }
 
+      // Each transaction's explicit metadata writes, by the operation count
+      // when each was written. A transaction that applies ahead of the one
+      // it began inside, or behind an inner delete, can find no row there.
+      const explicitAt = new Map<number, Array<TKey>>()
+      for (const [
+        key,
+        { position, write },
+      ] of transaction.explicitRowMetadataWrites)
+        if (write.type === `set`)
+          explicitAt.set(position, [...(explicitAt.get(position) ?? []), key])
+      const landsOnMissingRow = new Set<TKey>()
+      const checkExplicitAt = (position: number) => {
+        for (const key of explicitAt.get(position) ?? [])
+          if (this.getProjectedSyncedRow(projection, key) === undefined)
+            landsOnMissingRow.add(key)
+      }
+
       let invalidKey: TKey | undefined
-      for (const operation of transaction.operations) {
+      for (const [position, operation] of transaction.operations.entries()) {
+        checkExplicitAt(position)
         const key = operation.key as TKey
         // A seed beneath an open insert of a row the source also wrote can
         // change that row, but not the insert's kind: it stays what the
@@ -1101,8 +1132,18 @@ export class CollectionStateManager<
           new SyncTransactionAbortedError()
         continue
       }
+      checkExplicitAt(transaction.operations.length)
       if (!transaction.committed)
-        this.rebuildAutomaticRowMetadataWrites(transaction)
+        this.rebuildAutomaticRowMetadataWrites(transaction, landsOnMissingRow)
+      // An accepted transaction keeps its kinds (D14), but a set that lands
+      // on a missing row in its queue position never happened (decision 23).
+      else
+        for (const key of landsOnMissingRow)
+          if (
+            transaction.rowMetadataWrites.get(key) ===
+            transaction.explicitRowMetadataWrites.get(key)?.write
+          )
+            transaction.rowMetadataWrites.delete(key)
     }
 
     this.pendingSyncedProjection = projection
@@ -1356,6 +1397,20 @@ export class CollectionStateManager<
         }
 
         for (const [key, metadataWrite] of transaction.rowMetadataWrites) {
+          // Row metadata lives with its row: a set that applies after the
+          // row's delete never happened, so a later seed still supplies it.
+          // A seed is older than every source write (decision 4), so its
+          // metadata lies beneath a committed write that a wrapping sync has
+          // not handed over yet and that brings the row.
+          if (
+            metadataWrite.type === `set` &&
+            !this.syncedData.has(key) &&
+            !(
+              transaction.preserveHydrationSeedKeys?.has(key) &&
+              this.isDeferredSyncKey(key)
+            )
+          )
+            continue
           if (!(
             transaction.preserveHydrationMetadata?.get(key) ??
             transaction.preserveHydrationSeedKeys?.has(key)
@@ -1517,7 +1572,7 @@ export class CollectionStateManager<
       const emit = () => {
         emitted = true
         capture(() =>
-          this.changes.emitEvents(events, true, visibleLayoutChanged),
+          this.changes.emitEvents(events, true, visibleLayoutChanged, true),
         )
       }
       // A truncate that makes the Collection ready publishes its batch after

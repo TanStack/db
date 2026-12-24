@@ -288,9 +288,16 @@ export type StartScenario = {
   reentry: StartReentry
 }
 
+// Caller abort during loadSubset is judged by subscription-replay.reentry:
+// an aborted promise neither satisfies nor blocks readiness
+// (progressive-source-readiness P3; migrate-to-1-0-rc). The throw, resolve,
+// and reject cells of `abort-self` encoded the retired wait (maintainer
+// decision, 2026-12-18), so only its `return` cell remains.
 export const startScenarios: ReadonlyArray<StartScenario> =
   startOutcomes.flatMap((outcome) =>
-    startReentries.map((reentry) => ({ outcome, reentry })),
+    startReentries
+      .filter((reentry) => reentry !== `abort-self` || outcome === `return`)
+      .map((reentry) => ({ outcome, reentry })),
   )
 
 export const failureScenarios = ([`throw`, `reject`] as const).flatMap(

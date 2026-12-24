@@ -257,6 +257,42 @@ encoding the author had extended without asking. Three more followed on
     the seed; production ignored it for good. The maintainer chose judging at
     arrival, for less code in a tiny window: the seed stays ignored for that
     object. The glossary's hydration-seed entry says so.
+23. **Row metadata exists only with its row; this retires decision 16
+    (2026-12-08).** The follower composition work found that decision 16,
+    composed with D11, conflicted with
+    `persistence.targeted-seed-replacement` ("row metadata lives with a
+    public row"). The conflict was over a peer transaction that deletes a row
+    and then writes its metadata. Asked whether that is legal, the
+    maintainer decided that it is not. The sync API checks it, because the
+    check costs one lookup in the source's own view: `metadata.row.set(k, v)`
+    throws when row `k` is missing at the call. The view is the rows the
+    Collection holds and every accepted or open sync transaction, so an
+    earlier delete in the same transaction counts and a set before the row's
+    insert throws. The call records nothing. `metadata.row.delete(k)` on a
+    missing row is a no-op. Independent transactions can still order a
+    legal set after its row's delete (`begin rowSet(1) begin remove(1)
+    commit commit`). For that, the maintainer chose that metadata lives with
+    its row: `metadata.row.get(k)` is `undefined` while row `k` is missing,
+    and a metadata write that applies after its row's delete is dropped, so
+    a later recreation does not revive it. Asked whether such a dropped
+    write still keeps a later `DbClient` seed beneath it, the maintainer
+    chose that it never happened: it is not a source write, so a later seed
+    supplies the row and its metadata unless a source delete came first. A
+    receiving tab therefore applies
+    a peer's row metadata only to rows it holds. A row it does not hold gets
+    its metadata from storage when the row is loaded. Decision 16's run-only
+    metadata for a missing row no longer exists.
+
+24. **A seed's arrival can decide whether a set has a row (2026-12-09).**
+    Random seed-order campaigns found a history where row 1 exists only
+    through a `DbClient` seed and an inner transaction's legal
+    `metadata.row.set(1)` commits before the seed arrives. Seeds first, the
+    set lands on the seed's row and survives; as arrived, it applies to a
+    missing row and is dropped (decision 23), and the seed is judged when it
+    arrives (decision 22). Asked which law governs, the maintainer chose that
+    arrival decides: decisions 22 and 23 stand, and the seed-order invariance
+    law makes no claim for a history where the seed's arrival changes whether
+    a set lands on a missing row.
 
 ## Laws and sources
 

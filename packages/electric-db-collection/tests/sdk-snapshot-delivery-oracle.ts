@@ -359,10 +359,14 @@ export async function checkSDKSnapshotDeliveries(
       // evidence once it is ready, because its rows are read after it.
       collection.config.sync.importSyncMeta?.({ version: 1, seenTxids: [25] })
       for (const txid of [5, 25]) {
+        const acknowledgement = await collection.utils.awaitTxId(txid, 50).then(
+          (value) => ({ outcome: `fulfilled`, value }),
+          (error: unknown) => ({ outcome: `rejected`, reason: String(error) }),
+        )
         snapshotExpect(
-          await collection.utils.awaitTxId(txid, 50),
+          acknowledgement,
           `txid ${txid} before the restart`,
-        ).toBe(true)
+        ).toEqual({ outcome: `fulfilled`, value: true })
       }
       await collection.cleanup()
       void collection.preload()

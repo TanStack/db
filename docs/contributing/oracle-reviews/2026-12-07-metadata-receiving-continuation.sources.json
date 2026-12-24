@@ -1,0 +1,184 @@
+{
+  "date": "2026-12-07",
+  "head": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+  "namedSourceRevision": "r4",
+  "sources": {
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-named-detail-oracle.ts": "30befbce66e802aad7a84ff0f1cec6174f8eb1c4784a866bca4b2c2dc1414b35",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-named-detail-campaign-oracle.ts": "bda04648f38dcacbf1cb6ea5e34e06812ce2ceedb5e4363083e5aa8ef5b89ba5",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-coherent-read-oracle.ts": "cb2ca5bc6778a8c007a609385a2831dc79443636a3ae367814b065a97353ceb9"
+  },
+  "productionFiles": 469,
+  "productionUnchangedAfterRun": true,
+  "nativePrimary": {
+    "normalPassed": 24,
+    "normalRed": 74,
+    "calibrationsPassed": 252,
+    "calibrationsBaselineBlocked": 858,
+    "determinismPassed": 51,
+    "skipped": 0,
+    "profilesPerCampaign": 48,
+    "rawExecutions": 1777
+  },
+  "privateControlScope": "Checker or recorder sensitivity only; no production GREEN or primary baseline credit",
+  "privateControls": {
+    "intervalCompleteness": {
+      "beforeFailed": 12,
+      "afterPassed": 12
+    },
+    "rawResponseBinding": {
+      "beforeFailed": 12,
+      "afterPassed": 12
+    },
+    "publicCaptureBeforeDiagnostic": {
+      "beforeFailed": 12,
+      "afterPassed": 12
+    }
+  },
+  "nativeWatermarkExperiment": {
+    "source": "repo-r13 frozen source plus disposable production mutations",
+    "selectedUnitsPerVariant": 24,
+    "baselinePassed": 24,
+    "stampOnlyRed": 24,
+    "addedReadOnlyPassed": 24,
+    "compoundTransientRed": 24,
+    "compoundFinalOriginalCorrectRawExecutions": 63,
+    "compoundRawExecutions": 63,
+    "compoundFirstLaw": "a coherent newer metadata effect survives older original delivery",
+    "compoundCheckpoint": "receiving row-read entry 0",
+    "productionRestored": true,
+    "limits": "Selected constructed units only; added-read-only branch not reached for original M; native-only at this checkpoint"
+  },
+  "reviews": [
+    {
+      "reviewer": "guarded_cancellation_driver_review",
+      "scope": "Exact r4 source and complete native primary execution",
+      "verdict": "No remaining supported finding within reviewed scope; production REDs remain."
+    },
+    {
+      "reviewer": "guarded_cancellation_model_review",
+      "scope": "Exact r4 source, checker controls, native result and integrity audit",
+      "verdict": "No remaining supported finding within reviewed scope; production REDs remain."
+    },
+    {
+      "reviewer": "cr_metadata_plan",
+      "scope": "Native four-variant actual-read watermark experiment",
+      "verdict": "Intended transient comparison rejects compound mutation; ablation and host limits retained."
+    }
+  ],
+  "artifacts": {
+    "named-premise-new-r2.json": "5449bfc3017bff903943c0c5c1d6fd8bb23e4509b16931b693571e09542e57f1",
+    "named-premise-old-validator-r2.json": "701b0f511da5b1e3dda3aa20017c63437c1907868b421050761c0491d32dad7c",
+    "named-restored-r2.json": "c3e9948a2df9c13d9391ac7d513c3b5944156006ef123542c8a237fb6dfe40ff",
+    "named-primary-full-r4.json": "250420b78db2c3cf0b941bd83fc1367b8c9c2fba37e8e320e2c0f83aaae1eb81",
+    "named-primary-full-r4.log": "f1ad747f1748e2e8dbe0aef350858d7240536e61e8075bec3ec72ee2b43233a2",
+    "named-premise-new-r4.json": "f9bf2dbe77e00267366555d73fde43a3471711d575b76add5ec2dc9f60f0cf3e",
+    "named-premise-new-r4.log": "4719c40adca8b828429d1f756002d76fcf49ce4623e400cf8cc5c61cbe650256",
+    "named-raw-binding-before-r2.json": "9357336711d920595cd0d5eec8e1201a326bf8d3da0c47afa6bc5282a773ec1a",
+    "named-capture-before-r2.json": "3552940eccc7de7143c77b2204213df38d3d103832623d68a83d59494fa30659",
+    "named-sources-r4.json": "03e793198f4ca68b137a2892ed14e88103895d079d9da433ef0592d6d5941509",
+    "named-capture-after-r4.json": "11fd0010ef2da9ae1bac692d274c97b9f7e1b00e9e412bc2eb19928e9e5e8809",
+    "named-capture-after-r4.log": "c68952c353b58aa5eb5fa8808f8c104318313bb421b445275c39f1015d504e3e",
+    "final-integrity-r13-named-r4.json": "bc4ef8f35cecc3b7c059a4311869271c69c6ddab5945e89bea1de8ddabed5a03",
+    "coherent-mutants-r1-manifest.json": "1c9dc806d4d9a259d4cd2f9c3d2caf4b73cbc4ed1ddcf1dbc1b54fedd8f7bf09",
+    "coherent-baseline-r1.json": "b6c02248f88f3b248cde0beea3e7cfe3060bf832e4e1adbfc36c0f48144f7eb5",
+    "coherent-stamp-only-r1.json": "984febb9e4119de1fb7977ae97f6bb1bf3980271bbba278f00b5df22172c94a9",
+    "coherent-repair-only-r1.json": "97f5251b1d361374cbdf69c48c7e1705ead2c9a0468972822ca5337ba26475a6",
+    "coherent-stamp-plus-read-r1.json": "5e44865998565be7d6f4ad614687d0c8e6787558c4bfd6e9a8dc918285b5decb",
+    "coherent-stamp-plus-read-r1-audit.json": "edb561d56aaccaa2b044b2d2e660c8fe5cd63ac19d2c3f2d31df3d8b46380843",
+    "coherent-stamp-plus-read-r1.log": "0d21f1898bff88bacf6746819a97c9754028db8cb7d1ac303d0c40db7274e0f5",
+    "coherent-stamp-plus-read-r1.patch": "3dc7fcb41e00a8f669ee33b0083f3927c48c948918add1896a61d4953f94d68c"
+  },
+  "pending": [
+    "Native exact-path replay audit",
+    "Actual named-detail OPFS and Electron campaigns",
+    "Actual coherent-read OPFS mutant experiment",
+    "Late-journal primary grammar/reach/checker controls",
+    "Schema-aware actual factory receiving",
+    "Production repair and changed-function gap closure"
+  ],
+  "laterCompletedEvidence": {
+    "lateJournalR5": {
+      "sources": {
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-coherent-late-journal-oracle.ts": "97fa3515a98fc53e8fb246d27b7998cd638a2f9ba4ec8b294deafe1ae0cc12c4",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-coherent-late-journal-campaign-oracle.ts": "6885877a7439f8763a2a5c7cfba55c2ba42d94a7e2f36a24e751b6f0b20ee79e",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-delayed-notice-oracle.ts": "f7a445463ba4379cbd6b878a1e83929a4a4e4702aa4a3b98b9b1774ca3eeb3f1",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-delayed-notice-oracle.test.ts": "89963ce8ccee95fccf66cb97bc1166ad3fddd99a254dcf9c4afe9ddc8cce7be3",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-session-receiving-driver.ts": "8b7d2df2578588aa85a12a0687274d6b8e927602be37bba7f811d3777ec1c9ab",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-session.opfs.ts": "7b9ef894e8198f9c85f24ff974eb377664c5ad4941d3fa0d35a13c23628836d8",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-session-oracle.browser.test.ts": "a7110a314b819b10726d8325f81514ac55f5edb6078058dfb0a72a6748dd28d3",
+        "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-session/main.ts": "d14fead954f485fb582e7d4b36b225100920a46ed6a2e24f2b67afd7c61f2a35",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-session-oracle.electron.e2e.test.ts": "317971b6add5dcb7362c6ad864c22b60e7f1246e0b008a972a7584c12aea5d05",
+        "packages/db/tests/oracle-config.ts": "2eaef253b3ecaacc8b0b05f3787963131abe49e4f797ef6ee2bcb9d832735129",
+        "packages/db/tests/oracle-replay-manifest.ts": "90d5911ada770e6f295be588e090c9919e22438eca27b3f85c56229bd921f055",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-late-journal-recording.test.ts": "57bce5f28932dbadfeae35bd84faf96537091e20aa65adb6e3982c91f9524bea"
+      },
+      "nativeFullPass": 185,
+      "opfsNormalPass": 26,
+      "electronNormalPass": 26,
+      "rawHistories": 726,
+      "ordinaryRecorderControls": 3,
+      "reportSha256": "22f0d5146127b796b5bda9966def191b6aed4236f9aa9e76a2ea029586b12986"
+    },
+    "schemaElectronR16R17": {
+      "r16Sources": {
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-oracle.ts": "0d78f3d02231c1ae3b14249a1388093fd4bf830c8b0c47a0107203b05dcbbba4",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-campaign-oracle.ts": "6148a638d2ba4442b868968b6577d4b8b7e3f6ada5c6cd377f575ec713a2707c",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-driver.ts": "4082723d7165257b28ad6daea144214964eb29212497fe3da896d5299c86ffd5",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-oracle.test.ts": "ce84ecc0785bd29530168fed034235a80aec7ae9f48093661028dc0d37116c51",
+        "packages/browser-db-sqlite-persistence/tests/sync-metadata-schema-factory-native-driver.ts": "e9aa3bbd958d276b01a0696cd9ca0b33775b20eb2247401d92fe10dc98621d34",
+        "packages/db/tests/oracle-config.ts": "2eaef253b3ecaacc8b0b05f3787963131abe49e4f797ef6ee2bcb9d832735129",
+        "packages/db/tests/oracle-replay-manifest.ts": "90d5911ada770e6f295be588e090c9919e22438eca27b3f85c56229bd921f055",
+        "packages/db-sqlite-persistence-core/vite.config.ts": "27d636819d9669ac5cd94b3ff8e154cbc9cb89dd30655123b1f3d2cc3d42f239",
+        "packages/db-sqlite-persistence-core/package.json": "614c5036fef56a3eccfa4a51851dd24bdf13e111237c820cfcbd3700bf5b8655",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory.opfs.ts": "1d6a2bbea321a37892150108ec37cad1d436f6c684c0cfe74a37ee5ac3fc55f6",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory.opfs.html": "cb5d8b03a9e0be335c5477d6193ff183e6c7291071c72406ac19fe585d86c9f6",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory-oracle.browser.test.ts": "d7f5599ead5eadb48a9722965f775cc9ab5628ca7b7350956f423472f9655dd0",
+        "packages/browser-db-sqlite-persistence/vitest.adapter-oracles.config.ts": "d1b719d33867a2d714ae439ba849bac97d3531d89eac4c3d4847b67b1ada2a48",
+        "packages/electron-db-sqlite-persistence/tests/e2e/better-sqlite-surface.ts": "ea1a3d437ade731a039156b494c36e68222bccd41a485878b891d5c47e71c5af",
+        "packages/electron-db-sqlite-persistence/tests/e2e/reload-class/main.ts": "4b825ee7679fd0342df27b35aa6a6e5be069af9488d4b9560f220b263a6dc5eb",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-electron-fixture.ts": "a98ec061e51f7540e13bc1efd304b4b19d959528008eb0875eedb832a0a8aefe",
+        "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-schema-factory/main.ts": "41be24d8fa39533b89456a067db734c20d574d7db1273b19384673fc7f4f3d1b",
+        "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-schema-factory/renderer.ts": "f52ead2805e33a39399d1e88bc8fac608993561635cd3dd848a63b166e52b2e7",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-oracle.electron.e2e.test.ts": "8b3aaeb03bae16c98262f73ffa96cab5ef3d955afe7f28e7a1af07001e80ff83",
+        "packages/electron-db-sqlite-persistence/tsconfig.json": "5b253aa52cfce8aecdd427dcdf0f2a9bc139897a83ba3f25519473a54a113451",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-transport.electron.e2e.test.ts": "47828a7fe9224e459827552fa17b69506f2ec041941dc93a2fe86cd18333468c",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-electron-driver.ts": "dae391357fb194e902a01a6a88a1097d3ff2fc9c4df16d35709f3e0743146ec2"
+      },
+      "r17Sources": {
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-oracle.ts": "0d78f3d02231c1ae3b14249a1388093fd4bf830c8b0c47a0107203b05dcbbba4",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-campaign-oracle.ts": "6148a638d2ba4442b868968b6577d4b8b7e3f6ada5c6cd377f575ec713a2707c",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-driver.ts": "4082723d7165257b28ad6daea144214964eb29212497fe3da896d5299c86ffd5",
+        "packages/db-sqlite-persistence-core/tests/sync-metadata-schema-factory-oracle.test.ts": "ce84ecc0785bd29530168fed034235a80aec7ae9f48093661028dc0d37116c51",
+        "packages/browser-db-sqlite-persistence/tests/sync-metadata-schema-factory-native-driver.ts": "e9aa3bbd958d276b01a0696cd9ca0b33775b20eb2247401d92fe10dc98621d34",
+        "packages/db/tests/oracle-config.ts": "2eaef253b3ecaacc8b0b05f3787963131abe49e4f797ef6ee2bcb9d832735129",
+        "packages/db/tests/oracle-replay-manifest.ts": "90d5911ada770e6f295be588e090c9919e22438eca27b3f85c56229bd921f055",
+        "packages/db-sqlite-persistence-core/vite.config.ts": "27d636819d9669ac5cd94b3ff8e154cbc9cb89dd30655123b1f3d2cc3d42f239",
+        "packages/db-sqlite-persistence-core/package.json": "614c5036fef56a3eccfa4a51851dd24bdf13e111237c820cfcbd3700bf5b8655",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory.opfs.ts": "1d6a2bbea321a37892150108ec37cad1d436f6c684c0cfe74a37ee5ac3fc55f6",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory.opfs.html": "cb5d8b03a9e0be335c5477d6193ff183e6c7291071c72406ac19fe585d86c9f6",
+        "packages/browser-db-sqlite-persistence/e2e/sync-metadata-schema-factory-oracle.browser.test.ts": "d7f5599ead5eadb48a9722965f775cc9ab5628ca7b7350956f423472f9655dd0",
+        "packages/browser-db-sqlite-persistence/vitest.adapter-oracles.config.ts": "d1b719d33867a2d714ae439ba849bac97d3531d89eac4c3d4847b67b1ada2a48",
+        "packages/electron-db-sqlite-persistence/tests/e2e/better-sqlite-surface.ts": "ea1a3d437ade731a039156b494c36e68222bccd41a485878b891d5c47e71c5af",
+        "packages/electron-db-sqlite-persistence/tests/e2e/reload-class/main.ts": "4b825ee7679fd0342df27b35aa6a6e5be069af9488d4b9560f220b263a6dc5eb",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-electron-fixture.ts": "a98ec061e51f7540e13bc1efd304b4b19d959528008eb0875eedb832a0a8aefe",
+        "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-schema-factory/main.ts": "41be24d8fa39533b89456a067db734c20d574d7db1273b19384673fc7f4f3d1b",
+        "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-schema-factory/renderer.ts": "f52ead2805e33a39399d1e88bc8fac608993561635cd3dd848a63b166e52b2e7",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-oracle.electron.e2e.test.ts": "8b3aaeb03bae16c98262f73ffa96cab5ef3d955afe7f28e7a1af07001e80ff83",
+        "packages/electron-db-sqlite-persistence/tsconfig.json": "5b253aa52cfce8aecdd427dcdf0f2a9bc139897a83ba3f25519473a54a113451",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-transport.electron.e2e.test.ts": "31ccb7597be40465b53c9feeef84194dc24c6198b385ed15ddd637862303254b",
+        "packages/electron-db-sqlite-persistence/tests/sync-metadata-schema-factory-electron-driver.ts": "dae391357fb194e902a01a6a88a1097d3ff2fc9c4df16d35709f3e0743146ec2"
+      },
+      "fullR16": {
+        "selected": 235,
+        "passed": 145,
+        "failed": 90,
+        "productRed": 14,
+        "baselineBlockedCalibrations": 76,
+        "calibrationKills": 112,
+        "repeatabilityPass": 17
+      },
+      "actualR17RecorderControls": 4,
+      "auditSha256": "2275540a34468b28a0e0d611a2b3c4291bd3b1ddc7df24f2a0a3a6177200a1f1"
+    }
+  }
+}

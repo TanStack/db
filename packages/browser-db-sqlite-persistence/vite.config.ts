@@ -14,6 +14,7 @@ const adapterBrowserTests = [
   `tests/native-browser-context-oracle.test.ts`,
   `tests/query-rejected-write-cutoff-browser-fidelity.test.ts`,
   `tests/persisted-baseline-lifecycle-oracle.test.ts`,
+  `tests/follower-rotation-opfs-oracle.test.ts`,
 ]
 
 function packageWaSqliteWasm(): Plugin {
@@ -110,6 +111,9 @@ const config = defineConfig({
       enabled: true,
       include: [`tests/**/*.test.ts`, `tests/**/*.test-d.ts`],
       exclude: [
+        `tests/electric-source-delivery-sdk-oracle.test.ts`,
+        `tests/electric-resume-authority-sdk-oracle.test.ts`,
+        `tests/follower-rotation-node-oracle.test.ts`,
         ...adapterBrowserTests,
         `**/node_modules/**`,
         `tests/persisted-options-oracle.test.ts`,

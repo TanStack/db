@@ -5,8 +5,8 @@ import { fc } from '@fast-check/vitest'
  * A logical demand owns at most one current physical acquisition. Acquisition
  * work may outlive that demand after abort, release, restart, or cleanup. The
  * subscription must therefore track logical owners and acquisition attempts as
- * separate nodes. A sync run groups attempts that can publish one private
- * replacement. A replay generation orders replacements in that sync run.
+ * separate nodes. A sync run groups attempts whose completion can authorize
+ * a complete result. A replay generation orders those outcomes in that run.
  *
  * Commands form the history grammar. The model's `request` command combines a
  * new logical owner with any acquisition attempt it starts. Its `release`
@@ -15,16 +15,15 @@ import { fc } from '@fast-check/vitest'
  * retire the owner. An abort ends the load (maintainer decision): from that
  * moment the attempt holds no readiness, no replay waits for it, and a later
  * settlement reports nothing. A replay that replaces an attempt aborts it
- * too. `settle` changes an acquisition attempt. `truncate` starts a private
- * replacement. `cleanup` ends the current sync run; `restart` starts a new
+ * too. `settle` changes an acquisition attempt. `truncate` starts replay. `cleanup` ends the current sync run; `restart` starts a new
  * sync run. `unsubscribe` ends this subscription, retires its logical subset
  * owners, and releases their acquisition leases. It does not end the
  * Collection's sync run. The reducer is a pure reference machine: it never
  * calls an adapter and never reads production state.
  *
  * The model is intentionally one graph rather than one model per assertion.
- * Ownership decides which attempts are live; attempts decide readiness and
- * replacement authority; authority decides publication. Splitting those laws
+ * Ownership decides which attempts are live. Attempts decide readiness and
+ * complete-result authority. Raw snapshots follow applied writes. Splitting those laws
  * would hide the cross-boundary histories this oracle exists to test. Row
  * contents remain outside this grammar and have their own publication model.
  *
@@ -388,8 +387,7 @@ function setStatus(model: LifecycleModel, queuedReplay = false): void {
   }
 }
 
-// Settled failure is not an authoritative replacement. Keep subsequent reads
-// private until the failed owner retires or a new replay succeeds. A held
+// A failed replay cannot authorize its consumer's complete result. A held
 // replacement whose own acquisition did not fail covers the owners it
 // replaces, so their failure does not fail the replay; a replacement whose
 // attempt an abort ended before it settled loaded nothing, so it covers
@@ -587,10 +585,10 @@ function admitRequest(
   model.results.push(result)
   model.trace.push({ type: `result`, ...result })
   setStatus(model)
-  if (!model.publicationBarrierOpen) {
-    model.publications++
-    model.trace.push({ type: `publication` })
-  }
+  // A raw snapshot reads applied source state during replay as well. Its
+  // callback and the complete-result verdict are independent observations.
+  model.publications++
+  model.trace.push({ type: `publication` })
   return { ownerId: owner.id, requestResult: true }
 }
 
@@ -957,7 +955,7 @@ const lifecycleTable: ReadonlyArray<LifecycleRow> = [
       startReplay(model, facts)
       return {}
     },
-    authority: `ARCHITECTURE normative law 9 (a truncate replacement stays private until all work started by its active replay demands settles); header: "A replay that replaces an attempt aborts it too".`,
+    authority: `ARCHITECTURE normative law 9 (a consumer withholds complete-result publication until its active replay work settles); header: "A replay that replaces an attempt aborts it too".`,
   }),
   defineNoopRow({
     id: `truncate-noop`,
@@ -1028,7 +1026,7 @@ const lifecycleTable: ReadonlyArray<LifecycleRow> = [
       setStatus(model)
       return {}
     },
-    authority: `Header: "restart starts a new sync run". ARCHITECTURE law 9: a replay stays private until its work settles, so the barrier opens for the owners that are not aborted. Flagged inferences: the publication is emitted before the replay loads, and an aborted owner starts no new attempt ("an abort ends the load").`,
+    authority: `Header: "restart starts a new sync run". The raw Collection decision separates snapshot callbacks from replay completion. Flagged inferences: the publication is emitted before the replay loads, and an aborted owner starts no new attempt ("an abort ends the load").`,
   }),
   defineNoopRow({
     id: `restart-noop`,
@@ -1410,7 +1408,7 @@ export const demandChangeLifecycleHistoryArbitrary: fc.Arbitrary<
  * fails `a`, and one change retires `c`, whose replay load is still pending,
  * and then `b`. Judged after `c` alone, `b` still covers `a` and the replay
  * would publish; judged after the whole change, `a` is held and failed, so
- * the replay fails and a later snapshot stays private.
+ * the replay fails. A later raw snapshot still follows source rows.
  */
 export const changeRetiresReplacementHistory: ReadonlyArray<LifecycleCommand> =
   [

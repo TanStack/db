@@ -25,7 +25,9 @@
  * for rows 1 and 2, `metadata.collection.get` for each collection key,
  * `metadata.collection.list()` and `list('gc:')` sorted by key, and
  * `collection.base` for rows 1 and 2. A final checkpoint follows release of
- * any hold, cancellation of any open transaction, and every receipt.
+ * any hold, cancellation of any open transaction, and every receipt. After
+ * cleanup, the core histories also read the ended sync run's source view and
+ * write through it once (see `staleRunMismatch`).
  */
 import { afterEach, beforeEach, describe, expect } from 'vitest'
 import { DbClient, collectionOptions } from '../src/client.js'
@@ -40,6 +42,9 @@ import {
 } from './oracle-assertion-adapter.js'
 import {
   absentMarker,
+  compareSource,
+  constructRegime,
+  createSessionModel,
   describeMismatch,
   flatGrammar,
   historyRegimes,
@@ -58,10 +63,12 @@ import {
 import { witnesses } from './sync-metadata-session-witness-grammar-oracle.js'
 import type { Verdict } from './oracle-property.js'
 import type {
+  ConstructedRegime,
   ReceiptState,
   SessionAction,
   SessionDriver,
   SessionGrammar,
+  SessionMismatch,
 } from './sync-metadata-session-oracle.js'
 import type { SyncConfig } from '../src/types.js'
 
@@ -249,17 +256,70 @@ function sortedEntries(
     .sort(([a], [b]) => a.localeCompare(b))
 }
 
+/**
+ * The stale sync run. Cleanup ends the sync run and invalidates the callbacks
+ * it installed (glossary, "sync run"), so the boundary row of the coverage
+ * map's sync metadata session section owes: a sync run that cleanup ended
+ * reads nothing and ignores writes. The model of an ended run is a fresh
+ * session with no writes, so its source reads are the empty observation.
+ *
+ * Every history ends with cleanup, so the driver checks the ended run after
+ * each one: its source reads, then one write of each kind, then the reads
+ * again. A current run with no open transaction throws on a metadata write
+ * (the companion boundary), so a stale write that reached its run would
+ * throw or read back here.
+ */
+const staleRunState = `stale sync run after cleanup`
+
+function staleRunMismatch(
+  grammar: SessionGrammar,
+  step: number,
+  driver: SessionDriver,
+): SessionMismatch | undefined {
+  const ended = createSessionModel({ ...grammar, cached: false }).observe()
+  const reads = (law: string) => {
+    const mismatch = compareSource(step, `settle`, ended, driver.observe())
+    return mismatch && { ...mismatch, law: `${law}: ${mismatch.law}` }
+  }
+  const before = reads(`a sync run that cleanup ended reads nothing`)
+  if (before) return before
+  try {
+    driver.rowSet(1, { stale: step })
+    driver.rowDelete(2)
+    driver.collectionSet(sessionCollectionKeys[0], { stale: step })
+    driver.collectionDelete(sessionCollectionKeys[1])
+  } catch (error) {
+    return {
+      step,
+      action: `settle`,
+      law: `a sync run that cleanup ended ignores metadata writes`,
+      expected: `each write returns`,
+      actual:
+        error instanceof Error ? `${error.name}: ${error.message}` : error,
+    }
+  }
+  return reads(`a sync run that cleanup ended ignores metadata writes`)
+}
+
 async function assertSessionHistory(
   grammar: SessionGrammar,
   history: ReadonlyArray<SessionAction>,
+  createDriver: (
+    fullRows?: boolean,
+  ) => Promise<SessionDriver> = createCoreDriver,
+  observe?: (checkpoint: string, value: unknown) => void,
 ): Promise<void> {
-  const { mismatch } = await runSessionHistory(grammar, history, () =>
-    createCoreDriver(grammar.fullRows),
-  )
-  if (mismatch)
+  let driver: SessionDriver | undefined
+  const { mismatch } = await runSessionHistory(grammar, history, async () => {
+    driver = await createDriver(grammar.fullRows)
+    return driver
+  })
+  const stale = mismatch ?? staleRunMismatch(grammar, history.length, driver!)
+  if (mismatch === undefined) observe?.(`reach`, staleRunState)
+  if (stale)
     rejectAt(
       `sync metadata session comparison`,
-      new Error(describeMismatch(history, mismatch)),
+      new Error(describeMismatch(history, stale)),
     )
 }
 
@@ -347,6 +407,8 @@ const declaredReach: Record<string, Array<[string, number]>> = {
     [`open transaction over a held transaction`, common],
     [`truncate during a hold`, common],
     [`duplicate source insert`, rare],
+    // Decision 23: the sync API rejects row metadata for a missing row.
+    [`row metadata for a missing row`, common],
   ],
   nested: [
     [`nested commit`, common],
@@ -381,7 +443,31 @@ const declaredReach: Record<string, Array<[string, number]>> = {
     [`transaction invalidated`, common],
     [`commit of an invalid transaction`, common],
     [`write to an invalid transaction`, rare],
+    // Decision 23: an inner delete that commits first puts the enclosing
+    // transaction's legal metadata write on the missing row.
+    [`metadata write lands on a missing row`, rare],
+    // A dropped write stays dropped when the row is recreated.
+    [`recreation after a dropped metadata write`, rare],
   ],
+}
+
+/**
+ * States a grammar's campaign enters by construction rather than by its
+ * measured minimum. In the nested grammar, decision 23 drops a metadata write
+ * that applies after its row's delete, and the row's recreation must not
+ * revive it, whether the write shared the recreating transaction or
+ * committed beneath it. An accepted inner set can also apply before the
+ * enclosing transaction creates its row. Random histories rarely reach
+ * these shapes.
+ */
+const constructedReach: Partial<Record<string, Array<ConstructedRegime>>> = {
+  nested: [
+    `recreation after a dropped metadata write`,
+    `recreation after a dropped committed metadata write`,
+    `an accepted set lands before its row`,
+  ],
+  'nested-conflicts': [`an accepted set lands before its row`],
+  'nested-seeds': [`an accepted set lands before its row`],
 }
 
 describe(`sync metadata session oracle`, () => {
@@ -396,7 +482,10 @@ describe(`sync metadata session oracle`, () => {
       limits: `The named witnesses in sync-metadata-session-witness-grammar-oracle.ts, each in its own grammar, with the core hold and DbClient hydration boundary.`,
     },
     owns: [`src/client.ts`, `src/collection/sync.ts`],
-    histories: Object.keys(witnesses) as Array<keyof typeof witnesses>,
+    histories: {
+      enumerated: Object.keys(witnesses) as Array<keyof typeof witnesses>,
+      states: [staleRunState],
+    },
     label: (name) => `keeps the session law on witness ${name}`,
     resolve: (name) => ({ name, ...witnesses[name] }),
     model: recordedAssertionJudgment,
@@ -405,9 +494,48 @@ describe(`sync metadata session oracle`, () => {
         `sync-metadata-session.witnesses`,
         plan,
         observe,
-        () => assertSessionHistory(plan.grammar, plan.history),
+        () =>
+          assertSessionHistory(
+            plan.grammar,
+            plan.history,
+            createCoreDriver,
+            observe,
+          ),
       ),
     check: forwardAssertionJudgment,
+    calibrations: [
+      {
+        // A cleanup that leaves the sync run current: the run still reads
+        // its accepted metadata, and a write with no open transaction throws.
+        name: `cleanup leaves the sync run current`,
+        law: `sync-metadata-session.witnesses`,
+        difference: `a sync run that cleanup ended`,
+        history: { enumerated: `keeps the session law on witness heldCursor` },
+        driver: async (plan, observe) => {
+          const drivers: Array<SessionDriver> = []
+          try {
+            await recordAssertionJudgment(
+              `sync-metadata-session.witnesses`,
+              plan,
+              observe,
+              () =>
+                assertSessionHistory(
+                  plan.grammar,
+                  plan.history,
+                  async (fullRows?: boolean) => {
+                    const driver = await createCoreDriver(fullRows)
+                    drivers.push(driver)
+                    return { ...driver, cleanup: () => Promise.resolve() }
+                  },
+                  observe,
+                ),
+            )
+          } finally {
+            await Promise.all(drivers.map((driver) => driver.cleanup()))
+          }
+        },
+      },
+    ],
   })
 })
 
@@ -521,16 +649,28 @@ describe(`sync metadata session campaigns`, () => {
       const states = declaredReach[grammar.name]!
       let counts = new Map<string, number>()
       let fixedCampaign = false
+      const constructedStates = constructedReach[grammar.name] ?? []
       const histories = {
         arbitrary: sessionHistoryArbitrary(grammar),
         runs: 100,
         fixedSeeds: [seed],
         measured: states.map(([state]) => state),
+        states: constructedStates,
+        constructed: constructedStates.map((state) => ({
+          name: state,
+          enters: [state],
+          build: (generated: Array<SessionAction>) =>
+            constructRegime(grammar, state, generated),
+        })),
       }
       // Native registration reads the budget when the campaign executes. Keep
       // the original fixed150/450 exceptions and the random100 budget.
       beforeEach(({ task }) => {
-        fixedCampaign = task.name.startsWith(`fixed seed `)
+        // Measured minimums judge the generated fixed campaign; a construction
+        // reaches its own state by construction.
+        fixedCampaign =
+          task.name.startsWith(`fixed seed `) &&
+          task.name.endsWith(`: generated`)
         histories.runs = fixedCampaign && `runs` in entry ? entry.runs : 100
         counts = new Map(states.map(([state]) => [state, 0]))
       })
@@ -564,9 +704,15 @@ describe(`sync metadata session campaigns`, () => {
                 observe(`reach`, state)
                 if (fixedCampaign) counts.set(state, counts.get(state)! + 1)
               }
+            for (const state of constructedStates)
+              if (regimes.has(state)) observe(`reach`, state)
             await assertSessionHistory(grammar, history)
           }),
         check: forwardAssertionJudgment,
+        reached: (_plan, trace) =>
+          trace.flatMap(({ checkpoint, value }) =>
+            checkpoint === `reach` ? [value as string] : [],
+          ),
         timeout: 120_000,
       })
     })

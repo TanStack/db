@@ -889,9 +889,24 @@ describe(`a snapshot shows the current health tree`, () => {
  * observer modes cross distinct cache paths. Empty and nonempty rows test lazy
  * Map materialization. The capture-path driver below adds query shapes and
  * hydration handoff; this lane claims no provider or framework scheduling.
+ *
+ * A `truncate` is a raw source transaction that deletes every row. The
+ * maintainer decision in
+ * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
+ * gives raw Collection consumers each applied transaction, so a truncate is a
+ * value change the moment it commits: the model clears its map, and a
+ * snapshot that held rows is replaced by one with none, with a new layout.
+ * A truncate of an empty source changes no public fact and is a no-op. The
+ * `on-demand` source makes the truncate start a refetch: a granular attached
+ * observer requests a subset, and the truncate re-requests it. That loadSubset
+ * never settles, so the driver reads again after the refetch has started. The
+ * plausible wrong design waits for the refetch before it shows the truncate;
+ * it keeps the old rows at that read. Status stays ready, because a pending
+ * subset request is not a Collection status.
  */
 const containerHistory = fc.record({
   mode: fc.constantFrom(`granular` as const, `wholesale` as const),
+  syncMode: fc.constantFrom(`eager` as const, `on-demand` as const),
   attached: fc.boolean(),
   count: fc.integer({ min: 0, max: 3 }),
   dataFirst: fc.boolean(),
@@ -902,6 +917,7 @@ const containerHistory = fc.record({
       `ready`,
       `write`,
       `refresh`,
+      `truncate`,
       `subscribe`,
       `unsubscribe`,
     ),
@@ -928,10 +944,20 @@ type ContainerReach =
   | `noop-granular`
   | `noop-wholesale`
   | `equal-revision-reenrichment`
+  | `on-demand`
+  | `truncate-rows`
+  | `truncate-empty`
+  | `truncate-during-refetch`
 
+/**
+ * `staleTruncate` is the calibration's wrong observation: at the read after a
+ * truncate's refetch has started, it hands the comparison the snapshot from
+ * before the truncate, as an observer that waits for the refetch would show.
+ */
 async function checkContainerHistory(
   scenario: ContainerHistory,
   reach: SnapshotReach<ContainerReach>,
+  staleTruncate = false,
 ): Promise<void> {
   const model = new Map<string, number>(
     Array.from(
@@ -940,10 +966,13 @@ async function checkContainerHistory(
     ),
   )
   let controls: Parameters<SyncConfig<Row, string>[`sync`]>[0] | undefined
+  // Each subset request stays pending, so a refetch is unsettled at every read.
+  let subsetRequests = 0
   const source = createCollection<Row, string>({
     getKey: (row) => row.id,
     gcTime: 0,
     startSync: true,
+    syncMode: scenario.syncMode,
     sync: {
       sync: (params) => {
         controls = params
@@ -951,6 +980,12 @@ async function checkContainerHistory(
         for (const row of modelRows(model))
           params.write({ type: `insert`, value: row })
         params.commit()
+        return {
+          loadSubset: () => {
+            subsetRequests++
+            return new Promise<void>(() => {})
+          },
+        }
       },
     },
   })
@@ -963,6 +998,7 @@ async function checkContainerHistory(
   const retained: Array<Captured> = []
   reach.reach(scenario.attached ? `attached` : `detached`)
   reach.reach(scenario.mode)
+  if (scenario.syncMode === `on-demand`) reach.reach(`on-demand`)
   if (model.size === 0) reach.reach(`empty`)
   let failure: { error: unknown } | undefined
   try {
@@ -980,8 +1016,19 @@ async function checkContainerHistory(
     ].entries()) {
       const input = controls!
       const hadRow = model.has(`a`)
+      const hadRows = model.size > 0
+      const requestsBefore = subsetRequests
       const wasAttached = stop !== undefined
-      if (step === `write`) {
+      // A truncate that removes rows is a value change; on an empty source it
+      // changes nothing that a snapshot shows.
+      const valueChange = step === `write` || (step === `truncate` && hadRows)
+      if (step === `truncate`) {
+        input.begin()
+        input.truncate()
+        input.commit()
+        model.clear()
+        reach.reach(hadRows ? `truncate-rows` : `truncate-empty`)
+      } else if (step === `write`) {
         const version = (model.get(`a`) ?? -1) + 1
         input.begin()
         input.write({
@@ -1052,7 +1099,7 @@ async function checkContainerHistory(
         ).toEqual(failures),
       )
       reach.reach(stop ? `attached` : `detached`)
-      if (step === `write`) {
+      if (valueChange) {
         oracleAssertion(`checkContainerHistory:858`, () =>
           expect(read.data, `value writes replace data`).not.toBe(
             beforeRead.data,
@@ -1063,7 +1110,8 @@ async function checkContainerHistory(
             beforeRead.state,
           ),
         )
-        if (beforeRead.state?.has(`a`)) reach.reach(`value-only`)
+        if (step === `write` && beforeRead.state?.has(`a`))
+          reach.reach(`value-only`)
       } else {
         oracleAssertion(`checkContainerHistory:864`, () =>
           expect(read.data, `metadata keeps data`).toBe(beforeRead.data),
@@ -1089,7 +1137,10 @@ async function checkContainerHistory(
           reach.reach(`noop-${scenario.mode}`)
         }
       }
-      if (step !== `write` || hadRow)
+      // A new key, or a truncate that removes keys, changes membership.
+      const membershipChange =
+        (step === `write` && !hadRow) || (step === `truncate` && hadRows)
+      if (!membershipChange)
         oracleAssertion(`checkContainerHistory:881`, () =>
           expect(after.layoutRevision, `unchanged ordered keys`).toBe(
             before.layoutRevision,
@@ -1099,7 +1150,7 @@ async function checkContainerHistory(
         oracleAssertion(`checkContainerHistory:885`, () =>
           expect(
             after.layoutRevision,
-            `new key changes layout`,
+            `changed keys change layout`,
           ).toBeGreaterThan(before.layoutRevision),
         )
       if (model.size > 0 && !wasAttached && stop) {
@@ -1110,8 +1161,33 @@ async function checkContainerHistory(
       if (model.size > 0 && wasAttached && !stop)
         reach.reach(`detach-${scenario.mode}`)
       retained.push({ snapshot: after, rows: modelRows(model) })
-      before = after
-      beforeRead = read
+      let settled = after
+      let settledRead = read
+      if (step === `truncate`) {
+        // Let the truncate's refetch start. It never settles, so this read
+        // still owes the truncate's empty rows, not the rows before it.
+        for (let turn = 0; turn < 3; turn++) await Promise.resolve()
+        const refetching = subsetRequests > requestsBefore
+        if (hadRows && refetching) reach.reach(`truncate-during-refetch`)
+        settled =
+          staleTruncate && hadRows && refetching
+            ? before
+            : observer.getSnapshot()
+        settledRead = checkRead(
+          `ordered`,
+          { snapshot: settled, rows: modelRows(model) },
+          scenario.dataFirst,
+          `step ${index} after its refetch started`,
+        )
+        oracleAssertion(`checkContainerHistory:refetch-status`, () =>
+          expect(settled.status, `step ${index}: status during refetch`).toBe(
+            `ready`,
+          ),
+        )
+        retained.push({ snapshot: settled, rows: modelRows(model) })
+      }
+      before = settled
+      beforeRead = settledRead
     }
     for (const [index, captured] of retained.entries())
       checkRead(`ordered`, captured, !scenario.dataFirst, `retained ${index}`)
@@ -1141,6 +1217,7 @@ describe(`metadata snapshots share immutable row containers`, () => {
         [
           {
             mode,
+            syncMode: `eager`,
             attached,
             count,
             dataFirst: count % 2 === 0,
@@ -1161,6 +1238,7 @@ describe(`metadata snapshots share immutable row containers`, () => {
         [
           {
             mode,
+            syncMode: `eager`,
             attached,
             count,
             dataFirst: count % 2 === 0,
@@ -1188,13 +1266,21 @@ describe(`metadata snapshots share immutable row containers`, () => {
     `noop-granular`,
     `noop-wholesale`,
     `equal-revision-reenrichment`,
+    `on-demand`,
+    `truncate-rows`,
+    `truncate-empty`,
+    `truncate-during-refetch`,
   ]
+  // A granular attached observer of an on-demand source holds rows, then a
+  // truncate removes them while the refetch it starts stays pending. A write
+  // and a second truncate repeat the case; the third truncate finds no rows.
+  const truncateDuringRefetch = `truncate while its refetch is pending`
   oracleProperty<ContainerHistory, Verdict>({
     id: `live-query-observer.row-container-sharing`,
     law: {
       statement: `Metadata-only changes retain row containers; value changes replace them, and a no-op retains the whole snapshot.`,
       authority: `Maintainer decision 2026-11-01 and the independent key/version model above.`,
-      limits: `Direct controlled Collection, both observer modes and attachment cuts, zero to three initial rows; query shapes and hydration belong to the next driver.`,
+      limits: `Direct controlled Collection, eager or on-demand with subset requests that never settle, both observer modes and attachment cuts, zero to three initial rows, and raw truncates; settled refetches, query shapes and hydration belong to other drivers.`,
     },
     owns: [`src/live-query-observer.ts`],
     histories: {
@@ -1247,6 +1333,31 @@ describe(`metadata snapshots share immutable row containers`, () => {
           enters: [`empty`],
           build: (generated) => ({ ...generated, count: 0 }),
         },
+        {
+          name: truncateDuringRefetch,
+          enters: [
+            `granular`,
+            `attached`,
+            `on-demand`,
+            `truncate-rows`,
+            `truncate-empty`,
+            `truncate-during-refetch`,
+          ],
+          build: (generated: ContainerHistory): ContainerHistory => ({
+            ...generated,
+            mode: `granular`,
+            syncMode: `on-demand`,
+            attached: true,
+            count: Math.max(1, generated.count),
+            commands: [
+              `truncate`,
+              `write`,
+              `truncate`,
+              `truncate`,
+              ...generated.commands.slice(0, 2),
+            ],
+          }),
+        },
       ],
     },
     model: recordedAssertionJudgment,
@@ -1259,6 +1370,22 @@ describe(`metadata snapshots share immutable row containers`, () => {
         (reach) => checkContainerHistory(scenario, reach),
       ),
     check: forwardAssertionJudgment,
+    calibrations: [
+      {
+        name: `rejects an observer that keeps the old rows until the truncate's refetch settles`,
+        law: `row-container sharing`,
+        difference: `after its refetch started`,
+        history: { constructed: truncateDuringRefetch },
+        driver: (scenario, observe) =>
+          recordSnapshotJudgment(
+            `row-container sharing`,
+            scenario,
+            observe,
+            containerStates,
+            (reach) => checkContainerHistory(scenario, reach, true),
+          ),
+      },
+    ],
   })
 })
 

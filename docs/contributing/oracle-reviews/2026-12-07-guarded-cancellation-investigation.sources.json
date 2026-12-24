@@ -1,0 +1,803 @@
+{
+  "date": "2026-12-07",
+  "scope": "Bounded guarded-cancellation contract investigation; no oracle repair or production change",
+  "snapshot": {
+    "head": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+    "files": 4502,
+    "productionFiles": 469,
+    "archiveSha256": "7488c7a6e9c6d1f19589518e2c7a329e14fcd853de7f09065895239368a81699"
+  },
+  "allProductionHashesRestored": true,
+  "localProductionHashesUnchanged": true,
+  "moduleSha256": {
+    "packages/db/src/types.ts": "2456837067eb528d61f43ca8abeabf520d32df7bda7b1706dad552012b624bb0",
+    "packages/db-sqlite-persistence-core/src/persisted.ts": "7402746599e0ca73aea600b0d2b27b8977a057eda5fca470de97f7bcb6627e69",
+    "packages/db-sqlite-persistence-core/src/sqlite-core-adapter.ts": "c9f4d2287259b6bdf8218f3076deefcf94cbb5aadaa900b96f903d07061b8d4d",
+    "packages/browser-db-sqlite-persistence/src/browser-coordinator.ts": "90749cfb206f9d6adc285e4d5b0bd3f41f399e98c2ba5f210ac7bbddfff6f793",
+    "packages/browser-db-sqlite-persistence/src/browser-persistence.ts": "45aa3a9d8d631f09ccab142338daee3d07af69270f1a9c2eb500cd0caa743134",
+    "packages/electric-db-collection/src/electric.ts": "fa0048ed0f7ef70b476a2f4350431efa4c80a2f22f7deb8e568bfd1f141f890a",
+    "packages/db/tests/sync-metadata-session-oracle.ts": "2f4dd5824163ccdede151a38a611d4ef23f8773c98d86731ddf25e9a5710e16f",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-guarded-order-oracle.ts": "893c56e9918c9a9501b09ecfa7b893c3d1ce2e7e3a5179b75fa53b9d87698f43",
+    "packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts": "ba1baee62471fb6cb791e8a598b9abfc2a1b886a2cccde22dabd99dd4d0f0640",
+    "packages/db-sqlite-persistence-core/tests/persisted-durability-model-oracle.ts": "31f89b41c27803398a682460ba0aa0d9717047823fdff07b3b875c3bef81c1cc",
+    "packages/db-sqlite-persistence-core/tests/sync-metadata-sqlite-driver.ts": "6fb0d5e985fd1977054950b53d1c88d8047604fb0a5280a010e71cc9f7d3d5d8",
+    "docs/contributing/oracle-reviews/2026-10-22-sync-metadata-session.md": "98ff95fddb373b9f453e3f29836dcc93942682d668dd310bec2a46f41c8c5ea8"
+  },
+  "evidenceArchiveSha256": "fe5e4a7167081270e5172ada7429d9a91a8ded57f8fcb126b934791d83bd66e6",
+  "evidenceFileSha256": {
+    "v4-current-observations.jsonl": "2b0de1a96129e3fd53464efbd2003dee73ff5193fdb182ddda36e50cbd8f1f23",
+    "v4-honor-signal-observations.jsonl": "b2eae53a221f6683ca009efc747685b76c6d40a88a321a4c336794131fc56b87",
+    "v4-current.log": "76a35552fe4895e7fc6abf09a9193b61d76221056da6f834ace4248df7f40f7d",
+    "v4-honor-signal.log": "763aa63f1c254022175a73a46702fbe89f3df300103423b5bca94597c2a0322b",
+    "v4-run-status.json": "ccc9de4f7e90818c69f0bd799aac8d965f63e7845875b3b451dbbb1d83bdbb1c",
+    "neighbor-current.log": "518c50e084d092e7ae9d4aad2b265cf9fe77bf42fce8804bad187a673d54834d",
+    "neighbor-honor-signal.log": "bad9ee2ba700929a280ae731b4b4c341ecfb22f17054de8a4189350204effd92",
+    "neighbor-status.json": "7ef889564e0c9dccda004ad6bcb515301333619c1a8f9d65f5695fa4e75a000c",
+    "production-before.json": "57da5d15ed492188ce0b138866ae0bff69fa89de4b3c1256f2cc01574a33f3b2",
+    "production-after-neighbors.json": "57da5d15ed492188ce0b138866ae0bff69fa89de4b3c1256f2cc01574a33f3b2",
+    "probe.config.ts": "0cbb93407319b82e39e9c6f1b1660a505d72878471885cc2e6fb4c6a9d1d9209",
+    "guarded-cancellation-probe.test.ts": "fa5fd6a38aba7d670dc3741eac38560a27adbb77ed67942940278d3d706e9359",
+    "run-probes.py": "c8ee18c514fb1c4e7ba6347c46b4e5d190b4fdd597e6f08f83470aef25b9a576",
+    "run-neighbors.py": "5e276a74da10f8daa55f2a5700a0f375199b32a0c7d49cfcebb5976f58833cce"
+  },
+  "diagnosticRuns": [
+    {
+      "variant": "current",
+      "exit": 0,
+      "observations": 32,
+      "command": [
+        "pnpm",
+        "--config.verifyDepsBeforeRun=false",
+        "exec",
+        "vitest",
+        "run",
+        "--config",
+        "probe.config.ts",
+        "--reporter=verbose",
+        "guarded-cancellation-probe.test.ts"
+      ]
+    },
+    {
+      "variant": "honor-signal",
+      "exit": 0,
+      "observations": 32,
+      "command": [
+        "pnpm",
+        "--config.verifyDepsBeforeRun=false",
+        "exec",
+        "vitest",
+        "run",
+        "--config",
+        "probe.config.ts",
+        "--reporter=verbose",
+        "guarded-cancellation-probe.test.ts"
+      ]
+    }
+  ],
+  "neighboringOracleRuns": [
+    {
+      "variant": "current",
+      "exit": 0,
+      "command": [
+        "pnpm",
+        "--config.verifyDepsBeforeRun=false",
+        "exec",
+        "vitest",
+        "run",
+        "--config",
+        "probe.config.ts",
+        "--reporter=verbose",
+        "packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts",
+        "-t",
+        "sqlite-persistence\\.abort-graph"
+      ]
+    },
+    {
+      "variant": "honor-signal",
+      "exit": 0,
+      "command": [
+        "pnpm",
+        "--config.verifyDepsBeforeRun=false",
+        "exec",
+        "vitest",
+        "run",
+        "--config",
+        "probe.config.ts",
+        "--reporter=verbose",
+        "packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts",
+        "-t",
+        "sqlite-persistence\\.abort-graph"
+      ]
+    }
+  ],
+  "analysis": {
+    "current": {
+      "recordedHistories": 32,
+      "d21ReceiptDifferences": 16,
+      "d21DifferenceHistories": [
+        {
+          "role": 0,
+          "phase": "before-writer",
+          "effect": "row",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "before-writer",
+          "effect": "metadata",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "before-writer",
+          "effect": "replace",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "after-durable",
+          "effect": "row",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "after-durable",
+          "effect": "metadata",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "after-durable",
+          "effect": "replace",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "after-durable",
+          "effect": "row",
+          "successor": "independent",
+          "guarded": true
+        },
+        {
+          "role": 0,
+          "phase": "after-durable",
+          "effect": "row",
+          "successor": "dependent",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "before-writer",
+          "effect": "row",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "before-writer",
+          "effect": "metadata",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "before-writer",
+          "effect": "replace",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "after-durable",
+          "effect": "row",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "after-durable",
+          "effect": "metadata",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "after-durable",
+          "effect": "replace",
+          "successor": "none",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "after-durable",
+          "effect": "row",
+          "successor": "independent",
+          "guarded": true
+        },
+        {
+          "role": 1,
+          "phase": "after-durable",
+          "effect": "row",
+          "successor": "dependent",
+          "guarded": true
+        }
+      ],
+      "guardedAbandonmentDataChecks": 0,
+      "freshCollectionProjectionsChecked": 32
+    },
+    "honor-signal": {
+      "recordedHistories": 32,
+      "d21ReceiptDifferences": 0,
+      "d21DifferenceHistories": [],
+      "guardedAbandonmentDataChecks": 16,
+      "freshCollectionProjectionsChecked": 32
+    }
+  },
+  "representativeTraces": {
+    "current": {
+      "history": {
+        "role": 0,
+        "phase": "after-durable",
+        "effect": "row",
+        "successor": "none",
+        "guarded": true
+      },
+      "outcome": {
+        "status": "fulfilled"
+      },
+      "checkpoints": [
+        {
+          "checkpoint": "actual durable reply held",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 1,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "peer": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 2,
+            "latestSeq": 1,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          },
+          "outcome": {
+            "status": "pending"
+          }
+        },
+        {
+          "checkpoint": "source receipts settled before any later input",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "peer": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 2,
+            "latestSeq": 1,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          },
+          "outcome": {
+            "status": "fulfilled"
+          }
+        },
+        {
+          "checkpoint": "actual later row-and-token restore",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "peer": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 2,
+            "latestSeq": 1,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          },
+          "outcome": {
+            "status": "fulfilled"
+          }
+        },
+        {
+          "checkpoint": "actual file reopen",
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 3,
+            "latestSeq": 0,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          }
+        },
+        {
+          "checkpoint": "actual fresh Collection restore",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          }
+        }
+      ]
+    },
+    "honor-signal": {
+      "history": {
+        "role": 0,
+        "phase": "after-durable",
+        "effect": "row",
+        "successor": "none",
+        "guarded": true
+      },
+      "outcome": {
+        "status": "rejected",
+        "name": "AbortError",
+        "message": "AbortError: Sync transaction was aborted before application"
+      },
+      "checkpoints": [
+        {
+          "checkpoint": "actual durable reply held",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 1,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "peer": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 2,
+            "latestSeq": 1,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          },
+          "outcome": {
+            "status": "pending"
+          }
+        },
+        {
+          "checkpoint": "source receipts settled before any later input",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 1,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": null,
+            "status": "ready"
+          },
+          "peer": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 2,
+            "latestSeq": 1,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          },
+          "outcome": {
+            "status": "rejected",
+            "name": "AbortError",
+            "message": "AbortError: Sync transaction was aborted before application"
+          }
+        },
+        {
+          "checkpoint": "actual later row-and-token restore",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "peer": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          },
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 2,
+            "latestSeq": 1,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          },
+          "outcome": {
+            "status": "rejected",
+            "name": "AbortError",
+            "message": "AbortError: Sync transaction was aborted before application"
+          }
+        },
+        {
+          "checkpoint": "actual file reopen",
+          "durable": {
+            "rows": [
+              {
+                "key": 1,
+                "value": {
+                  "id": 1,
+                  "count": 2,
+                  "retained": "backend baseline"
+                },
+                "metadata": {
+                  "origin": "backend-v1"
+                }
+              }
+            ],
+            "keySet": {
+              "status": "consistent"
+            },
+            "sourceProgressCompatible": true,
+            "collectionMetadata": [
+              {
+                "key": "cursor",
+                "value": "backend-v2"
+              }
+            ],
+            "latestTerm": 3,
+            "latestSeq": 0,
+            "latestRowVersion": 2,
+            "resetEpoch": 0
+          }
+        },
+        {
+          "checkpoint": "actual fresh Collection restore",
+          "receiver": {
+            "rows": {
+              "1": {
+                "id": 1,
+                "count": 2,
+                "retained": "backend baseline"
+              }
+            },
+            "rowMetadata": {
+              "1": {
+                "origin": "backend-v1"
+              },
+              "2": null
+            },
+            "cursor": "backend-v2",
+            "status": "ready"
+          }
+        }
+      ]
+    }
+  },
+  "limits": [
+    "Authored source input; no actual backend or provider SDK",
+    "Native SQLite and Node coordination; no Chromium/OPFS or Electron receiving run",
+    "Fixed diagnostic histories; no generated reach credit",
+    "Experimental alternate source restored; not a production repair",
+    "No lifecycle, indeterminate outcome, or whole-cluster closure claim"
+  ]
+}

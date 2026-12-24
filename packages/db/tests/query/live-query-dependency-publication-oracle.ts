@@ -11,6 +11,8 @@ import {
   prepareLiveQueryValue,
   resumeDeferredLiveQueryCollections,
 } from '../../src/live-query-options.js'
+import { CollectionConfigBuilder } from '../../src/query/live/collection-config-builder.js'
+import { transactionScopedScheduler } from '../../src/scheduler.js'
 import { createTransaction } from '../../src/transactions.js'
 import { differs, pass } from '../oracle-property.js'
 import type { Collection } from '../../src/collection/index.js'
@@ -357,6 +359,63 @@ function batchRecorder() {
   }
 }
 
+// The work bound's observation. A scheduled turn is one call of a job's run
+// function by the transaction-scoped scheduler, at once outside a scheduling
+// context or at its flush. A graph run is a call of a live-query builder's
+// `maybeRunGraph` that is not nested in another call of the same builder's:
+// a nested call, from a loader that writes synchronously, returns without
+// running the graph. The recorder counts the graph runs of each builder in
+// each of its turns and keeps the largest count. It wraps both methods for
+// one history and restores them at the end. These are internal seams: no
+// public observation counts graph runs, and the bound is about work, not
+// about what a reader publishes.
+function graphRunRecorder() {
+  const schedule = transactionScopedScheduler.schedule
+  const runGraph = Object.getOwnPropertyDescriptor(
+    CollectionConfigBuilder.prototype,
+    `maybeRunGraph`,
+  )!.value as (this: object) => void
+  const openTurns = new Map<unknown, { runs: number }>()
+  const depth = new Map<object, number>()
+  let most = 0
+  transactionScopedScheduler.schedule = function (options) {
+    const turnOf = options.run
+    return schedule.call(this, {
+      ...options,
+      run: () => {
+        const outer = openTurns.get(options.jobId)
+        const turn = { runs: 0 }
+        openTurns.set(options.jobId, turn)
+        try {
+          turnOf()
+        } finally {
+          most = Math.max(most, turn.runs)
+          if (outer) openTurns.set(options.jobId, outer)
+          else openTurns.delete(options.jobId)
+        }
+      },
+    })
+  }
+  CollectionConfigBuilder.prototype.maybeRunGraph = function (this: object) {
+    const nested = depth.get(this) ?? 0
+    const turn = openTurns.get(this)
+    if (nested === 0 && turn) turn.runs++
+    depth.set(this, nested + 1)
+    try {
+      runGraph.call(this)
+    } finally {
+      depth.set(this, nested)
+    }
+  }
+  return {
+    take() {
+      transactionScopedScheduler.schedule = schedule
+      CollectionConfigBuilder.prototype.maybeRunGraph = runGraph
+      return { mostGraphRunsInOneTurn: most }
+    },
+  }
+}
+
 // `splitOpening` is a mutant: it applies the first transaction's writes in
 // one `mutate()` call each, as a reader that publishes per write would.
 export async function driver(
@@ -372,6 +431,21 @@ export async function driver(
         : diamondReaderFirstState,
     )
   const deferredStart = deferredStarts.find((path) => path === history.joined)
+  const graphRuns = graphRunRecorder()
+  try {
+    await runDriver(history, observe, splitOpening, deferredStart)
+  } finally {
+    // Cleanup work counts too; the observation follows every other one.
+    observe(`graph runs`, graphRuns.take())
+  }
+}
+
+async function runDriver(
+  history: History,
+  observe: (checkpoint: string, value: unknown) => void,
+  splitOpening: boolean,
+  deferredStart: DeferredStart | undefined,
+): Promise<void> {
   const seeded = seededRows(history)
   const client = new DbClient()
   const A = sourceCollection(`A`, seeded.A)
@@ -554,6 +628,9 @@ export async function driver(
 type Published = { batches: number; rows: Array<JoinedRow> }
 
 export const atomicPublicationLaw = `atomic dependent publication`
+// Maintainer decision 2026-12-18: scheduling order and counts stay unjudged
+// except this bound.
+export const graphRunWorkLaw = `a scheduled turn runs the graph at most once`
 
 // A transaction that changed the joined rows owes exactly one batch; one that
 // left them unchanged owes at most one.
@@ -670,7 +747,34 @@ export function check(
           ))
     if (verdict) return verdict
   }
-  return pass
+  return checkGraphRuns(trace) ?? pass
+}
+
+// Over the whole history, from the readers' start to their cleanup, no
+// scheduled turn ran one builder's graph more than once. A turn that ran it
+// no time is allowed: a job whose sync run ended, or whose run function a
+// later schedule replaced, does nothing.
+function checkGraphRuns(
+  trace: ReadonlyArray<Observation>,
+): Verdict | undefined {
+  const actual = trace.find((entry) => entry.checkpoint === `graph runs`)
+    ?.value as { mostGraphRunsInOneTurn: number } | undefined
+  if (actual === undefined)
+    return differs(
+      `graph runs`,
+      graphRunWorkLaw,
+      undefined,
+      `a count`,
+      `the checkpoint is missing`,
+    )
+  const most = actual.mostGraphRunsInOneTurn
+  return differs(
+    `graph runs`,
+    graphRunWorkLaw,
+    most,
+    most <= 1 ? most : `at most 1`,
+    `the graph runs in one scheduled turn`,
+  )
 }
 
 // Each reader-first constructed history opens with B's write before A's, then

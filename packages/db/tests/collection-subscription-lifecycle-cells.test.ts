@@ -20,8 +20,6 @@ import {
   legalAcquisitionCells,
   releaseScenarios,
   restartScenarios,
-  startOutcomes,
-  startReentries,
   startScenarios,
 } from './collection-subscription-lifecycle-cell-support.js'
 import type {
@@ -2034,43 +2032,6 @@ describe(`CollectionSubscription demand lifecycle oracle`, () => {
  * they moved here from collection-subscription-lifecycle-oracle.test.ts.
  */
 describe(`CollectionSubscription demand lifecycle cell grammar`, () => {
-  it(`covers every finite start, failure-delivery, and release cell`, () => {
-    oracleAssertion('existing comparison at 823', () =>
-      expect(
-        new Set(
-          startScenarios.map(({ outcome, reentry }) => `${outcome}:${reentry}`),
-        ),
-      ).toHaveLength(startOutcomes.length * startReentries.length),
-    )
-    oracleAssertion('existing comparison at 828', () =>
-      expect(
-        new Set(
-          failureScenarios.map(
-            ({ outcome, reentry }) => `${outcome}:${reentry}`,
-          ),
-        ),
-      ).toHaveLength(2 * startReentries.length),
-    )
-    oracleAssertion('existing comparison at 833', () =>
-      expect(
-        new Set(
-          releaseScenarios.map(
-            ({ outcome, reentry }) => `${outcome}:${reentry}`,
-          ),
-        ),
-      ).toHaveLength(2 * 4),
-    )
-    oracleAssertion('existing comparison at 838', () =>
-      expect(
-        new Set(
-          restartScenarios.map(
-            ({ outcome, reentry }) => `${outcome}:${reentry}`,
-          ),
-        ),
-      ).toHaveLength(4 * 5),
-    )
-  })
-
   it(`accounts for every acquisition phase and entry pair`, () => {
     const allCells = new Set<AcquisitionCell>(
       acquisitionPhases.flatMap((phase) =>

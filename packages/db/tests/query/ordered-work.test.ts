@@ -7,7 +7,6 @@ import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { createEffect } from '../../src/query/effect.js'
-import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { Func, Value } from '../../src/query/ir.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
 import { eq, gte, isUndefined } from '../../src/query/builder/functions.js'
@@ -160,69 +159,6 @@ describe(`ordered source work oracle`, () => {
         () => effect.dispose(),
         () => root.cleanup(),
         () => child.cleanup(),
-      ],
-    )
-  })
-
-  it(`avoids an extra joined-filter graph turn when the root becomes ready`, async () => {
-    type Root = { id: number; rank: number }
-    let rootSync!: Parameters<SyncConfig<Root, number>[`sync`]>[0]
-    let joinedSync!: Parameters<SyncConfig<Marker, number>[`sync`]>[0]
-    const root = createCollection<Root, number>({
-      id: `ordered-ready-root-${harnessId++}`,
-      getKey: ({ id }) => id,
-      startSync: true,
-      autoIndex: `eager`,
-      defaultIndexType: BTreeIndex,
-      sync: { sync: (operations) => void (rootSync = operations) },
-    })
-    const joined = createCollection<Marker, number>({
-      id: `ordered-ready-joined-${harnessId++}`,
-      getKey: ({ id }) => id,
-      startSync: true,
-      syncMode: `on-demand`,
-      sync: {
-        sync: (operations) => {
-          joinedSync = operations
-          return { loadSubset: () => true }
-        },
-      },
-    })
-    const live = createLiveQueryCollection({
-      id: `ordered-ready-live-${harnessId++}`,
-      startSync: true,
-      query: (q) =>
-        q
-          .from({ row: root })
-          .leftJoin({ marker: joined }, ({ row, marker }) =>
-            eq(row.id, marker.rowId),
-          )
-          .where(({ marker }) => isUndefined(marker.rowId))
-          .orderBy(({ row }) => row.rank)
-          .limit(0)
-          .select(({ row }) => ({ id: row.id })),
-    })
-    await withHistoryCleanup(
-      () => {
-        const builder = getBuilderFromConfig(live.config)!
-        expect(
-          Object.values(builder.optimizableOrderByCollections).some(
-            (info) => (info.joinedFilterSourceIds?.length ?? 0) > 0,
-          ),
-        ).toBe(true)
-        const scheduled = vi.spyOn(builder, `scheduleGraphRun`)
-        rootSync.markReady()
-        // Root readiness already schedules its ordinary graph turn.
-        expect(scheduled).toHaveBeenCalledTimes(1)
-        joinedSync.markReady()
-        // Joined readiness also rechecks the joined-filter demand gate.
-        expect(scheduled).toHaveBeenCalledTimes(3)
-        return Promise.resolve()
-      },
-      () => [
-        () => live.cleanup(),
-        () => root.cleanup(),
-        () => joined.cleanup(),
       ],
     )
   })

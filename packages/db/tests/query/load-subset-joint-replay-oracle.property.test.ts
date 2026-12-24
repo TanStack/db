@@ -38,113 +38,49 @@
  * or retirement removes its corresponding distinguishing checkpoint. Starting
  * a request-scoped write after observing abort is excluded. Limits: one source,
  * two full filtered owners, no joined/includes graph or throwing callbacks.
+ *
+ * The failed replay varies three more ways. The main owner's load either
+ * rejects or throws while it starts; law 16 makes a synchronous throw a
+ * rejection, so the model settles it as a failure at that moment. The
+ * replay's accepted write comes before the failure or only after it, so the
+ * failed owner keeps its last complete publication whether or not the source
+ * already holds part of the replacement. The peer's own load succeeds or
+ * fails: a peer that succeeds publishes the replacement while the failed
+ * owner still shows its last complete publication, because each owner has
+ * its own barrier. In the after-failure order the peer settles after the
+ * accepted write, so every successful replay has accepted rows.
  */
 import fc from 'fast-check'
 import { expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
 import { createDeferred } from '../../src/deferred.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { createLiveQueryCollection, eq } from '../../src/query/index.js'
+import { PropRef } from '../../src/query/ir.js'
 import { createTransaction } from '../../src/transactions.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
   recordAssertionJudgment,
   recordedAssertionJudgment,
 } from '../oracle-assertion-adapter.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import { flushPromises, withOracleCleanup } from '../utils.js'
+import {
+  ReplayPublicationModel,
+  normalize,
+} from './replay-publication-oracle.js'
+import type { Owner, PublicRow } from './replay-publication-oracle.js'
+import type { Observation, Verdict } from '../oracle-config.js'
 import type {
+  ChangeMessage,
   LoadSubsetOptions,
   SyncAppliedReceipt,
   SyncConfig,
 } from '../../src/types.js'
 
 type Row = { id: string; version: number; value: number; kind: `data` | `hold` }
-type PublicRow = Pick<Row, `id` | `version` | `value`>
-type Owner = `main` | `peer`
-const normalize = (rows: ReadonlyArray<PublicRow>) =>
-  rows
-    .map(({ id, version, value }) => ({ id, version, value }))
-    .sort((a, b) => a.id.localeCompare(b.id))
-
-// Last complete publication and current obligations are distinguishable: the
-// same new rows remain private with an older participant or a failed owner,
-// but become public once all still-owned work and receipts establish success.
-class ReplayPublicationModel {
-  readonly owners = new Set<Owner>([`main`, `peer`])
-  readonly visible = new Map<Owner, Array<PublicRow>>()
-  private replacement: Array<PublicRow>
-  private readonly participants = new Map<
-    string,
-    { owner: Owner; attempt: number }
-  >()
-  private readonly receipts = new Set<string>()
-  private readonly failed = new Set<Owner>()
-  private latest = 0
-  private readonly replaying = new Set<Owner>()
-  private closed = false
-
-  constructor(initial: Array<PublicRow>) {
-    this.replacement = normalize(initial)
-    for (const owner of this.owners) this.visible.set(owner, normalize(initial))
-  }
-  start(): number {
-    if (this.closed) throw new Error(`model: replay after cleanup`)
-    for (const owner of this.owners) this.replaying.add(owner)
-    this.failed.clear()
-    // A replacement aborts the prior attempts. Accepted writes still owe
-    // their receipts, but obsolete provider settlement holds no readiness.
-    this.participants.clear()
-    const attempt = ++this.latest
-    for (const owner of this.owners)
-      this.participants.set(`${attempt}:${owner}`, { owner, attempt })
-    return attempt
-  }
-  accept(id: string, rows: Array<PublicRow>): void {
-    this.replacement = normalize(rows)
-    this.receipts.add(id)
-  }
-  apply(id: string): void {
-    this.receipts.delete(id)
-    this.publishIfComplete()
-  }
-  settle(attempt: number, owner: Owner, failed: boolean): void {
-    this.participants.delete(`${attempt}:${owner}`)
-    if (
-      !this.closed &&
-      this.owners.has(owner) &&
-      attempt === this.latest &&
-      failed
-    )
-      this.failed.add(owner)
-    this.publishIfComplete()
-  }
-  retire(owner: Owner): void {
-    this.owners.delete(owner)
-    this.failed.delete(owner)
-    for (const [id, participant] of this.participants)
-      if (participant.owner === owner) this.participants.delete(id)
-    this.publishIfComplete()
-  }
-  cleanup(): void {
-    this.closed = true
-  }
-  private publishIfComplete(): void {
-    if (this.closed || this.receipts.size) return
-    for (const owner of this.owners) {
-      if (!this.replaying.has(owner) || this.failed.has(owner)) continue
-      if (
-        [...this.participants.values()].some(
-          (participant) => participant.owner === owner,
-        )
-      )
-        continue
-      this.visible.set(owner, normalize(this.replacement))
-      this.replaying.delete(owner)
-    }
-  }
-}
-
 type Scenario = {
   count: number
   value: number
@@ -153,6 +89,9 @@ type Scenario = {
   retireBeforeAccept: boolean
   ordinaryWrites: number
   releaseBeforeCleanup: boolean
+  failureMode: `reject` | `throw`
+  writeBeforeFailure: boolean
+  peerFails: boolean
 }
 const scenario = fc.record({
   count: fc.integer({ min: 1, max: 4 }),
@@ -162,9 +101,18 @@ const scenario = fc.record({
   retireBeforeAccept: fc.boolean(),
   ordinaryWrites: fc.integer({ min: 1, max: 3 }),
   releaseBeforeCleanup: fc.boolean(),
+  failureMode: fc.constantFrom(`reject` as const, `throw` as const),
+  writeBeforeFailure: fc.boolean(),
+  peerFails: fc.boolean(),
 })
 
-async function runHistory(h: Scenario) {
+/**
+ * `corruptPeer` is the calibration's wrong observation: at the cut after the
+ * peer's successful settlement beside a failed main owner, it reports the
+ * main owner's retained rows as the peer's, as a design in which one owner's
+ * failed replay holds its peer would show.
+ */
+async function runHistory(h: Scenario, corruptPeer = false) {
   const rows = (version: number): Array<Row> =>
     Array.from({ length: h.count }, (_, i) => ({
       id: `row${i}`,
@@ -180,6 +128,9 @@ async function runHistory(h: Scenario) {
   let run = 0
   let firstLoad = true
   let currentAttempt = 0
+  // While the failing replay starts, the main owner's load throws in throw mode.
+  let failingStart = false
+  let peerSucceededBesideFailure = false
   const loads: Array<{
     owner: Owner
     attempt: number
@@ -216,6 +167,12 @@ async function runHistory(h: Scenario) {
                 return controls.commit()
               }
               return true
+            }
+            if (failingStart && owner === `main` && h.failureMode === `throw`) {
+              // A synchronous throw is a rejection (law 16).
+              model.settle(currentAttempt, owner, true)
+              reaches.add(`failed-replay-throws-while-starting`)
+              throw new Error(`authored replacement threw`)
             }
             const outcome = createDeferred<boolean>()
             const load = {
@@ -314,12 +271,17 @@ async function runHistory(h: Scenario) {
         model.visible.get(`main`),
       ),
     )
-    if (model.owners.has(`peer`))
+    if (model.owners.has(`peer`)) {
+      const peerRows =
+        corruptPeer && peerSucceededBesideFailure
+          ? model.visible.get(`main`)
+          : normalize(peer.toArray)
       oracleAssertion(`joint replay ${label}: peer`, () =>
-        expect(normalize(peer.toArray), `joint replay ${label}: peer`).toEqual(
+        expect(peerRows, `joint replay ${label}: peer`).toEqual(
           model.visible.get(`peer`),
         ),
       )
+    }
   }
   const start = async () => {
     currentAttempt = model.start()
@@ -333,6 +295,11 @@ async function runHistory(h: Scenario) {
     const id = `receipt${version}`
     action = `accept revision ${version}`
     model.accept(id, rows(version))
+    // Without an optimistic hold the commit applies the write before it
+    // returns, so its publications happen inside the commit: the model must
+    // already know the write applied.
+    const appliesInCommit = held === undefined
+    if (appliesInCommit) model.apply(id)
     operations.begin()
     for (const value of rows(version))
       operations.write({
@@ -347,7 +314,10 @@ async function runHistory(h: Scenario) {
         model.owners.has(load.owner)
       )
         load.receipts.push(receipt)
-    if (receipt === true) model.apply(id)
+    if (appliesInCommit) {
+      if (receipt !== true)
+        failures.push(new Error(`an unheld commit returned a pending receipt`))
+    } else if (receipt === true) model.apply(id)
     else
       void receipt.then(
         () => model.apply(id),
@@ -431,9 +401,43 @@ async function runHistory(h: Scenario) {
       expect(normalize(main.toArray)).toEqual(normalize(rows(3))),
     )
 
+    // The main owner's replay fails by rejection or by a throw while it
+    // starts; the peer's load succeeds or fails on its own.
+    failingStart = true
     await start()
-    accept(4)
-    await settle(3, true)
+    failingStart = false
+    const failedAttempt = currentAttempt
+    const settleOwner = async (owner: Owner) => {
+      const load = loads.find(
+        (candidate) =>
+          candidate.attempt === failedAttempt && candidate.owner === owner,
+      )
+      if (!load) return
+      const failed = owner === `main` || h.peerFails
+      action = `settle ${failedAttempt}:${owner}`
+      load.outcome.resolve(failed)
+      await checkpoint(`settle ${failedAttempt}:${owner}`)
+      if (!failed) {
+        peerSucceededBesideFailure = true
+        await checkpoint(`peer succeeds beside a failed owner`)
+        peerSucceededBesideFailure = false
+        reaches.add(`peer-replay-succeeds-beside-failure`)
+      }
+    }
+    if (h.writeBeforeFailure) {
+      accept(4)
+      for (const owner of h.mainFirst
+        ? ([`main`, `peer`] as const)
+        : ([`peer`, `main`] as const))
+        await settleOwner(owner)
+    } else {
+      await settleOwner(`main`)
+      await checkpoint(`failure before an accepted write`)
+      reaches.add(`failure-before-accepted-write`)
+      accept(4)
+      await checkpoint(`accepted write after failure`)
+      await settleOwner(`peer`)
+    }
     const failurePublications = publications.get(`main`)!.length
     for (let i = 0; i < h.ordinaryWrites; i++) {
       accept(5 + i)
@@ -515,13 +519,34 @@ async function runHistory(h: Scenario) {
 // Every generated scenario already contains these five phases. The identity
 // builder keeps its generated values and schedule choices unchanged. Reach is
 // recorded only after the original production helper reaches each checkpoint.
-const states = [
+const phaseStates = [
   `overlap-with-held-receipt`,
   `newest-done-older-aborted`,
   `failure-keeps-ordinary-writes-private`,
   `retired-peer-does-not-block-retry`,
   `cleanup-holds-old-graph-terminal`,
 ] as const
+// These depend on the failed replay's generated choices.
+const failureStates = [
+  `failed-replay-throws-while-starting`,
+  `failure-before-accepted-write`,
+  `peer-replay-succeeds-beside-failure`,
+] as const
+const states = [...phaseStates, ...failureStates]
+const isolatedFailure = `a thrown failure before an accepted write beside a successful peer`
+const runJudgedHistory = async (
+  plan: { history: Scenario },
+  observe: (checkpoint: string, value: unknown) => void,
+  corruptPeer = false,
+) =>
+  recordAssertionJudgment(property, plan, observe, async () => {
+    const observed = await runHistory(plan.history, corruptPeer)
+    for (const state of phaseStates)
+      oracleAssertion(`joint replay reached ${state}`, () =>
+        expect(observed.has(state)).toBe(true),
+      )
+    for (const state of states) if (observed.has(state)) observe(`reach`, state)
+  })
 const property = `load-subset.joint-replay`
 oracleProperty({
   id: property,
@@ -543,23 +568,399 @@ oracleProperty({
     constructed: [
       {
         name: `joint replay phases`,
-        enters: states,
+        enters: phaseStates,
         build: (generated) => generated,
+      },
+      {
+        name: isolatedFailure,
+        enters: states,
+        build: (generated): Scenario => ({
+          ...generated,
+          failureMode: `throw`,
+          writeBeforeFailure: false,
+          peerFails: false,
+        }),
       },
     ],
   },
   resolve: (history) => ({ history }),
   model: recordedAssertionJudgment,
-  driver: (plan: { history: Scenario }, observe) =>
-    recordAssertionJudgment(property, plan, observe, async () => {
-      const observed = await runHistory(plan.history)
-      for (const state of states) {
-        oracleAssertion(`joint replay reached ${state}`, () =>
-          expect(observed.has(state)).toBe(true),
-        )
-        observe(`reach`, state)
-      }
-    }),
+  driver: (plan, observe) => runJudgedHistory(plan, observe),
   check: forwardAssertionJudgment,
+  calibrations: [
+    {
+      name: `rejects a peer whose publication waits for another owner's failed replay`,
+      law: property,
+      history: { constructed: isolatedFailure },
+      driver: (plan, observe) => runJudgedHistory(plan, observe, true),
+    },
+  ],
   timeout: 60000,
+})
+
+/**
+ * ## Raw consumers beside a query peer on one replaying source
+ *
+ * One source serves three kinds of consumer at once: a raw subscriber that
+ * holds keyed demands, a demand-free raw subscriber, and a live-query peer
+ * that reads one key. The raw publication decision in
+ * `docs/contributing/oracle-reviews/2026-10-30-raw-collection-publication-decision.md`
+ * gives both raw subscribers each applied source transaction as its own
+ * batch, even while a truncate replay is pending; the query peer keeps its
+ * last complete publication until its own replay participant finishes
+ * (`replay-publication-oracle.ts`, laws 7 and 9). So after a truncate the raw
+ * batches show the deletes, then one insert batch per replayed key, while the
+ * query still shows its old row. A request made during the replay is its own
+ * transaction too. Completion publishes nothing more to raw consumers and
+ * gives the query its replacement; a later write publishes normally.
+ *
+ * Model: a pure function of the history. The source holds the keys that the
+ * raw demands and the query loaded, at version 1. The truncate deletes them
+ * all in one batch, and every replay load writes its key at version 2 in its
+ * own transaction. A load that writes a key already at version 2 writes an
+ * equal row, which publishes nothing. Replay loads settle in any order, so the
+ * check compares replay batches after the delete batch sorted by key; it
+ * never merges them, so a design that combines transactions fails.
+ *
+ * Histories: any subset of keys 1..3 as raw demands, the query's key, an
+ * optional request during the replay (new or already held), and a later
+ * write. The driver reads raw batches, the raw subscriber's status, and the
+ * query's rows at five cuts. It reads no internal replay storage. Limits:
+ * replay success only; failures and retirement belong to the generated joint
+ * history above.
+ */
+type Composition = {
+  rawDemands: [boolean, boolean, boolean]
+  queryKey: 1 | 2 | 3
+  // 0 makes no request during the replay.
+  requestDuringReplay: 0 | 1 | 2 | 3
+  laterWrite: { id: 1 | 2 | 3; version: number }
+}
+type KeyRow = { id: number; version: number }
+type RawBatch = Array<[string, number, number]>
+const compositionKey = fc.constantFrom(1 as const, 2 as const, 3 as const)
+const composition: fc.Arbitrary<Composition> = fc.record({
+  rawDemands: fc.tuple(fc.boolean(), fc.boolean(), fc.boolean()),
+  queryKey: compositionKey,
+  requestDuringReplay: fc.constantFrom(
+    0 as const,
+    1 as const,
+    2 as const,
+    3 as const,
+  ),
+  laterWrite: fc.record({
+    id: compositionKey,
+    version: fc.integer({ min: 3, max: 9 }),
+  }),
+})
+const rawKeys = (h: Composition) =>
+  ([1, 2, 3] as const).filter((_, index) => h.rawDemands[index])
+const sortBatch = (batch: RawBatch): RawBatch =>
+  [...batch].sort((left, right) => left[1] - right[1])
+const byFirstKey = (left: RawBatch, right: RawBatch) =>
+  (left[0]?.[1] ?? 0) - (right[0]?.[1] ?? 0)
+
+/** The owed observations at each cut, from the history alone. */
+function expectedComposition(h: Composition) {
+  const held = [...new Set([...rawKeys(h), h.queryKey])].sort()
+  const request = h.requestDuringReplay
+  const requestIsNew = request !== 0 && !held.includes(request)
+  const present = requestIsNew ? [...held, request] : held
+  const later = h.laterWrite
+  return {
+    [`before truncate`]: { query: [{ id: h.queryKey, version: 1 }] },
+    [`replay pending`]: {
+      status: rawKeys(h).length > 0 ? `loadingSubset` : `ready`,
+      raw: [
+        held.map((id): [string, number, number] => [`delete`, id, 1]),
+        ...held.map((id): RawBatch => [[`insert`, id, 2]]),
+      ],
+      query: [{ id: h.queryKey, version: 1 }],
+    },
+    [`request during replay`]: {
+      raw: requestIsNew ? [[[`insert`, request, 2]]] : [],
+    },
+    [`replay complete`]: {
+      status: `ready`,
+      raw: [],
+      query: [{ id: h.queryKey, version: 2 }],
+    },
+    [`later write`]: {
+      raw: [
+        [
+          [
+            present.includes(later.id) ? `update` : `insert`,
+            later.id,
+            later.version,
+          ],
+        ],
+      ],
+      query: [
+        {
+          id: h.queryKey,
+          version: later.id === h.queryKey ? later.version : 2,
+        },
+      ],
+    },
+  }
+}
+
+async function runComposition(
+  h: Composition,
+  observe: (checkpoint: string, value: unknown) => void,
+) {
+  let version = 1
+  let hold: ReturnType<typeof createDeferred<void>> | undefined
+  let operations!: Parameters<SyncConfig<KeyRow, number>[`sync`]>[0]
+  const keyOf = (options: LoadSubsetOptions) =>
+    ([1, 2, 3] as const).filter(
+      (id) =>
+        !options.where ||
+        evaluateReferenceExpression(options.where, { id, version }),
+    )
+  const source = createCollection<KeyRow, number>({
+    getKey: (row) => row.id,
+    syncMode: `on-demand`,
+    autoIndex: `eager`,
+    defaultIndexType: BasicIndex,
+    sync: {
+      sync: (controls) => {
+        operations = controls
+        controls.markReady()
+        return {
+          // Each load writes its keys at the current version in one
+          // transaction; after the truncate it stays pending until the hold.
+          loadSubset: (options) => {
+            controls.begin()
+            for (const id of keyOf(options))
+              controls.write({
+                type: source.has(id) ? `update` : `insert`,
+                value: { id, version },
+              })
+            controls.commit()
+            return hold ? hold.promise : true
+          },
+          unloadSubset: () => {},
+        }
+      },
+    },
+  })
+  const idRef = () => new PropRef<number>([`id`])
+  const record = (batches: Array<RawBatch>) => (changes: Array<unknown>) => {
+    if (changes.length === 0) return
+    batches.push(
+      sortBatch(
+        (changes as Array<ChangeMessage<KeyRow, number>>).map(
+          (change): [string, number, number] => [
+            change.type,
+            Number(change.key),
+            change.value.version,
+          ],
+        ),
+      ),
+    )
+  }
+  let raw: Array<RawBatch> = []
+  let peer: Array<RawBatch> = []
+  const subscription = source.subscribeChanges(
+    (changes) => record(raw)(changes),
+    { includeInitialState: false },
+  )
+  for (const id of rawKeys(h))
+    subscription.requestSnapshot({
+      where: eq(idRef(), id),
+      optimizedOnly: false,
+    })
+  const demandFree = source.subscribeChanges(
+    (changes) => record(peer)(changes),
+    { includeInitialState: false },
+  )
+  const query = createLiveQueryCollection((q) =>
+    q.from({ row: source }).where(({ row }) => eq(row.id, h.queryKey)),
+  )
+  const queryRows = () =>
+    query.toArray
+      .map(({ id, version: rowVersion }) => ({ id, version: rowVersion }))
+      .sort((left, right) => left.id - right.id)
+  // Both raw subscribers owe the same batches: compare each against the model.
+  const cut = (checkpoint: string, fields: Record<string, unknown>) => {
+    const sorted = (batches: Array<RawBatch>) =>
+      checkpoint === `replay pending`
+        ? [...batches.slice(0, 1), ...batches.slice(1).sort(byFirstKey)]
+        : batches
+    observe(checkpoint, { ...fields, raw: sorted(raw) })
+    observe(`${checkpoint}: demand-free`, { raw: sorted(peer) })
+    raw = []
+    peer = []
+  }
+  await withOracleCleanup(async () => {
+    await query.preload()
+    await flushPromises()
+    raw = []
+    peer = []
+    observe(`before truncate`, { query: queryRows() })
+
+    version = 2
+    hold = createDeferred<void>()
+    operations.begin()
+    operations.truncate()
+    operations.commit()
+    const completion = subscription.pendingTruncateReplacement
+    void Promise.resolve(completion).catch(() => {})
+    await flushPromises()
+    observe(`reach`, `query-peer-held-beside-raw-replay`)
+    if (!rawKeys(h).includes(h.queryKey))
+      observe(`reach`, `query-key-outside-raw-demands`)
+    cut(`replay pending`, {
+      status: subscription.status,
+      query: queryRows(),
+    })
+
+    if (h.requestDuringReplay !== 0) {
+      subscription.requestSnapshot({
+        where: eq(idRef(), h.requestDuringReplay),
+        optimizedOnly: false,
+      })
+      observe(`reach`, `request-during-replay`)
+    }
+    cut(`request during replay`, {})
+
+    hold.resolve()
+    await flushPromises()
+    await completion
+    await flushPromises()
+    cut(`replay complete`, {
+      status: subscription.status,
+      query: queryRows(),
+    })
+
+    operations.begin()
+    operations.write({
+      type: source.has(h.laterWrite.id) ? `update` : `insert`,
+      value: h.laterWrite,
+    })
+    operations.commit()
+    await flushPromises()
+    cut(`later write`, { query: queryRows() })
+  }, [
+    () => hold?.resolve(),
+    () => subscription.unsubscribe(),
+    () => demandFree.unsubscribe(),
+    () => query.cleanup(),
+    () => source.cleanup(),
+  ])
+}
+
+const compositionLaw = `raw consumers beside a query peer`
+function checkComposition(
+  _h: Composition,
+  trace: ReadonlyArray<Observation>,
+  expected: ReturnType<typeof expectedComposition>,
+): Verdict {
+  for (const [checkpoint, owed] of Object.entries(expected)) {
+    for (const name of [checkpoint, `${checkpoint}: demand-free`]) {
+      const observed = trace.find((entry) => entry.checkpoint === name)
+      if (name !== checkpoint && !(`raw` in owed)) continue
+      if (!observed)
+        return violation(
+          name,
+          `the driver did not reach this cut`,
+          compositionLaw,
+        )
+      const value =
+        name === checkpoint ? owed : { raw: (owed as { raw: unknown }).raw }
+      const verdict = differs(name, compositionLaw, observed.value, value)
+      if (verdict) return verdict
+    }
+  }
+  return pass
+}
+
+const compositionWitness = `raw demands beside the query key with a new request during replay`
+oracleProperty({
+  id: `load-subset.joint-replay-raw-composition`,
+  law: {
+    statement: `On one replaying source, raw subscribers receive each applied transaction as its own batch while the query peer keeps its last complete publication until its replay finishes; completion publishes nothing more to raw consumers.`,
+    authority: `The 2026-10-30 raw Collection publication decision, and live/ARCHITECTURE.md Replay participants and failure, laws 7 and 9, as stated above.`,
+    limits: `Keys 1..3, one truncate whose replay succeeds, one request during the replay, one later write; replay failure and retirement belong to load-subset.joint-replay.`,
+  },
+  owns: [
+    'src/collection/subscription.ts',
+    'src/query/live/collection-subscriber.ts',
+  ],
+  histories: {
+    arbitrary: composition,
+    runs: 40,
+    fixedSeeds: [20261030],
+    states: [
+      `query-peer-held-beside-raw-replay`,
+      `query-key-outside-raw-demands`,
+      `request-during-replay`,
+    ],
+    constructed: [
+      {
+        name: compositionWitness,
+        enters: [`query-peer-held-beside-raw-replay`, `request-during-replay`],
+        build: (generated): Composition => ({
+          ...generated,
+          rawDemands: [true, true, false],
+          queryKey: 2,
+          requestDuringReplay: 3,
+        }),
+      },
+      {
+        name: `query key outside the raw demands with a held request during replay`,
+        enters: [
+          `query-peer-held-beside-raw-replay`,
+          `query-key-outside-raw-demands`,
+          `request-during-replay`,
+        ],
+        build: (generated): Composition => ({
+          ...generated,
+          rawDemands: [true, false, false],
+          queryKey: 3,
+          requestDuringReplay: 1,
+        }),
+      },
+    ],
+  },
+  model: expectedComposition,
+  driver: runComposition,
+  check: checkComposition,
+  calibrations: [
+    {
+      name: `rejects raw replay transactions merged into one batch`,
+      law: compositionLaw,
+      history: { constructed: compositionWitness },
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `replay pending`) return entry
+          const value = entry.value as { raw: Array<RawBatch> }
+          return {
+            ...entry,
+            value: {
+              ...value,
+              raw: [value.raw[0]!, value.raw.slice(1).flat()],
+            },
+          }
+        }),
+    },
+    {
+      name: `rejects a query peer that shows replay rows before its replay finishes`,
+      law: compositionLaw,
+      history: { constructed: compositionWitness },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `replay pending`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as object),
+                  query: [{ id: 2, version: 2 }],
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })

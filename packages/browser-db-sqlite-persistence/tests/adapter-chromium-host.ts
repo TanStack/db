@@ -1,8 +1,8 @@
 /** Vitest controls a real Chromium page; no browser premise is simulated. */
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { createServer } from 'vite'
+import { build, createServer, preview } from 'vite'
 import { chromium } from '@playwright/test'
 import {
   retainOracleCleanupObservation,
@@ -10,6 +10,8 @@ import {
 } from '../../db/tests/oracle-cleanup'
 import type { PluginOption } from 'vite'
 import type { Page } from '@playwright/test'
+
+const repositoryRoot = resolve(import.meta.dirname, `../../..`)
 
 function assertBrowserStartup(errors: ReadonlyArray<string>) {
   if (!errors.length) return
@@ -28,19 +30,28 @@ export async function startAdapterChromium({
   ready = `runTrailBaseHydration`,
   allow = [] as Array<string>,
   plugins = [] as Array<PluginOption>,
+  port = 0,
+  root = repositoryRoot,
+  prebuilt = false,
 } = {}) {
-  const root = resolve(import.meta.dirname, `../../..`)
+  const entryPath = entry.split(`?`)[0]!
   // A cached optimizer graph from another entry can discover dependencies only
   // after navigation and request a reload. Histories disable reloads, so each
   // host must build its own entry's graph before it starts recording.
   const cacheDir = await mkdtemp(join(tmpdir(), `tanstack-adapter-chromium-`))
   let server: Awaited<ReturnType<typeof createServer>> | undefined
+  let built: Awaited<ReturnType<typeof preview>> | undefined
   let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
   try {
+    // SDK worker URLs resolve through the pnpm store. Shared installs can put
+    // that store outside this checkout, so allow its actual directory too.
+    const dependencyStore = await realpath(
+      resolve(repositoryRoot, `node_modules/.pnpm`),
+    )
     server = await createServer({
       cacheDir,
       configFile: resolve(
-        root,
+        repositoryRoot,
         `packages/browser-db-sqlite-persistence/vite.opfs.config.ts`,
       ),
       root,
@@ -59,31 +70,68 @@ export async function startAdapterChromium({
       // projects elsewhere in the repository.
       optimizeDeps: {
         entries: [
-          entry.startsWith(`/@fs/`)
-            ? entry.slice(4)
-            : resolve(root, `.${entry}`),
+          entryPath.startsWith(`/@fs/`)
+            ? entryPath.slice(4)
+            : resolve(root, `.${entryPath}`),
         ],
       },
       resolve: {
         alias: {
           '@tanstack/query-core': resolve(
-            root,
+            repositoryRoot,
             `packages/query-db-collection/node_modules/@tanstack/query-core`,
           ),
         },
       },
       server: {
         host: `127.0.0.1`,
-        port: 0,
+        port,
+        strictPort: true,
         hmr: false,
-        fs: { allow: [root, ...allow] },
+        fs: { allow: [repositoryRoot, dependencyStore, ...allow] },
         headers: {
           'Cross-Origin-Opener-Policy': `same-origin`,
           'Cross-Origin-Embedder-Policy': `require-corp`,
         },
       },
     })
-    await server.listen()
+    // A prebuilt page loads as one bundle, so a history's fresh page costs
+    // little more than its own work. It builds the same entry, aliases and
+    // production sources that the dev server serves module by module.
+    if (prebuilt) {
+      const outDir = join(cacheDir, `receiver-build`)
+      await build({
+        configFile: server.config.configFile,
+        root,
+        plugins,
+        logLevel: `warn`,
+        resolve: server.config.resolve,
+        build: {
+          outDir,
+          emptyOutDir: true,
+          minify: false,
+          rollupOptions: {
+            input: entryPath.startsWith(`/@fs/`)
+              ? entryPath.slice(4)
+              : resolve(root, `.${entryPath}`),
+          },
+        },
+      })
+      built = await preview({
+        configFile: server.config.configFile,
+        root,
+        build: { outDir },
+        preview: {
+          host: `127.0.0.1`,
+          port,
+          strictPort: true,
+          headers: {
+            'Cross-Origin-Opener-Policy': `same-origin`,
+            'Cross-Origin-Embedder-Policy': `require-corp`,
+          },
+        },
+      })
+    } else await server.listen()
     const channel =
       process.env.PLAYWRIGHT_CHANNEL ?? (process.env.CI ? undefined : `chrome`)
     browser = await chromium.launch({
@@ -94,7 +142,7 @@ export async function startAdapterChromium({
     const page = await context.newPage()
     const errors: Array<string> = []
     page.on(`pageerror`, (error) => errors.push(error.message))
-    const address = server.httpServer!.address()
+    const address = (built ?? server).httpServer!.address()
     if (!address || typeof address === `string`) throw new Error(`No Vite port`)
     await page.goto(`http://127.0.0.1:${address.port}${entry}`)
     await page.waitForFunction((name) => name in window, ready)
@@ -127,6 +175,7 @@ export async function startAdapterChromium({
         await withOracleCleanup(
           () => browser!.close(),
           [
+            () => built?.close(),
             () => server!.close(),
             () => rm(cacheDir, { recursive: true, force: true }),
           ],
@@ -138,6 +187,7 @@ export async function startAdapterChromium({
       throw error
     }, [
       () => browser?.close(),
+      () => built?.close(),
       () => server?.close(),
       () => rm(cacheDir, { recursive: true, force: true }),
     ])

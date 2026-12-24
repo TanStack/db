@@ -45,14 +45,45 @@ import {
   persistedPeerOnDemandGrammar,
   persistedReadUnhydratedGrammar,
 } from '../../db/tests/sync-metadata-session-oracle'
+import { BrowserCollectionCoordinator } from '../../browser-db-sqlite-persistence/src/browser-coordinator'
+import { createSQLiteDriver } from './sync-metadata-session-sqlite-driver'
 import {
   PersistedOperationFailed,
-  createSQLiteDriver,
+  createSQLiteRecoveryDriver,
   restoreMetadataKey,
-} from './sync-metadata-session-sqlite-driver'
+} from './sync-metadata-session-sqlite-recovery-driver'
 import { createEventGate } from './persisted-support'
 import type { Observation } from '../../db/tests/oracle-property'
 import type { RecoverySchedule } from '../../db/tests/sync-metadata-recovery-oracle'
+
+/**
+ * The coordinator's gap reply (`rpc:pullSince:res`) names the changed and
+ * deleted keys, and its replay `deltas` are optional. The browser coordinator
+ * forwards the deltas that SQLite records, so a real reply is detailed. A
+ * history that needs the keys-only reply form sets this switch: the receiver
+ * then gets the same SQLite reply without its optional deltas, which is the
+ * form a coordinator that does not forward replay sends.
+ */
+let omitReplayDeltas = false
+const forwardPullSince = BrowserCollectionCoordinator.prototype.pullSince
+BrowserCollectionCoordinator.prototype.pullSince = async function (
+  this: BrowserCollectionCoordinator,
+  ...args: Parameters<BrowserCollectionCoordinator[`pullSince`]>
+) {
+  const response = await forwardPullSince.apply(this, args)
+  if (!omitReplayDeltas || !response.ok || response.requiresFullReload)
+    return response
+  const { deltas: _omitted, ...keysOnly } = response
+  return keysOnly
+}
+
+/**
+ * Row metadata exists only with its row (decision 23): `metadata.row.set`
+ * throws for a missing row, and a receiving tab applies a peer's row metadata
+ * only to rows it holds. A history that names metadata for a second key
+ * first has a peer write this row, which the receiver holds.
+ */
+const secondRow = { id: 2, v: `second row` }
 
 /**
  * The recovery oracle (`sync-metadata-recovery-oracle.ts`) holds a recovery
@@ -90,6 +121,136 @@ const scheduleRuns = (observations: ReadonlyArray<Observation>) =>
 const comparedItsCut = (run: ScheduleRun) =>
   run.sawPhase && run.checkpoints >= 7
 
+// Any changed row exceeds this configured journal limit. SQLite returns an
+// unnamed recovery response, so the model's D15 premise still holds when
+// production can skip an exact local journal echo.
+const createRecoveryDriver = () =>
+  createSQLiteDriver(persistedPeerOnDemandGrammar, undefined, 0)
+type RecoveryHostDriver = Awaited<ReturnType<typeof createRecoveryDriver>>
+
+/**
+ * Runs the plan's schedules in order and observes each one. A calibration
+ * passes `stopAfter` and a wrong host for one schedule: the run stops after
+ * that schedule, so the first failure the check sees is that schedule's.
+ */
+async function observeSchedules(
+  batch: ReadonlyArray<RecoverySchedule>,
+  observe: (checkpoint: string, value: unknown) => void,
+  createFor: (
+    schedule: RecoverySchedule,
+    index: number,
+  ) => Promise<RecoveryHostDriver> = createRecoveryDriver,
+  stopAfter = batch.length - 1,
+) {
+  for (const [index, schedule] of batch.entries()) {
+    if (index > stopAfter) return
+    let run: ScheduleRun
+    try {
+      const outcome = await runRecoverySchedule(schedule, () =>
+        createFor(schedule, index),
+      )
+      run = {
+        schedule: stateOf(schedule),
+        failure: null,
+        sawPhase: outcome.events.includes(schedule.phase),
+        checkpoints: outcome.checkpoints,
+      }
+    } catch (error) {
+      // Only the schedule's first differing cut is the observation the law
+      // judges. A setup, timing or cleanup failure (an AggregateError with
+      // cleanup failures, or any other cause) surfaces as itself.
+      if (
+        error instanceof AggregateError ||
+        !(error instanceof Error) ||
+        !(error.cause instanceof RecoveryComparisonError)
+      )
+        throw error
+      run = {
+        schedule: stateOf(schedule),
+        failure: error.message,
+        sawPhase: false,
+        checkpoints: 0,
+      }
+    }
+    observe(`schedule`, run)
+  }
+}
+
+/**
+ * Wrong hosts for the calibrations. Each reports a wrong row-1 metadata value
+ * only inside the window that one cut owns, so the check can reject it only
+ * if that cut compares source reads there: while the recovery is held at its
+ * boundary (before application), or after cleanup has started (where the
+ * expected reads are those of an empty sync run).
+ */
+const misreportRowMetadata = (
+  actual: ReturnType<RecoveryHostDriver[`observe`]>,
+  value: string,
+) => ({
+  ...actual,
+  rowMetadata: { ...actual.rowMetadata, 1: { corrupt: value } },
+})
+async function misreportWhileHeld(): Promise<RecoveryHostDriver> {
+  const driver = await createRecoveryDriver()
+  const hold = driver.holdRecovery
+  const observe = driver.observe
+  let holding = false
+  return Object.assign(driver, {
+    holdRecovery: (phase: RecoverySchedule[`phase`]) => {
+      const gate = hold(phase)
+      return {
+        reached: gate.reached.then(() => {
+          holding = true
+        }),
+        release: () => {
+          holding = false
+          gate.release()
+        },
+      }
+    },
+    observe: () =>
+      holding
+        ? misreportRowMetadata(observe(), `before application`)
+        : observe(),
+  })
+}
+async function misreportAfterCleanup(): Promise<RecoveryHostDriver> {
+  const driver = await createRecoveryDriver()
+  const stop = driver.stopSource
+  const observe = driver.observe
+  let ended = false
+  return Object.assign(driver, {
+    stopSource: () => {
+      const pending = stop()
+      ended = true
+      return pending
+    },
+    observe: () =>
+      ended ? misreportRowMetadata(observe(), `stale recovery`) : observe(),
+  })
+}
+const scheduleIndex = (selected: Omit<RecoverySchedule, `value`>) =>
+  recoverySchedulesOf(0).findIndex(
+    (schedule) =>
+      schedule.phase === selected.phase &&
+      schedule.interruption === selected.interruption &&
+      schedule.bare === selected.bare,
+  )
+const wrongScheduleCalibrations = recoveryPhases.flatMap((phase) => [
+  {
+    name: `wrong source metadata while the recovery is held at ${phase}`,
+    selected: { phase, interruption: `seed`, bare: false } as const,
+    difference: `held ${phase}: `,
+    create: misreportWhileHeld,
+  },
+  {
+    name: `stale source metadata after cleanup interrupts ${phase}`,
+    selected: { phase, interruption: `cleanup`, bare: true } as const,
+    difference: `cleanup started during ${phase}: `,
+    create: misreportAfterCleanup,
+  },
+])
+
 oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
   id: property,
   law: {
@@ -113,39 +274,7 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
   },
   resolve: recoverySchedulesOf,
   model: (batch) => batch.map(stateOf),
-  driver: async (batch, observe) => {
-    for (const schedule of batch) {
-      let run: ScheduleRun
-      try {
-        const outcome = await runRecoverySchedule(schedule, () =>
-          createSQLiteDriver(persistedPeerOnDemandGrammar),
-        )
-        run = {
-          schedule: stateOf(schedule),
-          failure: null,
-          sawPhase: outcome.events.includes(schedule.phase),
-          checkpoints: outcome.checkpoints,
-        }
-      } catch (error) {
-        // Only the schedule's first differing cut is the observation the law
-        // judges. A setup, timing or cleanup failure (an AggregateError with
-        // cleanup failures, or any other cause) surfaces as itself.
-        if (
-          error instanceof AggregateError ||
-          !(error instanceof Error) ||
-          !(error.cause instanceof RecoveryComparisonError)
-        )
-          throw error
-        run = {
-          schedule: stateOf(schedule),
-          failure: error.message,
-          sawPhase: false,
-          checkpoints: 0,
-        }
-      }
-      observe(`schedule`, run)
-    }
-  },
+  driver: (batch, observe) => observeSchedules(batch, observe),
   check: (_batch, observations, owed) => {
     const runs = scheduleRuns(observations)
     for (const [index, run] of runs.entries()) {
@@ -203,6 +332,31 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
         )
       },
     },
+    // The held cut compares source reads before application, and the
+    // cleanup cut compares stale reads with an empty sync run. A wrong value
+    // that exists only inside one of those windows must fail at that cut.
+    ...wrongScheduleCalibrations.map(
+      ({ name, selected, difference, create }) => {
+        const target = scheduleIndex(selected)
+        return {
+          name,
+          history: { constructed: `every recovery schedule` },
+          law: `recovery preserves the session model's reads and metadata`,
+          difference,
+          driver: (
+            batch: Array<RecoverySchedule>,
+            observe: (checkpoint: string, value: unknown) => void,
+          ) =>
+            observeSchedules(
+              batch,
+              observe,
+              (_schedule, index) =>
+                index === target ? create() : createRecoveryDriver(),
+              target,
+            ),
+        }
+      },
+    ),
   ],
   timeout: 120_000,
 })
@@ -213,6 +367,12 @@ oracleProperty<number, Array<string>, Array<RecoverySchedule>>({
  * metadata after an unknown notice. A known cache read keeps a named clear
  * (D18). Under D21, an update that aborts before handoff contributes neither
  * the row nor its recovery metadata to the source's next read.
+ *
+ * Row 1 stays outside this tab's view until the recovery loads it. A peer's
+ * named metadata write of row 1 therefore lands on the stored row, and this
+ * tab reads no metadata for row 1 until it loads the row (D23, and the
+ * maintainer decision of 2026-12-10). The histories check that premise in
+ * storage before the failed read.
  */
 const baselineRecoveryStates = [
   `cached baseline`,
@@ -332,7 +492,9 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
  * A named metadata write leaves an earlier unknown row change for the next
  * read that covers the row. That row can still supersede a later seed.
  * A rejected gap pull falls back to a storage read. The triggering notice
- * still supplies the metadata it names for a different, undemanded key.
+ * still supplies the metadata it names for a different row. Under decision
+ * 23 that row exists and this tab holds it: the peer delivered it with its
+ * stream position.
  * A metadata-only notice preserves an earlier completed row comparison.
  * An ordinary bounded cache read can still leave the row open to a seed.
  * A local row update settles the older gap while keeping the seed metadata
@@ -341,8 +503,8 @@ const reloadAuthorityLaw = `a reload establishes authority separately for each o
 oracleProperty<ReloadAuthorityHistory, unknown>({
   id: `sync-metadata-session.sqlite-reload-object-authority`,
   law: {
-    statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Detailed replay applies the collection metadata it names. When the gap pull fails, a durable reload recovers missed rows and the triggering notice can still supply metadata for an undemanded key. These rules apply while demand is active and after it retires.`,
-    authority: `Sync metadata session decisions D4, D5, D9, D11, D15 and D18.`,
+    statement: `An unknown reload promotes changed row data and changed metadata independently. A named row write supersedes the earlier row seed even when the value agrees. Detailed replay applies the collection metadata it names. When the gap pull fails, a durable reload recovers missed rows and the triggering notice still supplies the metadata it names for a second row this tab holds. These rules apply while demand is active and after it retires.`,
+    authority: `Sync metadata session decisions D4 (a hydration seed is older than every source write, so it never supersedes one), D5 (a source insert names the whole row, and an insert equal to a row only a seed supplied is an insert), D9 (cached rows are seeds, and an equal re-insert keeps metadata), D11 (a peer's write in this run is a source write, and the last source write wins), D15 (when this tab cannot tell what a source wrote, a stored row or metadata that differs from what it holds was written and an unchanged seed stays one), D18 (after notices that name their keys, metadata no source wrote in this run stays as this tab shows it) and D23 (row metadata exists only with its row, so the triggering notice names metadata for a row the peer wrote and this tab holds, and a receiving tab applies a peer's row metadata only to rows it holds).`,
     limits: `One on-demand cached row, a named notice or full reload over real Node SQLite, and a later source insert or DbClient seed. The detailed replay case supplies recorded SQLite deltas through the optional coordinator response. An unrelated hydration seed allows a reload to remain held by an optimistic transaction. A new demand can first read a row after a metadata-only notice.`,
   },
   owns: [
@@ -486,17 +648,20 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
       : row === `changed row`
         ? { id: 1, v: { peer: value } }
         : cachedRow
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      preloadDemand: !metadataOnly && !unseenRow,
-      recordRecoveryInputs: false,
-      includeReplayDetails: replayed,
-      beforePullSince: () => {
-        if (!pullFailure.planned) return
-        pullFailure.planned = false
-        pullFailure.thrown = true
-        throw new Error(`the peer could not answer the gap pull`)
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        preloadDemand: !metadataOnly && !unseenRow,
+        recordRecoveryInputs: false,
+        includeReplayDetails: replayed,
+        beforePullSince: () => {
+          if (!pullFailure.planned) return
+          pullFailure.planned = false
+          pullFailure.thrown = true
+          throw new Error(`the peer could not answer the gap pull`)
+        },
       },
-    })
+    )
     const live = () => {
       const { base, rowMetadata, collection } = driver.observe()
       return {
@@ -518,6 +683,11 @@ oracleProperty<ReloadAuthorityHistory, unknown>({
                   key: 3,
                   value: { id: 3, v: `stream position` },
                 },
+            // The triggering notice of the rejected pull names metadata for
+            // row 2, so the receiver holds that row before demand retires.
+            ...(fallback
+              ? [{ type: `insert` as const, key: 2, value: secondRow }]
+              : []),
           ],
         })
       }
@@ -690,8 +860,8 @@ oracleProperty<BaselineHistory, unknown>({
   id: `sync-metadata-session.sqlite-baseline-acceptance`,
   law: {
     statement: `A partial source update after a failed read recovers unobserved durable metadata unless the update writes its own metadata. A known cache read keeps a named metadata clear. After the previous run deletes a seed, that seed cannot veto the next run's recovery. A source commit that aborts before core acceptance leaves no recovery metadata behind.`,
-    authority: `Sync metadata session decisions D4, D9, D12, D15, D18 and D21, and the glossary's sync run invalidation.`,
-    limits: `One on-demand Node SQLite Collection with a cached row outside active demand, one failed subset read, a buffered partial update, and optional prior peer reload, source truncate, or Collection reload after a delete. Cancellation or cleanup can occur in a row-key lookup before acceptance. The receipt comparison precedes later gap recovery.`,
+    authority: `Sync metadata session decisions D4 (a hydration seed is older than every source write), D9 (cached rows are seeds), D12 (a source transaction may stay open across a storage read, and the last write for a key wins), D15 (when this tab cannot tell what a source wrote, a stored row or metadata that differs from what it holds was written), D18 (after notices that name their keys, metadata no source wrote in this run stays as this tab shows it), D21 (a persisted Collection accepts a source transaction when it hands it to core, so an abort before then abandons it) and D23 (row metadata exists only with its row, and a receiving tab applies a peer's row metadata only to rows it holds), the maintainer decision of 2026-12-10 (a tab reads no metadata for a row it lacks in its view), and the glossary's sync run invalidation.`,
+    limits: `One on-demand Node SQLite Collection with a cached row outside active demand, one failed subset read, a buffered partial update, and optional prior peer reload, source truncate, or Collection reload after a delete. Cancellation or cleanup can occur in a row-key lookup before acceptance. The receipt comparison precedes later gap recovery. The two clear histories expect the clear this tab knows at the recovered read, before gap recovery reveals the later durable value; decision 23 says a row this tab does not hold gets its metadata from storage when loaded, so whether the known clear or storage governs that read is open for a maintainer decision.`,
   },
   owns: [`src/persisted.ts#PersistedCollectionRuntime.seedBaselineMetadata`],
   histories: {
@@ -775,31 +945,36 @@ oracleProperty<BaselineHistory, unknown>({
     let cleanupError: string | undefined
     let metadataAtReceipt: unknown
     let rejectedReceipt: { error: unknown } | undefined
-    const driver = await createSQLiteDriver(persistedReadUnhydratedGrammar, {
-      preloadDemand: false,
-      // The earlier no-demand reload reads collection metadata only. This
-      // property checks the later row recovery directly.
-      recordRecoveryInputs: false,
-      sourceCommitController: () =>
-        mode === `cached baseline without an abort signal` ? null : controller,
-      onReceiptApplied: () => {
-        // A later gap recovery can supply new metadata. The receipt
-        // observes the metadata from the failed-read baseline itself.
-        if (keepsClear || reloadsDeletedSeed(mode))
-          metadataAtReceipt = driver.observe().rowMetadata[1]
+    const driver = await createSQLiteRecoveryDriver(
+      persistedReadUnhydratedGrammar,
+      {
+        preloadDemand: false,
+        // The earlier no-demand reload reads collection metadata only. This
+        // property checks the later row recovery directly.
+        recordRecoveryInputs: false,
+        sourceCommitController: () =>
+          mode === `cached baseline without an abort signal`
+            ? null
+            : controller,
+        onReceiptApplied: () => {
+          // A later gap recovery can supply new metadata. The receipt
+          // observes the metadata from the failed-read baseline itself.
+          if (keepsClear || reloadsDeletedSeed(mode))
+            metadataAtReceipt = driver.observe().rowMetadata[1]
+        },
+        onReceiptRejection: (error) => {
+          rejectedReceipt = { error }
+          if (cleanup)
+            cleanupError = error instanceof Error ? error.name : String(error)
+        },
+        beforeRowKeyLookup: (row) => {
+          if (!armed || row.id !== 1) return
+          armed = false
+          if (cleanup) stopping = driver.stopSource()
+          else controller.abort()
+        },
       },
-      onReceiptRejection: (error) => {
-        rejectedReceipt = { error }
-        if (cleanup)
-          cleanupError = error instanceof Error ? error.name : String(error)
-      },
-      beforeRowKeyLookup: (row) => {
-        if (!armed || row.id !== 1) return
-        armed = false
-        if (cleanup) stopping = driver.stopSource()
-        else controller.abort()
-      },
-    })
+    )
     try {
       if (mode === `unobserved peer baseline after truncate`) {
         driver.begin()
@@ -813,7 +988,10 @@ oracleProperty<BaselineHistory, unknown>({
         mode === `unobserved peer baseline clears older metadata`
       ) {
         // The first commit advances the cached stream position. The second
-        // must reach the receiving source as a named metadata-only write.
+        // reaches the receiving source as a named metadata-only write of the
+        // stored row 1, which this tab does not hold: the write lands in
+        // storage, and this tab reads no metadata for row 1 (D23, and the
+        // maintainer decision of 2026-12-10).
         await driver.writeThroughPeerCoordinator({
           mutations: [{ type: `insert`, key: 2, value: { id: 2, v: value } }],
         })
@@ -827,9 +1005,12 @@ oracleProperty<BaselineHistory, unknown>({
             mutations: [],
             rowMetadataMutations: [{ type: `set`, key: 1, value: previous }],
           })
-          if (!isDeepStrictEqual(driver.observe().rowMetadata[1], previous))
+          if (
+            !isDeepStrictEqual(driver.storedRowMetadata?.()[1], previous) ||
+            driver.observe().rowMetadata[1] !== absentMarker
+          )
             throw new Error(
-              `the receiving source missed the named metadata set`,
+              `the named metadata set did not land on the stored row alone`,
             )
           if (keepsClear || mode.endsWith(`clear`)) {
             await driver.writeThroughPeerCoordinator({
@@ -840,9 +1021,10 @@ oracleProperty<BaselineHistory, unknown>({
         }
         if (
           (keepsClear || mode.endsWith(`clear`)) &&
-          driver.observe().rowMetadata[1] !== absentMarker
+          (driver.storedRowMetadata?.()[1] !== absentMarker ||
+            driver.observe().rowMetadata[1] !== absentMarker)
         )
-          throw new Error(`the receiving source missed the metadata clear`)
+          throw new Error(`the metadata clear did not reach the stored row`)
       }
       if (keepsClear) {
         // A later durable value reaches the recovery read with its notice
@@ -1021,8 +1203,12 @@ oracleProperty<BaselineHistory, unknown>({
  * Cleanup ends a sync run. A reload or replay from that run cannot claim a
  * row in the next run. A fresh subset restores a cache seed and a later
  * DbClient seed can supply its row and metadata under D4 and D15. A delayed
- * notice can also echo this Collection's own commit after cleanup. The
- * previous run's rowless metadata was never durable and cannot return (D16).
+ * notice can also echo this Collection's own commit after cleanup. That
+ * commit wrote metadata on the cached row, which is durable with the row
+ * (D23). The restarted run holds no row before its first demand, so it reads
+ * no metadata for the row and the echo gives it none (D23, and the
+ * maintainer decision of 2026-12-10). Its first demand loads the row with the
+ * metadata stored on it.
  */
 const noticeRestartStates = [
   `notice completes before cleanup`,
@@ -1040,19 +1226,21 @@ oracleProperty<
   NoticeRestartHistory,
   {
     hydratedRow: unknown
-    rowlessMetadata?: {
+    ownMetadata?: {
       beforeCleanup: unknown
       durableBeforeCleanup: unknown
       afterCleanup: unknown
       afterNotice: unknown
+      durableAfterNotice: unknown
+      afterDemand: unknown
     }
   }
 >({
   id: `sync-metadata-session.sqlite-notice-across-restart`,
   law: {
-    statement: `An on-demand Collection can hydrate a cached row with a fresh DbClient seed after restarting, even if a reload or replay from its old sync run was waiting to enter the SQLite hydration scope. A delayed notice echoing the Collection's own old commit cannot restore run-only metadata after restart.`,
-    authority: `Project glossary, cleanup and restart. Sync metadata session decisions D4, D9, D15 and D16.`,
-    limits: `Node SQLite, one cached row, and a full reload, detailed replay, or delayed delivery of the Collection's own notice. Reload and replay histories check the next demand and hydration seed. The delayed source notice checks live and durable metadata across cleanup and delivery before the new run's first demand.`,
+    statement: `An on-demand Collection can hydrate a cached row with a fresh DbClient seed after restarting, even if a reload or replay from its old sync run was waiting to enter the SQLite hydration scope. A delayed notice that echoes the Collection's own metadata write from its old sync run gives the restarted Collection no metadata for a row it does not hold; the write stays durable with its row, and the first demand reads it from storage.`,
+    authority: `Project glossary, cleanup and restart. Sync metadata session decisions D4 (a hydration seed is older than every source write), D9 (cached rows are seeds, and a later DbClient seed replaces them), D15 (when this tab cannot tell what a source wrote, only a stored row that differs from the one it holds counts as written) and D23 (row metadata exists only with its row; a receiving tab applies a peer's row metadata only to rows it holds, and a row it does not hold gets its metadata from storage when it is loaded; decision 16's run-only metadata no longer exists), and the maintainer decision of 2026-12-10 (a tab reads no metadata for a row it lacks in its view).`,
+    limits: `Node SQLite, one cached row, and a full reload, detailed replay, or delayed delivery of the Collection's own notice. Reload and replay histories check the next demand and hydration seed. The delayed source notice checks live and durable metadata of the cached row across cleanup and delivery, and then the new run's first demand. The restarted run's startup read already covers the echo's position, so the echo arrives as a late notice and needs no gap reply; a gap reply, if one answered it, would omit its optional replay deltas, so the echo's detailed replay is outside it.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.reloadUnknownWritesUnsafe`,
@@ -1089,13 +1277,15 @@ oracleProperty<
             value: { id: 1, v: { seed: value } },
             metadata: { seed: value },
           },
-    rowlessMetadata:
+    ownMetadata:
       timing === `own notice arrives after restart`
         ? {
             beforeCleanup: { oldRun: value },
-            durableBeforeCleanup: absentMarker,
+            durableBeforeCleanup: { oldRun: value },
             afterCleanup: absentMarker,
             afterNotice: absentMarker,
+            durableAfterNotice: { oldRun: value },
+            afterDemand: { oldRun: value },
           }
         : undefined,
   }),
@@ -1104,22 +1294,20 @@ oracleProperty<
     const released = createEventGate()
     const replay = timing === `detailed replay resumes after restart`
     const ownNotice = timing === `own notice arrives after restart`
-    const keysOnlyReplies: Array<number> = []
     let hold = false
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      includeReplayDetails: replay,
-      recordRecoveryInputs: !ownNotice,
-      observePullSince: (reply) => {
-        if (reply.ok && !reply.requiresFullReload && !reply.deltas)
-          keysOnlyReplies.push(reply.latestRowVersion)
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        includeReplayDetails: replay,
+        recordRecoveryInputs: !ownNotice,
+        beforeHydrationScope: async () => {
+          if (!hold || (replay && !driver.replayedDroppedNotice())) return
+          hold = false
+          entered.resolve()
+          await released.promise
+        },
       },
-      beforeHydrationScope: async () => {
-        if (!hold || (replay && !driver.replayedDroppedNotice())) return
-        hold = false
-        entered.resolve()
-        await released.promise
-      },
-    })
+    )
     const observeFreshSeed = async () => {
       await driver.restoreDemand()
       driver.seed!(1, { id: 1, v: { seed: value } }, { seed: value })
@@ -1128,31 +1316,38 @@ oracleProperty<
     let notice: Promise<void> | undefined
     try {
       if (ownNotice) {
+        // A gap reply, if one answered the echo, has the keys-only form.
+        omitReplayDeltas = true
         // Hold delivery at the receiver, while the real coordinator still
-        // acknowledges and persists the source commit.
+        // acknowledges and persists the source commit. The metadata write
+        // names the cached row, which this run holds (D23).
         const deliver = driver.holdNextSourceNotice()
         driver.begin()
-        driver.rowSet(2, { oldRun: value })
+        driver.rowSet(1, { oldRun: value })
         await driver.commit()
-        const beforeCleanup = driver.observe().rowMetadata[2]
-        const durableBeforeCleanup = driver.storedRowMetadata?.()[2]
+        const beforeCleanup = driver.observe().rowMetadata[1]
+        const durableBeforeCleanup = driver.storedRowMetadata?.()[1]
         await driver.restartSource()
         await driver.flush()
-        const afterCleanup = driver.observe().rowMetadata[2]
-        const earlierReplies = keysOnlyReplies.length
-        const echoVersion = deliver()
+        const afterCleanup = driver.observe().rowMetadata[1]
+        // The held echo reaches the restarted run's own receiver: `deliver`
+        // throws unless the coordinator captured it and the source replaced
+        // its receiver. The restarted run's startup read already covers the
+        // echo's position, so it may arrive as a late notice.
+        const answeredEcho = deliver() > 0
         await driver.flush()
-        observe(`rowless metadata around restart`, {
+        const afterNotice = driver.observe().rowMetadata[1]
+        const durableAfterNotice = driver.storedRowMetadata?.()[1]
+        await driver.restoreDemand()
+        observe(`own metadata around restart`, {
           beforeCleanup,
           durableBeforeCleanup,
           afterCleanup,
-          afterNotice: driver.observe().rowMetadata[2],
+          afterNotice,
+          durableAfterNotice,
+          afterDemand: driver.observe().rowMetadata[1],
         })
-        if (
-          keysOnlyReplies.length === earlierReplies + 1 &&
-          keysOnlyReplies[earlierReplies] === echoVersion
-        )
-          observe(`restart timing`, timing)
+        if (answeredEcho) observe(`restart timing`, timing)
         return
       }
       if (replay) {
@@ -1201,6 +1396,7 @@ oracleProperty<
       released.resolve()
       await notice?.catch(() => {})
       await driver.cleanup()
+      omitReplayDeltas = false
     }
   },
   check: ({ timing }, trace, expected) => {
@@ -1216,14 +1412,14 @@ oracleProperty<
         noticeRestartLaw,
       )
     const actualMetadata = trace.find(
-      ({ checkpoint }) => checkpoint === `rowless metadata around restart`,
+      ({ checkpoint }) => checkpoint === `own metadata around restart`,
     )?.value
-    if (!isDeepStrictEqual(actualMetadata, expected.rowlessMetadata))
+    if (!isDeepStrictEqual(actualMetadata, expected.ownMetadata))
       return violation(
-        `rowless metadata around restart`,
-        `an old source notice restored run-only metadata`,
+        `own metadata around restart`,
+        `an old source notice gave metadata to a row the restarted run does not hold, or the metadata left its row`,
         noticeRestartLaw,
-        { actual: actualMetadata, expected: expected.rowlessMetadata },
+        { actual: actualMetadata, expected: expected.ownMetadata },
       )
     const actual = trace.find(
       ({ checkpoint }) => checkpoint === `hydrated row`,
@@ -1262,10 +1458,13 @@ oracleProperty<
 })
 
 /**
- * A peer can write metadata for a key without a row (D11 and D16). A
- * notice that also changes a public row makes the receiver read storage.
- * That row read cannot supply the absent key's metadata. Read the source
- * at the subscriber callback and again after the receiver settles.
+ * A peer names a metadata write for row 2 while the same notice may change
+ * row 1 (D11). A notice that changes a public row makes the receiver read
+ * storage for that row, and the read must not lose row 2's named metadata.
+ * Row metadata exists only with its row (D23), so row 2 is a row this tab
+ * holds: a row the peer wrote with its first metadata, a held DbClient seed,
+ * or a durable row the source updated over its seed. Read the source at the
+ * subscriber callback and again after the receiver settles.
  */
 const namedMetadataOnReloadLaw = `a named metadata write survives the receiving row reread`
 const peerMetadataEdits = [`set`, `clear`] as const
@@ -1319,8 +1518,8 @@ oracleProperty<NamedMetadataReload, NamedMetadataReloadExpected>({
   id: `sync-metadata-session.sqlite-named-metadata-alongside-row-reload`,
   law: {
     statement: `A named metadata write reaches the receiving source even when its value already agrees or the same notice requires a reread of a different row. Subscribers see the named metadata with the changed row. A later seed can supply unwritten row data while preserving named metadata.`,
-    authority: `Sync metadata session decisions D11 (named writes) and D16 (run-only metadata), and the Collection subscription contract for one commit.`,
-    limits: `Node SQLite, one on-demand receiver with active or retired demand and one named set or clear of metadata for an absent key, held seed, or durable row with prior hydration metadata.`,
+    authority: `Sync metadata session decisions D9 (cached rows and DbClient seeds are seeds, and a later seed governs unwritten objects), D11 (a peer's write in this run is a source write, and the last source write wins), D18 (metadata no source wrote in this run stays as this tab shows it) and D23 (row metadata exists only with its row: metadata.row.set throws when its row is missing, and a receiving tab applies a peer's row metadata only to rows it holds; decision 16's run-only metadata for a missing row no longer exists), and the Collection subscription contract for one commit.`,
+    limits: `Node SQLite, one on-demand receiver with active or retired demand and one named set or clear of metadata for a row the peer wrote and delivered before demand retires, a held seed, or a durable row with prior hydration metadata. Metadata for a row this tab does not hold is outside it.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.invalidateFromCommittedTxUnsafe`,
@@ -1390,9 +1589,12 @@ oracleProperty<NamedMetadataReload, NamedMetadataReloadExpected>({
   },
   driver: async (history, observe) => {
     const { demand, changesRow, covered, edit, heldSeed, value } = history
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      recordRecoveryInputs: false,
-    })
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        recordRecoveryInputs: false,
+      },
+    )
     let unsubscribe: (() => void) | undefined
     try {
       await driver.writeThroughPeerCoordinator({
@@ -1429,8 +1631,11 @@ oracleProperty<NamedMetadataReload, NamedMetadataReloadExpected>({
       } else if (heldSeed) {
         driver.seed!(2, { id: 2, v: { first: value } }, { older: value })
       } else {
+        // The peer writes row 2 and its first metadata, which the receiver
+        // holds before demand retires. A transaction applies its rows, then
+        // its metadata, so the metadata lands on row 2.
         await driver.writeThroughPeerCoordinator({
-          mutations: [],
+          mutations: [{ type: `insert`, key: 2, value: secondRow }],
           rowMetadataMutations: [
             { type: `set`, key: 2, value: { older: value } },
           ],
@@ -1524,16 +1729,23 @@ oracleProperty<NamedMetadataReload, NamedMetadataReloadExpected>({
 
 /**
  * D11 orders each source write to a row and its metadata. A deletion clears
- * earlier metadata. A later explicit set still belongs to the current sync
- * run, even after the row disappears (D16). Only metadata on a durable row
- * returns after restart. Compare the real local-mutation notice and SQLite
- * replay with the receiving Collection's publication and restored state.
+ * earlier metadata. Row metadata exists only with its row (D23), so a
+ * transaction cannot set metadata on a row it has deleted: the sync API
+ * throws. Independent transactions can still order a legal set after its
+ * row's delete: the peer sets row 1's metadata in an open transaction while
+ * row 1 exists, and an inner transaction deletes the row and commits first
+ * (D6). The coordinator then commits the delete and, after it, the set.
+ * Under D23 that set applies to a missing row and is dropped, so no
+ * publication, live read, storage, restart, or replay shows it. Metadata on a
+ * retained row returns after restart. Compare the real local-mutation notice
+ * and SQLite replay with the receiving Collection's publication and restored
+ * state.
  */
 const peerMetadataOrderLaw = `peer delivery preserves the order of row and metadata writes`
 const orderedPeerMetadataCuts = [
   `local mutations set then delete`,
   `committed transaction set then delete`,
-  `committed transaction delete then set`,
+  `a later transaction sets metadata after its row's delete`,
   `committed transaction clears metadata on a retained row`,
   `local mutations keep the written row`,
   `local mutations recreate the deleted row`,
@@ -1545,9 +1757,9 @@ type OrderedPeerMetadata = {
 oracleProperty<OrderedPeerMetadata, unknown>({
   id: `sync-metadata-session.sqlite-ordered-peer-metadata`,
   law: {
-    statement: `A peer's row delete clears earlier metadata, and an explicit set after the delete is visible only in the current sync run. A metadata write on a retained row also survives restart. Live delivery and detailed SQLite replay preserve the same effective metadata writes.`,
-    authority: `Sync metadata session decisions D11 (last source write) and D16 (run-only metadata), and the Collection subscription contract for one publication.`,
-    limits: `Two native SQLite-backed on-demand Collections, one same-key delete or update batch, a live notice, detailed storage replay, and a restart. No leader change or browser storage claims beyond this driver.`,
+    statement: `A peer's row delete clears earlier metadata, and a metadata set that a later transaction applies after its row's delete is dropped: no publication, live read, stored row, restart, or replay shows it. A metadata write on a retained row also survives restart. Live delivery and detailed SQLite replay preserve the same effective metadata writes.`,
+    authority: `Sync metadata session decisions D6 (sync transactions are independent and apply in commit order), D11 (among source writes the last one wins) and D23 (row metadata exists only with its row: metadata.row.set throws when its row is missing at the call, metadata.row.get is undefined while the row is missing, and a metadata write that applies after its row's delete is dropped, so a later recreation does not revive it; this retires decision 16's run-only metadata), and the Collection subscription contract for one publication. Implementation choice (2026-12-17): the replay journal's literal entries are internal, so the two-transaction history compares the effect of replaying them in order, not the entries; the journal may still list a set that lands after its row's delete.`,
+    limits: `Two native SQLite-backed on-demand Collections, one same-key delete or update batch, or a delete followed by a metadata-only transaction, a live notice, detailed storage replay, and a restart. The two-transaction history submits the coordinator's commits directly, as the peer's independent transactions would reach it. No leader change or browser storage claims beyond this driver.`,
   },
   owns: [
     `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.applyLocalMutationsOnce`,
@@ -1576,9 +1788,8 @@ oracleProperty<OrderedPeerMetadata, unknown>({
       cut === `local mutations recreate the deleted row` ||
       clearsMetadata
     const local = cut.startsWith(`local mutations`)
-    const hasMetadata =
-      (keepsRow && !clearsMetadata) ||
-      cut === `committed transaction delete then set`
+    // A set applied after its row's delete is dropped (D23).
+    const hasMetadata = keepsRow && !clearsMetadata
     // A retained row keeps the cached fields of a partial update. An
     // earlier delete removes those fields before a later update.
     const row =
@@ -1607,17 +1818,20 @@ oracleProperty<OrderedPeerMetadata, unknown>({
     }
   },
   driver: async ({ cut, value }, observe) => {
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      recordRecoveryInputs: false,
-    })
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        recordRecoveryInputs: false,
+      },
+    )
     const read = () => {
       const { base, rowMetadata } = driver.observe()
       return { row: base[1], metadata: rowMetadata[1] }
     }
     let unsubscribe: (() => void) | undefined
     try {
-      // Deliver the initial stream position before the tested write. A
-      // missed-prefix snapshot would lose otherwise known run-only metadata.
+      // Deliver the initial stream position before the tested write, so each
+      // tested write reaches the receiver as a contiguous named notice.
       await driver.writeThroughPeerCoordinator({
         mutations: [
           { type: `insert`, key: 3, value: { id: 3, v: `stream position` } },
@@ -1634,6 +1848,30 @@ oracleProperty<OrderedPeerMetadata, unknown>({
         metadataChanged: true,
       }
       const remove = { type: `delete` as const, key: 1, value: cachedRow }
+      // The inner transaction's delete commits first; the outer transaction's
+      // set, made while row 1 existed, commits after it.
+      const replayDeleteThenSet = async () => {
+        const removal = await driver.writeThroughPeerCoordinator({
+          mutations: [remove],
+        })
+        const set = await driver.writeThroughPeerCoordinator({
+          mutations: [],
+          rowMetadataMutations: [
+            { type: `set`, key: 1, value: update.metadata },
+          ],
+        })
+        // Compare the journal's replay effect, not its entries. Replayed in
+        // order, the second entry's set lands after the first entry deleted
+        // row 1, so it is dropped (decision 23) even if the journal lists it.
+        return removal && set
+          ? [
+              ...removal,
+              ...set.filter(
+                (mutation) => mutation.type !== `set` || mutation.key !== 1,
+              ),
+            ]
+          : undefined
+      }
       const writeMutation = { ...update, mutationId: `write-metadata` }
       const deleteMutation = { ...remove, mutationId: `delete-row` }
       const transport = cut.startsWith(`local mutations`)
@@ -1644,22 +1882,19 @@ oracleProperty<OrderedPeerMetadata, unknown>({
                 ? [deleteMutation, writeMutation]
                 : [writeMutation],
           )
-        : {
-            notice: undefined,
-            replay: await driver.writeThroughPeerCoordinator(
-              cut === `committed transaction set then delete`
-                ? { mutations: [update, remove] }
-                : cut ===
-                    `committed transaction clears metadata on a retained row`
-                  ? { mutations: [{ ...update, metadata: undefined }] }
-                  : {
-                      mutations: [remove],
-                      rowMetadataMutations: [
-                        { type: `set`, key: 1, value: update.metadata },
-                      ],
-                    },
-            ),
-          }
+        : cut === `a later transaction sets metadata after its row's delete`
+          ? {
+              notice: undefined,
+              replay: await replayDeleteThenSet(),
+            }
+          : {
+              notice: undefined,
+              replay: await driver.writeThroughPeerCoordinator(
+                cut === `committed transaction set then delete`
+                  ? { mutations: [update, remove] }
+                  : { mutations: [{ ...update, metadata: undefined }] },
+              ),
+            }
       const live = read()
       const durable = {
         row: driver.storedRows?.()[1],
@@ -1703,8 +1938,15 @@ oracleProperty<OrderedPeerMetadata, unknown>({
 
 // The missed notice and the delivered notice give the receiver different
 // information. A keys-only pull can repair the missed durable row, but only
-// the delivered notice names a rowless metadata write or an equal row write.
-// At a newer watermark, a later durable write to that key must win.
+// the delivered notice names the trigger's write: an equal row write, or a
+// metadata write for a second row this tab holds. At a newer watermark, a
+// later durable write to that key must win.
+//
+// Decision 23 keeps row metadata with its row, so a peer's metadata write
+// names a row the peer and this tab hold: `metadata.row.set` throws for a
+// missing row, and a receiving tab applies a peer's row metadata only to rows
+// it holds. The second-row histories therefore deliver row 2 with the stream
+// position, before demand retires, and their metadata is durable with it.
 const namedGapRoutes = [
   `keys only`,
   `detailed`,
@@ -1717,12 +1959,12 @@ type NamedGapHistory = {
   demand: (typeof namedGapDemands)[number]
   route: (typeof namedGapRoutes)[number]
   trigger:
-    | `rowless metadata`
-    | `rowless metadata after equal row`
-    | `rowless metadata before unrelated write`
-    | `rowless metadata before later set`
-    | `rowless metadata before later clear`
-    | `rowless metadata before metadata-free insert`
+    | `second-row metadata`
+    | `second-row metadata after equal row`
+    | `second-row metadata before unrelated write`
+    | `second-row metadata before later set`
+    | `second-row metadata before later clear`
+    | `second-row metadata before metadata-free insert`
     | `equal row`
     | `metadata before a later write`
     | `metadata before a later delete`
@@ -1732,7 +1974,7 @@ type NamedGapHistory = {
 }
 const namedGapCases = namedGapDemands.flatMap((demand) => {
   const atTrigger = namedGapRoutes.flatMap((route) =>
-    ([`rowless metadata`, `equal row`] as const).map((trigger) => ({
+    ([`second-row metadata`, `equal row`] as const).map((trigger) => ({
       demand,
       route,
       trigger,
@@ -1745,14 +1987,14 @@ const namedGapCases = namedGapDemands.flatMap((demand) => {
     {
       demand,
       route: `keys only`,
-      trigger: `rowless metadata after equal row`,
+      trigger: `second-row metadata after equal row`,
       laterWriteCut: null,
       priorLocalMetadata: false,
     },
     {
       demand,
       route: `keys only`,
-      trigger: `rowless metadata`,
+      trigger: `second-row metadata`,
       laterWriteCut: null,
       priorLocalMetadata: true,
     },
@@ -1761,10 +2003,10 @@ const namedGapCases = namedGapDemands.flatMap((demand) => {
         [
           `metadata before a later write`,
           `metadata before a later delete`,
-          `rowless metadata before unrelated write`,
-          `rowless metadata before later set`,
-          `rowless metadata before later clear`,
-          `rowless metadata before metadata-free insert`,
+          `second-row metadata before unrelated write`,
+          `second-row metadata before later set`,
+          `second-row metadata before later clear`,
+          `second-row metadata before metadata-free insert`,
         ] as const
       ).map((trigger) => ({
         demand,
@@ -1803,16 +2045,16 @@ const rereadPeerRow = (value: number) => ({
 })
 const observesEarlierPublication = ({ route, trigger }: NamedGapHistory) =>
   (route === `detailed` || route === `rejected`) &&
-  trigger === `rowless metadata`
-const namesRowlessMetadata = ({ trigger }: NamedGapHistory) =>
-  trigger.startsWith(`rowless metadata`)
+  trigger === `second-row metadata`
+const namesSecondRowMetadata = ({ trigger }: NamedGapHistory) =>
+  trigger.startsWith(`second-row metadata`)
 
 oracleProperty<NamedGapHistory, unknown>({
   id: `sync-metadata-session.sqlite-named-gap-trigger`,
   law: {
-    statement: `Gap recovery preserves the delivered notice's named row and metadata authority, even when the coordinator certifies only an earlier prefix. Rowless metadata remains visible in the live sync run, including after a metadata-free insert, and a named peer write can replace local metadata for a missing row. A later write to an unrelated key leaves that named metadata in place. A later metadata write or clear of the same key wins. After recovery, the next contiguous metadata-only notice can publish while the pull service is held. A later hydration chunk cannot replace a named row even if its write left the row equal.`,
-    authority: `Sync metadata session decisions D4, D5, D9, D11, D15 and D16, and the project glossary's exact-ID reconciliation boundary.`,
-    limits: `The native SQLite coordinator drops one real notice before a live trigger. Both active and retired demand cover the cached row. The detailed control supplies real stored deltas; the rejected control fails the pull. Both observe the earlier row's separate publication. The controlled prefix reply was captured from SQLite before the trigger. The ahead cuts add a durable write or delete around the reply. A metadata-free insert before the reply is followed by an unrelated row reread. The equal missed row has a contiguous follow-up notice while any additional pull is held. Equal named-row histories compare a later hydration chunk.`,
+    statement: `Gap recovery preserves the delivered notice's named row and metadata authority, even when the coordinator certifies only an earlier prefix. Named metadata for a second row this tab holds stays with that row through recovery, live and durable alike, and a named peer write replaces this tab's earlier local metadata for it. A later write to an unrelated key, or a later insert of its row that does not change metadata, leaves that named metadata in place. A later metadata write or clear of the same key wins. After recovery, the next contiguous metadata-only notice can publish while the pull service is held. A later hydration chunk cannot replace a named row even if its write left the row equal.`,
+    authority: `Sync metadata session decisions D4 (a hydration seed is older than every source write, so it never supersedes one), D5 (a source insert names the whole row and replaces a row that only a seed supplied), D6 (accepted transactions apply in commit order), D9 (cached rows are seeds), D11 (a peer's write in this run is a source write, and the last source write wins), D15 (when this tab cannot tell what a source wrote, only a stored row that differs from the one it holds counts as written) and D23 (row metadata exists only with its row: metadata.row.set throws when its row is missing, metadata.row.get is undefined while the row is missing, and a receiving tab applies a peer's row metadata only to rows it holds; decision 16's run-only metadata for a missing row no longer exists); the persisted transaction format (a mutation envelope replaces or deletes the row's metadata only when it sets metadataChanged); the project glossary's exact-ID reconciliation boundary.`,
+    limits: `The native SQLite coordinator drops one real notice before a live trigger. Both active and retired demand cover the cached row and, in the second-row histories, row 2, which the stream-position commit delivers before demand retires. The keys-only and certified-prefix routes receive SQLite's reply without its optional replay deltas; the detailed control keeps real stored deltas; the rejected control fails the pull. Both observe the earlier row's separate publication. The controlled prefix reply was captured from SQLite before the trigger. The ahead cuts add a durable write or delete around the reply. A metadata-free insert before the reply is followed by an unrelated row reread. The equal missed row has a contiguous follow-up notice while any additional pull is held. Equal named-row histories compare a later hydration chunk. Metadata for a row this tab does not hold is outside these histories.`,
   },
   owns: [
     `src/persisted.ts#PersistedCollectionRuntime.processCommittedTxUnsafe`,
@@ -1850,17 +2092,22 @@ oracleProperty<NamedGapHistory, unknown>({
   model: (history) => {
     const { trigger, priorLocalMetadata, value } = history
     // The named writes in the history determine expected source authority. A
-    // rowless metadata set never creates a durable row. A later durable write
-    // to a covered row replaces both its value and the earlier named metadata.
+    // later durable write to a covered row replaces both its value and the
+    // earlier named metadata (D11). Row metadata lives with its row (D23), so
+    // the metadata this tab reads for a held row is the metadata stored with
+    // it: a later set supplies its value, and a later clear or a delete of
+    // the row leaves none. The later insert envelope of row 2 carries no
+    // `metadataChanged`, so it replaces the row's value and leaves the row's
+    // metadata as the trigger named it.
     const equal = trigger === `equal row`
-    const equalMissedRow = trigger === `rowless metadata after equal row`
-    const unrelated = trigger === `rowless metadata before unrelated write`
+    const equalMissedRow = trigger === `second-row metadata after equal row`
+    const unrelated = trigger === `second-row metadata before unrelated write`
     const newer = trigger === `metadata before a later write`
     const removed = trigger === `metadata before a later delete`
-    const laterSet = trigger === `rowless metadata before later set`
-    const laterClear = trigger === `rowless metadata before later clear`
+    const laterSet = trigger === `second-row metadata before later set`
+    const laterClear = trigger === `second-row metadata before later clear`
     const laterInsert =
-      trigger === `rowless metadata before metadata-free insert`
+      trigger === `second-row metadata before metadata-free insert`
     const checksFollowingReread =
       laterInsert && history.laterWriteCut === `before pull reply`
     const row =
@@ -1871,37 +2118,40 @@ oracleProperty<NamedGapHistory, unknown>({
           : removed
             ? absentMarker
             : namedGapMissedRow(value)
+    const metadata = equal
+      ? undefined
+      : newer || laterSet
+        ? { newer: value }
+        : removed || laterClear
+          ? absentMarker
+          : { trigger: value }
     return {
       rowBeforeNotice: cachedRow,
-      rowBeforeInsert: laterInsert ? absentMarker : undefined,
-      rowlessMetadataBeforeNotice: namesRowlessMetadata(history)
-        ? priorLocalMetadata
-          ? { local: value }
-          : absentMarker
+      // Row 2 is held in both demands. Local metadata written on it before
+      // the gap is this tab's own source write.
+      secondRowBeforeNotice: namesSecondRowMetadata(history)
+        ? {
+            row: secondRow,
+            metadata: priorLocalMetadata ? { local: value } : absentMarker,
+          }
         : undefined,
+      // Detailed replay applies the missed transaction before the trigger
+      // (D6, commit order). The rejected pull falls back to one storage read,
+      // which already holds both durable writes.
       earlierPublication: observesEarlierPublication(history)
-        ? { row: namedGapMissedRow(value), metadata: absentMarker }
+        ? {
+            row: namedGapMissedRow(value),
+            metadata:
+              history.route === `rejected` ? { trigger: value } : absentMarker,
+          }
         : undefined,
       settlement: {
         row,
-        addedRow: laterInsert
-          ? history.demand === `active`
-            ? laterMetadataFreeRow(value)
-            : absentMarker
-          : undefined,
+        // The metadata-free insert replaces held row 2 in either demand.
+        addedRow: laterInsert ? laterMetadataFreeRow(value) : undefined,
         durableAddedRow: laterInsert ? laterMetadataFreeRow(value) : undefined,
-        metadata: equal
-          ? undefined
-          : newer || laterSet
-            ? { newer: value }
-            : removed || laterClear
-              ? absentMarker
-              : { trigger: value },
-        durableMetadata: equal
-          ? undefined
-          : newer
-            ? { newer: value }
-            : absentMarker,
+        metadata,
+        durableMetadata: metadata,
       },
       afterSeed: equal ? row : undefined,
       afterContiguousNotice: equalMissedRow ? { next: value } : undefined,
@@ -1909,7 +2159,7 @@ oracleProperty<NamedGapHistory, unknown>({
         ? {
             row: rereadPeerRow(value),
             liveMetadata: { trigger: value },
-            durableMetadata: absentMarker,
+            durableMetadata: { trigger: value },
           }
         : undefined,
     }
@@ -1919,14 +2169,14 @@ oracleProperty<NamedGapHistory, unknown>({
       history
     const removed = trigger === `metadata before a later delete`
     const equal = trigger === `equal row`
-    const equalMissedRow = trigger === `rowless metadata after equal row`
-    const laterSet = trigger === `rowless metadata before later set`
-    const laterClear = trigger === `rowless metadata before later clear`
+    const equalMissedRow = trigger === `second-row metadata after equal row`
+    const laterSet = trigger === `second-row metadata before later set`
+    const laterClear = trigger === `second-row metadata before later clear`
     const laterInsert =
-      trigger === `rowless metadata before metadata-free insert`
+      trigger === `second-row metadata before metadata-free insert`
     const checksFollowingReread =
       laterInsert && laterWriteCut === `before pull reply`
-    const metadataKey = namesRowlessMetadata(history) ? 2 : 1
+    const metadataKey = namesSecondRowMetadata(history) ? 2 : 1
     const nextPullEntered = createEventGate()
     const allowNextPull = createEventGate()
     let following = false
@@ -1973,46 +2223,57 @@ oracleProperty<NamedGapHistory, unknown>({
         true,
       )
     }
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      recordRecoveryInputs: false,
-      includeReplayDetails: route === `detailed`,
-      beforePullSince: async () => {
-        if (following) {
-          nextPullEntered.resolve()
-          await allowNextPull.promise
-        }
-        if (!observing) return
-        pulls++
-        if (route === `rejected`) {
-          rejected = true
-          throw new Error(`the history rejected gap recovery`)
-        }
-        if (laterWriteCut === `before pull reply` && pulls === 1)
-          await commitLaterWrite()
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        recordRecoveryInputs: false,
+        includeReplayDetails: route === `detailed`,
+        beforePullSince: async () => {
+          if (following) {
+            nextPullEntered.resolve()
+            await allowNextPull.promise
+          }
+          if (!observing) return
+          pulls++
+          if (route === `rejected`) {
+            rejected = true
+            throw new Error(`the history rejected gap recovery`)
+          }
+          if (laterWriteCut === `before pull reply` && pulls === 1)
+            await commitLaterWrite()
+        },
+        observePullSince: (response) => {
+          if (!observing) return
+          replies.push(
+            !response.ok
+              ? { route: `failure` }
+              : response.requiresFullReload
+                ? { route: `full reload`, watermark: response.latestRowVersion }
+                : {
+                    route: response.deltas ? `detailed` : `keys only`,
+                    watermark: response.latestRowVersion,
+                    touchedKeys: [
+                      ...response.changedKeys,
+                      ...response.deletedKeys,
+                    ],
+                  },
+          )
+        },
       },
-      observePullSince: (response) => {
-        if (!observing) return
-        replies.push(
-          !response.ok
-            ? { route: `failure` }
-            : response.requiresFullReload
-              ? { route: `full reload`, watermark: response.latestRowVersion }
-              : {
-                  route: response.deltas ? `detailed` : `keys only`,
-                  watermark: response.latestRowVersion,
-                  touchedKeys: [
-                    ...response.changedKeys,
-                    ...response.deletedKeys,
-                  ],
-                },
-        )
-      },
-    })
+    )
     let unsubscribe: (() => void) | undefined
+    // The keys-only and certified-prefix routes answer with keys only; the
+    // detailed route keeps SQLite's replay deltas.
+    omitReplayDeltas = route === `keys only` || route === `certified prefix`
     try {
+      // A second-row history delivers row 2 with the stream position, so the
+      // peer's later metadata write names a row both Collections hold (D23).
       const streamVersion = await driver.submitPeerCommit({
         mutations: [
           { type: `insert`, key: 3, value: { id: 3, v: `stream position` } },
+          ...(namesSecondRowMetadata(history)
+            ? [{ type: `insert` as const, key: 2, value: secondRow }]
+            : []),
         ],
       })
       await driver.flush()
@@ -2189,9 +2450,8 @@ oracleProperty<NamedGapHistory, unknown>({
       }
       observe(`source cuts`, {
         rowBeforeNotice: beforeNotice.base[1],
-        rowBeforeInsert: laterInsert ? beforeNotice.base[2] : undefined,
-        rowlessMetadataBeforeNotice: namesRowlessMetadata(history)
-          ? beforeNotice.rowMetadata[2]
+        secondRowBeforeNotice: namesSecondRowMetadata(history)
+          ? { row: beforeNotice.base[2], metadata: beforeNotice.rowMetadata[2] }
           : undefined,
         earlierPublication,
         settlement,
@@ -2217,6 +2477,7 @@ oracleProperty<NamedGapHistory, unknown>({
       allowNextPull.resolve()
       unsubscribe?.()
       await driver.cleanup()
+      omitReplayDeltas = false
     }
   },
   check: (history, trace, expected) => {
@@ -2289,9 +2550,9 @@ function reachedNamedGap(
     !gap ||
     gap.streamVersion >= gap.missedVersion ||
     gap.missedVersion >= gap.triggerVersion ||
-    (trigger === `rowless metadata after equal row` &&
+    (trigger === `second-row metadata after equal row` &&
       (!gap.contiguous || gap.nextVersion !== gap.triggerVersion + 1)) ||
-    (trigger === `rowless metadata before metadata-free insert` &&
+    (trigger === `second-row metadata before metadata-free insert` &&
       laterWriteCut === `before pull reply` &&
       !gap.rereadContiguous) ||
     gap.pulls !== 1 ||
@@ -2386,22 +2647,25 @@ oracleProperty<NativeReadRetirement, unknown>({
     let scope: string | undefined
     let armed = false
     let retirement: Promise<void> | undefined
-    const driver = await createSQLiteDriver(persistedPeerOnDemandGrammar, {
-      preloadDemand: read !== `bounded demand`,
-      recordRecoveryInputs: false,
-      afterHydrationScope: (error) => {
-        if (!retirement || scope !== undefined) return
-        scope = error instanceof Error ? error.name : `retired`
-        scopeSettled.resolve()
+    const driver = await createSQLiteRecoveryDriver(
+      persistedPeerOnDemandGrammar,
+      {
+        preloadDemand: read !== `bounded demand`,
+        recordRecoveryInputs: false,
+        afterHydrationScope: (error) => {
+          if (!retirement || scope !== undefined) return
+          scope = error instanceof Error ? error.name : `retired`
+          scopeSettled.resolve()
+        },
+        beforeRowKeyLookup: (row) => {
+          if (!armed || row.id !== 1) return
+          armed = false
+          retirement =
+            action === `reload` ? driver.reloadSource() : driver.stopSource()
+          void retirement.catch(() => {})
+        },
       },
-      beforeRowKeyLookup: (row) => {
-        if (!armed || row.id !== 1) return
-        armed = false
-        retirement =
-          action === `reload` ? driver.reloadSource() : driver.stopSource()
-        void retirement.catch(() => {})
-      },
-    })
+    )
     const settled = (promise: Promise<void>, success: string) =>
       promise.then(
         () => success,

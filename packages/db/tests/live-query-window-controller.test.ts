@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest'
 import { BTreeIndex } from '../src/index.js'
 import { createCollection } from '../src/collection/index.js'
 import { createLiveQueryCollection } from '../src/query/live-query-collection.js'
-import { getBuilderFromConfig } from '../src/query/live/collection-registry.js'
 import { LiveQueryWindowControllerDisposedError } from '../src/errors.js'
 import {
   createLiveQueryWindowController,
@@ -393,47 +392,6 @@ describe(`createLiveQueryWindowController`, () => {
     expect(setWindow).toHaveBeenCalledTimes(2)
     unsubscribe()
     controller.dispose()
-  })
-
-  it(`retains the settled public window after a graph throw until retry`, async () => {
-    const lq = makeOrderedLiveQuery(makeSource(), 2)
-    await lq.preload()
-    const settledRows = lq.toArray
-    const builder = getBuilderFromConfig(lq.config)!
-    const originalWindowFn = Reflect.get(builder, `windowFn`) as (options: {
-      offset?: number
-      limit?: number
-    }) => void
-    const windowFn = vi.fn(originalWindowFn)
-    const originalRunGraph = Reflect.get(
-      builder,
-      `maybeRunGraphFn`,
-    ) as () => void
-    const requestedError = new Error(`requested window failed`)
-    const maybeRunGraph = vi.fn(originalRunGraph).mockImplementationOnce(() => {
-      throw requestedError
-    })
-    Reflect.set(builder, `windowFn`, windowFn)
-    Reflect.set(builder, `maybeRunGraphFn`, maybeRunGraph)
-
-    let caught: unknown
-    try {
-      lq.utils.setWindow({ offset: 0, limit: 5 })
-    } catch (error) {
-      caught = error
-    }
-    expect(caught).toBe(requestedError)
-    expect(windowFn).toHaveBeenNthCalledWith(1, { offset: 0, limit: 5 })
-    // Retain public state, not a rollback of the already advanced private graph.
-    expect(windowFn).toHaveBeenCalledTimes(1)
-    expect(maybeRunGraph).toHaveBeenCalledTimes(1)
-    expect(lq.utils.getWindow()).toEqual({ offset: 0, limit: 3 })
-    expect(lq.toArray).toEqual(settledRows)
-
-    await lq.utils.setWindow({ offset: 0, limit: 5 })
-    expect(lq.utils.getWindow()).toEqual({ offset: 0, limit: 5 })
-    expect(lq.toArray.map(({ id, n }) => ({ id, n }))).toEqual(ROWS)
-    await lq.cleanup()
   })
 
   it(`keeps the committed page retryable when a window load rejects`, async () => {

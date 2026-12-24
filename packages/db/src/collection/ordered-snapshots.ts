@@ -218,8 +218,7 @@ export function requestLimitedSnapshot(
     keys = index.take(valuesNeeded(), biggestObservedValue!, filterFn)
   }
 
-  // Reserve rows before publication. A direct truncate replay keeps them in
-  // the private replacement, but repeated ordered snapshots must continue.
+  // Reserve rows before callback reentry can request another ordered snapshot.
   for (const change of changes) {
     host.sent.add(change.key)
   }

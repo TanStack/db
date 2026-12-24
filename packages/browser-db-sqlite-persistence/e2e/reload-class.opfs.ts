@@ -19,7 +19,10 @@ import {
   observeReload,
   reloadViolations,
 } from '../../db-sqlite-persistence-core/tests/reload-class-oracle'
-import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
+import {
+  retainOracleCleanupObservation,
+  withOracleCleanup,
+} from '../../db/tests/oracle-cleanup'
 import type { BrowserWASQLiteDatabase } from '../src/index'
 import type {
   ReloadHistory,
@@ -42,9 +45,20 @@ export type ReloadClassResult =
 declare global {
   interface Window {
     __tanstackReloadClassOracle?: ReloadClassResult
+    runReloadReconciliation: typeof runReloadReconciliation
     runReloadClassHistory?: typeof runReloadClassHistory
   }
 }
+
+async function runReloadReconciliation(history: ReloadHistory) {
+  const databaseName = `rr-${crypto.randomUUID().slice(0, 8)}.sqlite`
+  const { host, close } = chromiumHost(databaseName)
+  return retainOracleCleanupObservation(
+    () => observeReload(host, history),
+    [close],
+  )
+}
+window.runReloadReconciliation = runReloadReconciliation
 
 function chromiumHost(databaseName: string): {
   host: ReloadHost
@@ -70,6 +84,10 @@ function chromiumHost(databaseName: string): {
     rawExec: async (sql) => {
       await (await rawDatabase()).execute(sql)
     },
+    reopenReadConnection: async () => {
+      if (raw) await (await raw).close?.()
+      raw = undefined
+    },
     openTab: async (dbName) => {
       const database = await openBrowserWASQLiteOPFSDatabase({ databaseName })
       const execute = database.execute.bind(database)
@@ -88,6 +106,7 @@ function chromiumHost(databaseName: string): {
           schemaMismatchPolicy: `reset`,
         }),
         isLeader: (storageId) => coordinator.isLeader(storageId),
+        disposeCoordinator: () => coordinator.dispose(),
         close: async () => {
           coordinator.dispose()
           await database.close?.()
@@ -144,4 +163,8 @@ async function run(): Promise<void> {
 }
 
 window.runReloadClassHistory = runReloadClassHistory
-if (document.querySelector(`#oracle-status`)) void run()
+if (
+  document.querySelector(`#oracle-status`) &&
+  !new URLSearchParams(location.search).has(`reconciliation`)
+)
+  void run()

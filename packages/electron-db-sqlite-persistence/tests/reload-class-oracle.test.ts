@@ -37,6 +37,8 @@ import { onTestFinished } from 'vitest'
 import { createNodeSQLitePersistence } from '@tanstack/node-db-sqlite-persistence'
 import { BetterSqlite3SQLiteDriver } from '../../node-db-sqlite-persistence/src/node-driver'
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
+import { reloadWriterWaitOptions } from '../../db-sqlite-persistence-core/tests/reload-writer-wait-campaign-oracle'
+import { reloadReconciliationOptions } from '../../db-sqlite-persistence-core/tests/reload-reconciliation-campaign-oracle'
 import {
   expectedReload,
   fixedReloadHistories,
@@ -201,6 +203,7 @@ function electronHost(): ReloadHost {
           invoke: (channel, request) => session.invoke(channel, request),
         }),
         isLeader: (storageId) => coordinator.isLeader(storageId),
+        disposeCoordinator: () => coordinator.dispose(),
         close: () => {
           coordinator.dispose()
           if (--renderers === 0) {
@@ -315,4 +318,24 @@ oracleProperty({
   driver: driveReload,
   check: checkRecordedReload,
   timeout: 30_000,
+})
+
+const reconciliationOptions = reloadReconciliationOptions((history) =>
+  observeReload(electronHost(), history),
+)
+oracleProperty({
+  ...reconciliationOptions,
+  check: reconciliationOptions.check,
+  id: `sqlite-reload.reconciliation.electron-node`,
+  owns: [`src/electron-coordinator.ts`],
+})
+
+const writerWaitOptions = reloadWriterWaitOptions((history) =>
+  observeReload(electronHost(), history),
+)
+oracleProperty({
+  ...writerWaitOptions,
+  check: writerWaitOptions.check,
+  id: `sqlite-reload.writer-wait.electron-node`,
+  owns: [`src/electron-coordinator.ts`],
 })

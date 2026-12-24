@@ -25,6 +25,13 @@
  *
  * A run reaches its named state when both hold. This module computes no
  * expected metadata: that is the session model's job.
+ *
+ * A receiving driver can also record where each of the receiving tab's
+ * recovery pulls started. This run's writes begin after its startup read,
+ * and that read establishes publication through its own position, so no
+ * recovery pull may start before it (law `recovery never pulls before the
+ * startup read`): a journal entry from a prior run is never one of this
+ * run's unknown writes.
  */
 import { pass, violation } from '../../db/tests/oracle-property'
 import { describeMismatch } from '../../db/tests/sync-metadata-session-oracle'
@@ -51,6 +58,13 @@ export type SessionRun = OwedSessionRun & {
   mismatch: { law: string; report: string } | null
   /** A production path's extra reach facts, such as recovery inputs. */
   facts?: ReadonlyArray<string>
+  /** Where each recovery pull of the receiving tab started, when recorded. */
+  recoveryPullStarts?: ReadonlyArray<number>
+}
+
+/** A run's result, with the receiving tab's recovery pull starts if kept. */
+export type SessionRunResult = Awaited<ReturnType<typeof runSessionHistory>> & {
+  recoveryPullStarts?: ReadonlyArray<number>
 }
 
 /** Runs one owed history and records what it showed. */
@@ -58,10 +72,8 @@ export async function observeSessionRun(
   observe: (checkpoint: string, value: unknown) => void,
   owed: OwedSessionRun,
   history: ReadonlyArray<SessionAction>,
-  run: () => ReturnType<typeof runSessionHistory>,
-  facts?: (
-    result: Awaited<ReturnType<typeof runSessionHistory>>,
-  ) => ReadonlyArray<string>,
+  run: () => Promise<SessionRunResult>,
+  facts?: (result: SessionRunResult) => ReadonlyArray<string>,
 ): Promise<void> {
   const result = await run()
   const value: SessionRun = {
@@ -74,6 +86,9 @@ export async function observeSessionRun(
         }
       : null,
     ...(facts ? { facts: facts(result) } : {}),
+    ...(result.recoveryPullStarts
+      ? { recoveryPullStarts: result.recoveryPullStarts }
+      : {}),
   }
   observe(`run`, value)
 }
@@ -153,6 +168,56 @@ export function checkSessionRuns(
       { actual: runs.length, expected: owed.length },
     )
   return pass
+}
+
+export const recoveryPullFloorLaw = `recovery never pulls before the startup read`
+
+/**
+ * Judges the recorded recovery pulls against `startupRead`, the row version
+ * of the last write stored before this run's startup read.
+ */
+export function checkRecoveryPullFloor(
+  observations: ReadonlyArray<Observation>,
+  startupRead: number,
+): Verdict | undefined {
+  for (const run of sessionRuns(observations)) {
+    const early = run.recoveryPullStarts?.find((start) => start < startupRead)
+    if (early !== undefined)
+      return violation(
+        `run`,
+        `${run.path}: ${run.name} pulled from row version ${early}, before the startup read at ${startupRead}`,
+        recoveryPullFloorLaw,
+        { actual: early, expected: startupRead },
+      )
+  }
+  return undefined
+}
+
+/** A recorded recovery pull that starts before the startup read. */
+export function recoveryPullFloorCalibration<THistory, TPlan>(
+  startupRead: number,
+  history?: Calibration<THistory, TPlan>[`history`],
+): Calibration<THistory, TPlan> {
+  return {
+    name: `a recovery pull starts before the startup read`,
+    law: recoveryPullFloorLaw,
+    ...(history ? { history } : {}),
+    corrupt: (trace: ReadonlyArray<Observation>) => {
+      const at = trace.findIndex((entry) => entry.checkpoint === `run`)
+      if (at < 0) return undefined
+      return trace.map((entry, index) =>
+        index === at
+          ? {
+              ...entry,
+              value: {
+                ...(entry.value as SessionRun),
+                recoveryPullStarts: [startupRead - 1],
+              },
+            }
+          : entry,
+      )
+    },
+  }
 }
 
 /**

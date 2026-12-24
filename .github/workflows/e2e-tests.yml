@@ -22,6 +22,7 @@ jobs:
           [
             browser,
             desktop,
+            electron,
             cloud-mobile,
             supabase,
             adapter-browser-1,
@@ -30,6 +31,8 @@ jobs:
             adapter-browser-4,
             adapter-browser-5,
             adapter-browser-6,
+            adapter-browser-7,
+            adapter-browser-8,
           ]
     runs-on: ubuntu-latest
     # Browser runs provider, IndexedDB, OPFS and SSR suites sequentially.
@@ -81,7 +84,7 @@ jobs:
           build
 
       - name: Build desktop dependencies
-        if: matrix.group == 'desktop'
+        if: matrix.group == 'desktop' || matrix.group == 'electron'
         run: >-
           pnpm
           --filter '@tanstack/node-db-sqlite-persistence...'
@@ -208,6 +211,7 @@ jobs:
         run: |
           cd packages/browser-db-sqlite-persistence
           pnpm test:opfs-electric
+          pnpm test:oracles:electric-browser
         env:
           ELECTRIC_URL: http://localhost:3000
 
@@ -239,11 +243,13 @@ jobs:
           cd packages/node-db-sqlite-persistence
           pnpm exec vitest --config vitest.e2e.config.ts --run
 
+      # The Electron E2E files run in a group of their own, at the PR budget
+      # of their real-host receivers (packages/db/tests/real-host-budget.ts):
+      # about 17 minutes on a laptop.
       - name: Run Electron SQLite persisted collection E2E tests
-        if: matrix.group == 'desktop'
-        run: |
-          cd packages/electron-db-sqlite-persistence
-          pnpm exec vitest --config vitest.e2e.config.ts --run
+        if: matrix.group == 'electron'
+        working-directory: packages/electron-db-sqlite-persistence
+        run: pnpm exec vitest --config vitest.e2e.config.ts --run
 
       - name: Check Electron example SQLite native module
         if: matrix.group == 'desktop'

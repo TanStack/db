@@ -9,7 +9,13 @@ export function deferred<T>() {
   return { promise, resolve }
 }
 
-export type Request = { url: URL; respond: (response: Response) => void }
+export type Request = {
+  url: URL
+  signal: AbortSignal | null | undefined
+  isActive: () => boolean
+  respond: (response: Response) => void
+  reject: (error: unknown) => void
+}
 
 // The finite provider only holds responses and observes each fetch's signal.
 export function controlledHttp() {
@@ -34,9 +40,15 @@ export function controlledHttp() {
       const url = new URL(String(input))
       const request: Request = {
         url,
+        signal,
+        isActive: () => active.has(abort),
         respond: (response) => {
           remove()
           resolve(response)
+        },
+        reject: (error) => {
+          remove()
+          reject(error)
         },
       }
       const remove = () => {

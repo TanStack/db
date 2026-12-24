@@ -108,7 +108,17 @@ export async function runRecoverySchedule(
     if (mismatch)
       throw new RecoveryComparisonError(`${cut}: ${JSON.stringify(mismatch)}`)
   }
+  // A peer write whose notice this tab never receives leaves a real gap in
+  // the stream before the authored commit. The commit's own position then
+  // follows that gap, so its echo starts the held recovery. Rows a prior run
+  // stored before this run's startup read are not a gap.
   const history: Array<SessionAction> = [
+    {
+      type: `peerTx`,
+      id: `missed before the commit`,
+      effects: [{ op: `row`, key: 2 }],
+      delivery: `lose`,
+    },
     { type: `seed`, key: 1, bare: schedule.bare },
     { type: `begin` },
     { type: `insertOverSeed`, key: 1, metadata: false },
@@ -143,7 +153,7 @@ export async function runRecoverySchedule(
     release = held.release
     // Model the authored commit once, independently of how long delivery takes.
     commit = Promise.resolve(
-      planAction(model, { type: `commit` }, { s: 5 })(driver),
+      planAction(model, { type: `commit` }, { s: history.length })(driver),
     )
     let timeout!: ReturnType<typeof setTimeout>
     try {

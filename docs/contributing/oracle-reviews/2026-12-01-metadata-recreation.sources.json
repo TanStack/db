@@ -1,0 +1,23 @@
+{
+  "packages/db/tests/sync-metadata-session-oracle.ts": "c8e641a5120d221e79d34ec0026b1e025693bc184d2ea7626fd0fc084aa4d1b1",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-session-page-driver.ts": "6ff14c4b3ba9770196390accce41c6182f483b099262440384e1f204a09daafc",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-history-oracle.ts": "d29f853248b064abfade5381b87f8d1f0a19c59cded871e57e818e0438d79272",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-campaign-oracle.ts": "0ae9d2674b84615a9214ab69292050d4db3b8ef8b96dfede9dd97df5313fcff8",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-record.ts": "384cb4613c75cbd2a7f037426275500cc2fc1c86c9f8ce82f8b74f420f6e7811",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-native-driver.ts": "ed9eb953698bbeb38998ae77847e9c7998f81111d48550f2033cde93629a3ad6",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-fresh-run-driver.ts": "0c89767eada658cc55f5ea02ad8cec85fcbfdfdcd8ab84cb2c1434a58d0dfb8f",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-oracle.test.ts": "3066e3b1ade0e3af37dc11acfe052be5e9335af7f7c90658cff1fb4447b42fd1",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-session-receiving-driver.ts": "014edd73756021f11764b016aa0b042a70ea6d261fb4cb08290816e6987ee3cd",
+  "packages/browser-db-sqlite-persistence/e2e/sync-metadata-session.opfs.ts": "11d2f60c4f1d247c212151d790a35f8bc05aa38857cb7701fc35dfe76a83f57c",
+  "packages/browser-db-sqlite-persistence/e2e/sync-metadata-recreation-oracle.browser.test.ts": "ca9382c9b6ddadf80377aa5356f8fb87fe71345c7e3f6b8f315140a04a578e85",
+  "packages/electron-db-sqlite-persistence/tests/sync-metadata-electron-fixture.ts": "911fcb36951fa8d41ceadeb3a53c899142e178a0cdf595999965d689673dfbce",
+  "packages/electron-db-sqlite-persistence/tests/sync-metadata-session-oracle.electron.e2e.test.ts": "f8b64f32769b870121a1b69abae75fd4fc3cbdf4957aa5ec5eb284ca962da905",
+  "packages/electron-db-sqlite-persistence/tests/sync-metadata-recreation-oracle.electron.e2e.test.ts": "a2b40a640e53faed2072aa40e534de71ffc923c5cbb94cb86080cff55731f78a",
+  "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-session/renderer.ts": "c985540cdc80dc78ef17f7b9f0acc7c9ea32f6f23ac373bc3732dd3ee3aeebfd",
+  "packages/electron-db-sqlite-persistence/tests/e2e/sync-metadata-session/main.ts": "2ebe43d2bd0e443dcbc16c0fc5c40490fa5998499394507f29c919fb622112d5",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-recorder.test.ts": "a58b2613d85609634a5d068e143d087c591de877f19f6c3786842b42f0e206b2",
+  "packages/db/tests/sync-metadata-diagnostics.ts": "34378251802265c337119456fdc9bb839c3dfe181042f0feffd736d731974f6d",
+  "packages/db-sqlite-persistence-core/tests/sync-metadata-recreation-faults.ts": "9561e7b6df6a6d35f8bc6e5d0292ada06839426fd77c52c006ed2221b163d1ec",
+  "packages/electron-db-sqlite-persistence/tests/sync-metadata-recreation-transport.electron.e2e.test.ts": "082a2bbd553c585630def7e580c70dc18394553626a9097545690cbe45a3f6cf"
+}
+

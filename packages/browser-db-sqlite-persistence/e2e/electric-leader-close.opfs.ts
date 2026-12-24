@@ -1,11 +1,14 @@
 /**
  * Real Electric receiving driver for the source receipt law in
  * electric-leader-close.opfs.spec.ts. The follower uses the installed Electric
- * SDK; a separate manual source Collection only owns the first writer term.
+ * SDK. The reduced case uses a manual first-term source. The seven-Collection
+ * case also runs Electric in that tab and holds its primary HTTP delivery
+ * after initial readiness so the crossing write comes from the follower.
  * The leader holds after SQLite commits the SDK's crossing row and before its
  * RPC reply. Closing that page supplies the browser lifecycle event.
  */
 import { createCollection, createLiveQueryCollection } from '@tanstack/db'
+import { createDeferred } from '../../db/src/deferred'
 import { electricCollectionOptions } from '../../electric-db-collection/src/electric'
 import {
   BrowserCollectionCoordinator,
@@ -37,12 +40,19 @@ export type ElectricLeaderCloseObservation = {
   reconciliationSucceeded: boolean
   reconciledTxIds: Array<string>
   appliedKeys: Array<string>
+  auxiliary: Array<{
+    isLeader: boolean | undefined
+    healthError: string | undefined
+    status: string
+    rows: Array<Item>
+  }>
 }
 type DurableState = { rows: Array<Item>; resume: unknown }
 type Probe = {
   observe: () => ElectricLeaderCloseObservation
   durableState: () => Promise<DurableState>
   durableTxIds: () => Promise<Array<string>>
+  startAuxiliary: () => Promise<void>
   cleanup: () => Promise<Array<string>>
 }
 
@@ -57,6 +67,7 @@ const databaseId = parameters.get('databaseId')
 const collectionId = parameters.get('collectionId')
 const table = parameters.get('table')
 const role = parameters.get('role')
+const liveTopology = parameters.get('liveTopology') === 'true'
 if (
   !databaseId ||
   !collectionId ||
@@ -92,6 +103,10 @@ let observeDurable = async (): Promise<DurableState> => ({
   resume: undefined,
 })
 let readTxIds = async (): Promise<Array<string>> => []
+let startAuxiliary = async () => {}
+const observeAuxiliary: Array<
+  () => ElectricLeaderCloseObservation['auxiliary'][number]
+> = []
 const cleanupTasks: Array<() => Promise<void> | void> = []
 let cleaned = false
 
@@ -119,9 +134,11 @@ window.__electricLeaderCloseProbe = {
     reconciliationSucceeded,
     reconciledTxIds: [...reconciledTxIds],
     appliedKeys: [...appliedKeys],
+    auxiliary: observeAuxiliary.map((read) => read()),
   }),
   durableState: () => observeDurable(),
   durableTxIds: () => readTxIds(),
+  startAuxiliary: () => startAuxiliary(),
   cleanup: async () => {
     if (cleaned) return []
     cleaned = true
@@ -147,10 +164,14 @@ try {
   isLeader = () => coordinator.isLeader(collectionId)
 
   const originalRequest = coordinator.requestApplyCommittedTx.bind(coordinator)
+  const crossesLeaderClose = (
+    requestedId: string,
+    tx: Parameters<typeof originalRequest>[1],
+  ) =>
+    requestedId === collectionId &&
+    tx.mutations.some((mutation) => mutation.key === 'crossing')
   coordinator.requestApplyCommittedTx = (requestedId, tx, scopedAdapter) => {
-    const crossing = tx.mutations.some(
-      (mutation) => mutation.key === 'crossing',
-    )
+    const crossing = crossesLeaderClose(requestedId, tx)
     if (crossing) {
       crossingTxId ??= tx.txId
       crossingTxIds.push(tx.txId)
@@ -180,14 +201,15 @@ try {
     anchor,
     scopedAdapter,
   ) => {
-    reconciliationRequested = true
+    const crossing = crossesLeaderClose(requestedId, tx)
+    if (crossing) reconciliationRequested = true
     const response = await originalReconcile(
       requestedId,
       tx,
       anchor,
       scopedAdapter,
     )
-    if (response.ok) {
+    if (crossing && response.ok) {
       reconciliationSucceeded = true
       reconciledTxIds.push(tx.txId)
     }
@@ -198,6 +220,24 @@ try {
     database,
     coordinator,
   })
+  const sourceOptions = (
+    id: string,
+    sourceTable: string,
+    syncMode: 'eager' | 'on-demand',
+    fetchClient?: typeof fetch,
+  ) =>
+    electricCollectionOptions<Item>({
+      id,
+      shapeOptions: {
+        url: location.origin + '/electric/v1/shape',
+        params: { table: 'public.' + sourceTable },
+        ...(fetchClient ? { fetchClient } : {}),
+      },
+      syncMode,
+      getKey: (item) => item.id,
+    })
+  const holdLeaderDelivery = createDeferred<void>()
+  let leaderIsWarm = false
   let collectionAdapter = persistence.adapter
   observeDurable = async () => {
     const snapshot = await collectionAdapter.loadResumeSnapshot({
@@ -220,10 +260,18 @@ try {
   }
 
   if (role === 'leader') {
+    const leaderSource = liveTopology
+      ? sourceOptions(collectionId, table, 'eager', async (input, init) => {
+          const response = await fetch(input, init)
+          if (leaderIsWarm) await holdLeaderDelivery.promise
+          return response
+        })
+      : undefined
+    cleanupTasks.unshift(() => holdLeaderDelivery.resolve())
     const options = persistedCollectionOptions<Item, string | number>({
       id: collectionId,
       getKey: (item) => item.id,
-      sync: { sync: ({ markReady }) => markReady() },
+      sync: leaderSource?.sync ?? { sync: ({ markReady }) => markReady() },
       persistence,
       schemaVersion: 1,
     })
@@ -262,16 +310,9 @@ try {
       liveStatus: 'unavailable',
     })
     await collection.preload()
+    leaderIsWarm = true
   } else {
-    const electric = electricCollectionOptions<Item>({
-      id: collectionId,
-      shapeOptions: {
-        url: location.origin + '/electric/v1/shape',
-        params: { table: 'public.' + table },
-      },
-      syncMode: 'eager',
-      getKey: (item) => item.id,
-    })
+    const electric = sourceOptions(collectionId, table, 'eager')
     const sourceSync = electric.sync
     const observedSourceSync = {
       ...sourceSync,
@@ -341,6 +382,34 @@ try {
     await collection.preload()
     await live.preload()
   }
+  if (liveTopology)
+    startAuxiliary = async () => {
+      for (let index = 1; index < 7; index++) {
+        const id = `${collectionId}-${index}`
+        const syncMode = index % 2 === 0 ? 'eager' : 'on-demand'
+        const collection = createCollection(
+          persistedCollectionOptions({
+            ...sourceOptions(id, `${table}_${index}`, syncMode),
+            persistence,
+            schemaVersion: 1,
+          }),
+        )
+        cleanupTasks.unshift(() => collection.cleanup())
+        const live = createLiveQueryCollection((query) =>
+          query.from({ item: collection }),
+        )
+        const subscription = live.subscribeChanges(() => undefined)
+        cleanupTasks.unshift(() => live.cleanup())
+        cleanupTasks.unshift(() => subscription.unsubscribe())
+        observeAuxiliary.push(() => ({
+          isLeader: syncMode === 'eager' ? coordinator.isLeader(id) : undefined,
+          healthError: collection.health.error?.message,
+          status: live.status,
+          rows: sortedRows(live.values()),
+        }))
+        await live.preload()
+      }
+    }
   phase = 'ready'
 } catch (error) {
   failure =

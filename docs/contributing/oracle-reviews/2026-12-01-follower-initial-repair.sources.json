@@ -1,0 +1,19 @@
+{
+  "reviewedHead": "6f2474d795c86ec32683cdb9e3b0bdb03d5a05cf",
+  "productionCandidate": true,
+  "files": {
+    "packages/db-sqlite-persistence-core/src/persisted.ts": "7402746599e0ca73aea600b0d2b27b8977a057eda5fca470de97f7bcb6627e69",
+    "packages/db-sqlite-persistence-core/tests/follower-rotation-support.ts": "2800a46990bfa32e42d913542e52f58788b5ddfad5151d152535b28c075acb4b",
+    "packages/db-sqlite-persistence-core/tests/follower-rotation-oracle.ts": "49932281f6fa4067d70098a66752b3935a915b807634aeb634a8da0e2b2361d8",
+    "packages/db-sqlite-persistence-core/tests/persisted-oracle.test.ts": "ba1baee62471fb6cb791e8a598b9abfc2a1b886a2cccde22dabd99dd4d0f0640",
+    "packages/db/src/types.ts": "2456837067eb528d61f43ca8abeabf520d32df7bda7b1706dad552012b624bb0"
+  },
+  "results": {
+    "production-v9-controlled-green.json": "f2146abd4f699fb17aed4bcf27f34f4418b9b0b9e98f3ca674308c96b808ab1e",
+    "production-v9-original-mutant.json": "915a2211582a8f001f5a74615e65ca2f5251279e3a1380cd639e4a1b21cacad3",
+    "production-v9-results.json": "5077622bebf85399f6dc0241924c65ed5984634d81b53c2b5ac07bafebd2a7ee",
+    "production-v8-follower-native.json": "069557fd4e11a3ac79e85f90670c5f9e6feff62a7d1ec0b6ec2022b90a4de174",
+    "production-v8-follower-opfs.json": "9f3f50ede6001f6e82024038eab324273ea79e22422270319df75f5a1d34a8cc",
+    "production-v8-after-integrity.json": "b9e8f475b7989809a1d635411a3905ffbe95dfd48c212d1956168a3b1c0a415a"
+  }
+}

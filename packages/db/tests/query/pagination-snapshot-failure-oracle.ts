@@ -33,8 +33,19 @@
  * fault premise, not required product work. Reach requires the actual native
  * snapshot fault after the finite literal answer, not a label on the input.
  *
+ * A second fault path makes the same promise for a synchronous fault in the
+ * graph call of a window move. The driver replaces the builder's graph-call
+ * hook so that it throws once inside the failed move, the controlled fault
+ * that the loader-state oracle also uses; it is not claimed to be an adapter
+ * or native graph throw. No older window is pending, so the move owns the
+ * whole failure: it fails with that Error, the last settled rows, window and
+ * status stay public, and an unarmed retry of the same window settles with the
+ * complete chosen window. This path is not a subset load failure, so it does
+ * not judge `lastSubsetError`.
+ *
  * Limits: one Node core path, numeric order terms, successful literal adapters,
- * no concurrent writes or holds, and one transient local normalization fault.
+ * no concurrent writes or holds, and one transient local normalization fault
+ * or one controlled graph-call fault.
  * No configured-index, Query DB, browser, replay, backend, or resource-count
  * claim follows. The receiving path supplies all matching rows from startup;
  * this oracle does not infer remote coverage or exhaustion from local rows.
@@ -44,6 +55,7 @@ import fc from 'fast-check'
 import { createCollection } from '../../src/collection/index.js'
 import { eq } from '../../src/query/builder/functions.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
+import { getBuilderFromConfig } from '../../src/query/live/collection-registry.js'
 import { oracleProperty } from '../oracle-config.js'
 import { retainOracleCleanupObservation } from '../oracle-cleanup.js'
 import { flushPromises } from '../utils.js'
@@ -51,10 +63,14 @@ import type { Observation, Verdict } from '../oracle-property.js'
 
 const predicatePaths = ['root', 'nested'] as const
 const poisonKinds = ['plain', 'null-prototype', 'class'] as const
+// Where the failed move's fault enters: the native snapshot read after the
+// provider's literal answer, or the move's synchronous graph call.
+const faults = ['normalization', 'graph-call'] as const
 type Window = { offset: number; limit: number }
 type Row = { id: number; rank: number }
 type SourceRow = Row & { marker: unknown; nested: { marker: unknown } }
 type History = {
+  fault: (typeof faults)[number]
   predicatePath: (typeof predicatePaths)[number]
   poisonKind: (typeof poisonKinds)[number]
   poisonPosition: 'before' | 'middle' | 'after'
@@ -99,6 +115,7 @@ type Trace = {
   loads: Array<Load>
   reads: Array<{ afterFiniteAnswer: boolean; nativeSnapshot: boolean }>
   writesDuringFailure: number
+  graphFaults: number
   cleanupErrors?: ReadonlyArray<string>
 }
 type Model = {
@@ -110,6 +127,7 @@ type Model = {
 
 const arbitrary: fc.Arbitrary<History> = fc
   .record({
+    fault: fc.constantFrom(...faults),
     predicatePath: fc.constantFrom(...predicatePaths),
     poisonKind: fc.constantFrom(...poisonKinds),
     poisonPosition: fc.constantFrom(
@@ -140,26 +158,49 @@ const routes = predicatePaths.flatMap((predicatePath) =>
 )
 const routeName = (h: Pick<History, 'predicatePath' | 'poisonKind'>) =>
   `${h.predicatePath} predicate with ${h.poisonKind} payload`
-const statesFor = (h: Pick<History, 'predicatePath' | 'poisonKind'>) => [
+const graphCallStates = [
+  `graph-call fault: failed move retains its public window`,
+  `graph-call fault: explicit retry and legal next use`,
+]
+const routeStates = (h: Pick<History, 'predicatePath' | 'poisonKind'>) => [
   `${routeName(h)}: actual finite post-result snapshot failure`,
   `${routeName(h)}: authoritative retry and legal next use`,
 ]
-const constructions = routes.flatMap((route) =>
+const statesFor = (
+  h: Pick<History, 'fault' | 'predicatePath' | 'poisonKind'>,
+) => (h.fault === 'graph-call' ? graphCallStates : routeStates(h))
+const routeConstructions = routes.flatMap((route) =>
   Array.from({ length: 3 }, (_, copy) => ({
     name: `${routeName(route)} construction ${copy}`,
-    enters: statesFor(route),
+    enters: routeStates(route),
     build(h: History): History {
       // Every call returns a fresh history. Each route forces both directions;
       // its third construction retains the generated direction.
       return {
         ...h,
         ...route,
+        fault: 'normalization',
         direction: copy === 0 ? 'asc' : copy === 1 ? 'desc' : h.direction,
         ranks: [...h.ranks],
       }
     },
   })),
 )
+// The graph-call fault keeps the generated route: the payload never throws on
+// this path. Its constructions force both directions and keep one generated.
+const graphCallConstructions = Array.from({ length: 3 }, (_, copy) => ({
+  name: `graph-call fault construction ${copy}`,
+  enters: graphCallStates,
+  build(h: History): History {
+    return {
+      ...h,
+      fault: 'graph-call',
+      direction: copy === 0 ? 'asc' : copy === 1 ? 'desc' : h.direction,
+      ranks: [...h.ranks],
+    }
+  },
+}))
+const constructions = [...routeConstructions, ...graphCallConstructions]
 
 // Numeric array recomputation follows the window law. Provider request data,
 // production comparators, loader state and the fault counter are absent.
@@ -246,6 +287,9 @@ async function drive(
   const readError = new Error('native finite snapshot normalization failed')
   let phase: Phase = 'initial'
   let remainingFaults = 0
+  // Graph-call faults still armed, and how many the failed move raised.
+  let armedGraphFaults = 0
+  let graphFaults = 0
   let finiteAnswer = false
   let writes = 0
   let stop = () => {}
@@ -340,6 +384,7 @@ async function drive(
                   options.cursor === undefined,
               })
               if (
+                h.fault === 'normalization' &&
                 phase === 'failure' &&
                 options.orderBy?.length &&
                 options.where === sourcePredicate &&
@@ -405,17 +450,51 @@ async function drive(
         publications: [...publications],
       }
     }
+    if (h.fault === 'graph-call') {
+      // The controlled graph-call fault replaces the builder's graph-call hook,
+      // which exists once the sync run started. It throws only inside the failed
+      // move; every other call runs the real graph. The normalization path keeps
+      // the real hook.
+      const builder = getBuilderFromConfig(live.config)
+      if (!builder) throw new Error('The live query has no graph builder')
+      const runGraph = Reflect.get(builder, 'maybeRunGraphFn') as
+        (() => void) | undefined
+      if (typeof runGraph !== 'function')
+        throw new Error('The live query has no graph-call hook')
+      Reflect.set(builder, 'maybeRunGraphFn', () => {
+        if (armedGraphFaults > 0) {
+          armedGraphFaults--
+          graphFaults++
+          throw readError
+        }
+        runGraph()
+      })
+    }
     const beforeFailureWrites = writes
+    if (h.fault === 'graph-call') armedGraphFaults = 1
     const failureMove = await move('failure', expected.chosen.window!)
+    armedGraphFaults = 0
     const failure = {
       ...failureMove,
-      exactRecordedError: live.utils.lastSubsetError === readError,
+      // A graph-call fault is not a subset load failure, so this path does
+      // not judge the recorded subset error.
+      exactRecordedError:
+        h.fault === 'graph-call' || live.utils.lastSubsetError === readError,
     }
     const writesDuringFailure = writes - beforeFailureWrites
+    // The graph-call path reaches its state when its one fault fired inside
+    // the failed move, with no source write that could hide a missing failure.
+    if (
+      h.fault === 'graph-call' &&
+      graphFaults === 1 &&
+      writesDuringFailure === 0
+    )
+      observe('reach', graphCallStates[0]!)
     // The native stack and exact recorded error show a local snapshot failure,
     // after the literal finite callback. The injected two-read schedule itself
     // is never a product expectation or a required work count.
     if (
+      h.fault === 'normalization' &&
       finiteAnswer &&
       reads.some((read) => read.afterFiniteAnswer && read.nativeSnapshot) &&
       writesDuringFailure === 0 &&
@@ -426,6 +505,13 @@ async function drive(
     const retry = await move('retry', expected.chosen.window!)
     const next = await move('next', expected.next.window!)
     if (
+      h.fault === 'graph-call' &&
+      retry.outcome.settlement === 'fulfilled' &&
+      next.outcome.settlement === 'fulfilled'
+    )
+      observe('reach', graphCallStates[1]!)
+    if (
+      h.fault === 'normalization' &&
       loads.some(
         (load) =>
           load.phase === 'retry' && load.filteredFullSource && load.literal,
@@ -434,10 +520,20 @@ async function drive(
       next.outcome.settlement === 'fulfilled'
     )
       observe('reach', statesFor(h)[1]!)
-    return { initial, failure, retry, next, loads, reads, writesDuringFailure }
+    return {
+      initial,
+      failure,
+      retry,
+      next,
+      loads,
+      reads,
+      writesDuringFailure,
+      graphFaults,
+    }
   }, [
     () => {
       remainingFaults = 0
+      armedGraphFaults = 0
       stop()
     },
     () => cleanLive(),
@@ -581,6 +677,7 @@ function check(
 }
 
 const firstConstruction = constructions[0]!.name
+const firstGraphCallConstruction = graphCallConstructions[0]!.name
 function corruptFailure(
   observations: ReadonlyArray<Observation>,
   mutant: 'M242' | 'M360' | 'M361',
@@ -624,7 +721,7 @@ export function registerSnapshotFailureHistories(): void {
       authority:
         'ARCHITECTURE.md: Ordered requests, continuation, and recovery (provisional result), Atomic window publication, and normative law9.',
       limits:
-        'Unindexed on-demand core Collection, finite numeric primary order and numeric key tie-breaker, startup-applied complete matching rows, literal true adapters, one transient normalization fault, no concurrent writes. No exact read count, synchronous-throw, configured-index, Query DB, browser, replay or resource-count claim.',
+        'Unindexed on-demand core Collection, finite numeric primary order and numeric key tie-breaker, startup-applied complete matching rows, literal true adapters, one transient normalization fault or one controlled graph-call fault with no older window pending (lastSubsetError is not judged on the graph-call path), no concurrent writes. No exact read count, synchronous-throw, configured-index, Query DB, browser, replay or resource-count claim.',
     },
     owns: [
       'src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow',
@@ -637,12 +734,13 @@ export function registerSnapshotFailureHistories(): void {
       arbitrary,
       runs: 40,
       fixedSeeds: [20261201],
-      states: routes.flatMap(statesFor),
+      states: [...routes.flatMap(routeStates), ...graphCallStates],
       constructed: constructions,
       fixed: [
         {
           name: 'finite post-result normalization failure retains its public window',
           history: {
+            fault: 'normalization' as const,
             predicatePath: 'root' as const,
             poisonKind: 'plain' as const,
             poisonPosition: 'middle' as const,
@@ -676,6 +774,18 @@ export function registerSnapshotFailureHistories(): void {
             ),
         })),
       ),
+      // The graph-call path owes the same retained snapshot: a failed move
+      // that shows the chosen rows, or reports success, is rejected there too.
+      ...(['M242', 'M361'] as const).map((mutant) => ({
+        name: `rejects the ${mutant} wrong observation on the graph-call fault path`,
+        law:
+          mutant === 'M242'
+            ? 'failed window rejects'
+            : 'atomic window publication',
+        history: { constructed: firstGraphCallConstruction },
+        corrupt: (observations: ReadonlyArray<Observation>) =>
+          corruptFailure(observations, mutant),
+      })),
       ...(['M242', 'M360', 'M361'] as const).map((mutant) => ({
         name: `rejects the ${mutant} wrong observation through the shared judgment`,
         law:

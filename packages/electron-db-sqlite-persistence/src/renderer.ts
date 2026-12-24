@@ -1,6 +1,7 @@
 import {
   InvalidPersistedCollectionConfigError,
   SingleProcessCoordinator,
+  persistedRowShape,
   resolvePersistedStorageTarget,
 } from '@tanstack/db-sqlite-persistence-core'
 import { ElectronCollectionCoordinator } from './electron-coordinator'
@@ -264,6 +265,13 @@ function createResolvedRendererAdapter(
   resolution?: ElectronPersistenceResolution,
 ): ElectronRendererResolvedAdapter {
   const adapter: ElectronRendererResolvedAdapter = {
+    // The schema this resolution writes. The Collection's transactions and
+    // local mutations carry it, so main refuses them once a newer-schema
+    // resolution of the same Collection ID replaced this one, even through
+    // the coordinator's newer adapter.
+    schemaVersion: resolution?.schemaVersion,
+    // Main applies storage's codec, and IPC preserves its result.
+    durableRowShape: persistedRowShape,
     loadSubset: async (
       target: PersistedStorageTarget,
       subsetOptions: LoadSubsetOptions,

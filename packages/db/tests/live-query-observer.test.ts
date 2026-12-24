@@ -111,55 +111,6 @@ function makeLoadSubsetSource() {
   }
 }
 
-function makeControlledTruncateSource() {
-  let begin!: () => void
-  let write!: (message: { type: `insert`; value: Row }) => void
-  let commit!: () => void
-  let truncate!: () => void
-  let resolveLoad!: () => void
-  let loadCalls = 0
-
-  const collection = createCollection<Row, string>({
-    id: `observer-truncate-${seq++}`,
-    getKey: (row) => row.id,
-    syncMode: `on-demand`,
-    sync: {
-      sync: (ops) => {
-        begin = ops.begin
-        write = ops.write
-        commit = ops.commit
-        truncate = ops.truncate
-        ops.markReady()
-
-        return {
-          loadSubset: () => {
-            loadCalls++
-            return new Promise<void>((resolve) => {
-              resolveLoad = () => {
-                begin()
-                write({ type: `insert`, value: SEED[0]! })
-                commit()
-                resolve()
-              }
-            })
-          },
-        }
-      },
-    },
-  })
-
-  return {
-    collection,
-    syncOps: {
-      begin: () => begin(),
-      truncate: () => truncate(),
-      commit: () => commit(),
-    },
-    resolveLoad: () => resolveLoad(),
-    loadCount: () => loadCalls,
-  }
-}
-
 describe(`createLiveQueryObserver`, () => {
   it.each(
     ([`granular`, `wholesale`] as const).flatMap((mode) =>
@@ -1316,27 +1267,5 @@ describe(`createLiveQueryObserver`, () => {
       observer.dispose()
       await collection.cleanup()
     }
-  })
-
-  it(`does not expose a truncate while its subscription is buffering a refetch`, async () => {
-    const { collection, syncOps, resolveLoad, loadCount } =
-      makeControlledTruncateSource()
-    await collection.stateWhenReady()
-
-    const observer = createLiveQueryObserver<Row, string>(collection as any)
-    observer.subscribe(() => {})
-
-    resolveLoad()
-    await vi.waitFor(() => expect(observer.getSnapshot().data).toHaveLength(1))
-    const before = observer.getSnapshot()
-
-    syncOps.begin()
-    syncOps.truncate()
-    syncOps.commit()
-    await vi.waitFor(() => expect(loadCount()).toBe(2))
-
-    expect(observer.getSnapshot()).toBe(before)
-    expect(observer.getSnapshot().data).toHaveLength(1)
-    observer.dispose()
   })
 })

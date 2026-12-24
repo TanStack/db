@@ -20,6 +20,7 @@ import { createSqlRecording } from './sql-recording'
 import type { RecordedSql } from './sql-recording'
 import type {
   HeldCall,
+  ReloadHistory,
   ReloadHost,
   ReloadSeams,
 } from '../../../../db-sqlite-persistence-core/tests/reload-class-oracle'
@@ -118,6 +119,7 @@ function electronAppHost(filename: string): ReloadHost {
           invoke,
         }),
         isLeader: (storageId) => coordinator.isLeader(storageId),
+        disposeCoordinator: () => coordinator.dispose(),
         close: async () => {
           coordinator.dispose()
           if (--renderers === 0) await bridge.invoke(`reload:close-session`)
@@ -130,7 +132,12 @@ function electronAppHost(filename: string): ReloadHost {
 async function run() {
   const directory = new URLSearchParams(location.search).get(`dir`)!
   const results = []
-  for (const [index, [name, history]] of fixedReloadHistories.entries()) {
+  const selected = (await bridge.invoke(`reload:history`)) as
+    ReloadHistory | undefined
+  const histories: ReadonlyArray<[string, ReloadHistory]> = selected
+    ? [[`generated source reconciliation`, selected]]
+    : fixedReloadHistories
+  for (const [index, [name, history]] of histories.entries()) {
     try {
       const observation = await observeReload(
         electronAppHost(`${directory}/h${index}.sqlite`),
@@ -142,7 +149,7 @@ async function run() {
         violations,
         // Keep the raw record when a receiving law fails. IPC ordering cannot
         // be diagnosed from the final violation names alone.
-        ...(violations.length > 0 ? { observation } : {}),
+        ...(selected || violations.length > 0 ? { observation } : {}),
       })
     } catch (error) {
       results.push({
@@ -155,7 +162,7 @@ async function run() {
   await bridge.invoke(
     `reload:result`,
     JSON.stringify({
-      expected: fixedReloadHistories.map(([name]) => name),
+      expected: histories.map(([name]) => name),
       results,
     }),
   )
