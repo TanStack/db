@@ -400,13 +400,13 @@ export function processJoins(
           }
         }
 
-        // Track active demand per join tuple (`joinKey`) for the public
-        // single-tuple representative, its latest arrival
-        // (lazy-demand.test.ts), alongside live raw-instance counts (so compound distinct-secondary tuples drop
+        // Track active demand per join tuple (`joinKey`) for stable public
+        // single-tuple representatives (lazy-demand.test.ts), alongside live
+        // raw-instance counts (so compound distinct-secondary tuples drop
         // retired Date instances) and canonical ref-counts for O(|delta|) work.
         const demandWeights = new Map<
           string,
-          { weight: number; demandKey: unknown }
+          { key: unknown; weight: number; demandKey: unknown }
         >()
         const activeKeyRefCounts = new Map<
           string,
@@ -418,7 +418,7 @@ export function processJoins(
         > = activePipeline.pipe(
           tap((data) => {
             // Per touched tuple: the demanded key before the batch, and the one
-            // after its last entry. A positive tuple demands its latest arrival.
+            // after its last entry. A positive tuple demands its first arrival.
             const touched = new Map<
               string,
               { wasKey: unknown; nowKey: unknown }
@@ -429,8 +429,9 @@ export function processJoins(
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
+              const key = previous?.key ?? joinValue
               const nextWeight = (previous?.weight ?? 0) + weight
-              const nowKey = nextWeight > 0 ? joinValue : undefined
+              const nowKey = nextWeight > 0 ? key : undefined
               const seen = touched.get(joinKey)
               if (seen) {
                 seen.nowKey = nowKey
@@ -441,6 +442,7 @@ export function processJoins(
                 demandWeights.delete(joinKey)
               } else {
                 demandWeights.set(joinKey, {
+                  key,
                   weight: nextWeight,
                   demandKey: nowKey,
                 })
