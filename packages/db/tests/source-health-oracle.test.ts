@@ -6567,19 +6567,28 @@ const lazyRecoveryReachStates = coveredDemandPreparations.flatMap(
     ),
 )
 type LazyRetryReachState = (typeof lazyRetryReachStates)[number]
+// A parent removed while the query is in error releases its demand at once
+// (maintainer decision, 2026-12-23). Only a constructed history reaches it: a
+// failed first load, a parent added, then the parent removed.
+const unparentInErrorState = `unparent while the query is in error` as const
 type LazyReachState =
   | (typeof lazyReachStates)[number]
   | LazyRetryReachState
   | LazyCoveredReachState
   | LazyRecoveryReachState
+  | typeof unparentInErrorState
 type LazyReach = { reach: (state: LazyReachState) => void }
 const isLazyAdditionalReach = (
   state: LazyReachState,
 ): state is
-  LazyRetryReachState | LazyCoveredReachState | LazyRecoveryReachState =>
+  | LazyRetryReachState
+  | LazyCoveredReachState
+  | LazyRecoveryReachState
+  | typeof unparentInErrorState =>
   lazyRetryReachStates.includes(state as LazyRetryReachState) ||
   lazyCoveredReachStates.includes(state as LazyCoveredReachState) ||
-  lazyRecoveryReachStates.includes(state as LazyRecoveryReachState)
+  lazyRecoveryReachStates.includes(state as LazyRecoveryReachState) ||
+  state === unparentInErrorState
 
 // `asyncChildReady`: the child Collection's reload calls markReady() after
 // sync() returns, so its loads in flight settle before the replay exists.
@@ -7029,19 +7038,22 @@ async function runLazyHistory(
     const runSerials = [...loadRuns]
       .filter(([, loadRun]) => loadRun === run)
       .map(([serial]) => serial)
-    const keysOf = (serials: ReadonlyArray<number>): Set<number> =>
-      new Set(serials.flatMap((serial) => [...loadKeys.get(serial)!]))
+    const keysOf = (ids: ReadonlyArray<number>): Set<number> =>
+      new Set(ids.flatMap((serial) => [...loadKeys.get(serial)!]))
     const freshRowsFor = (answered: ReadonlySet<number>): Array<number> =>
       [
         ...heldKeys.filter((key) => answered.has(key)).map((key) => key * 10),
         99,
       ].sort((left, right) => left - right)
     const requested = keysOf(runSerials)
+    // Every held key must be reacquired, including one the provider deleted
+    // (`gone`): a detached demand is reacquired whether or not its row exists
+    // ("all detached demand", ARCHITECTURE). `gone` filters only expected rows.
     oracleAssertion(`runLazyHistory:5878`, () =>
       expect(
         dependents
           ? [...requested]
-          : heldKeys.filter((key) => !requested.has(key)),
+          : [...model.demand.held].filter((key) => !requested.has(key)),
         `${label}: reacquired held demand`,
       ).toEqual([]),
     )
@@ -7534,13 +7546,15 @@ async function runLazyHistory(
       report(step.kind === `reload` || step.kind === `truncate`)
       // A removed parent releases its demand at once while the query is in error
       // (maintainer decision, 2026-12-23): no load still in flight holds its key.
-      if (step.kind === `unparent` && query.status === `error`)
+      if (step.kind === `unparent` && query.status === `error`) {
+        reach?.reach(unparentInErrorState)
         oracleAssertion(`runLazyHistory:6031`, () =>
           expect(
             [...live.values()].filter((keys) => keys.has(step.key)).length,
             `${label}: loads still holding the removed parent ${step.key}`,
           ).toBe(0),
         )
+      }
       // A truncate replays the query's demand: the adapter receives a
       // request for every key the query still needs, also one whose load
       // threw, since a throw holds its demand as a rejection does.
@@ -8956,6 +8970,17 @@ describe(`lazy join demand grammar`, () => {
     `loading-subset`,
     `subscription-status`,
   ]
+  // A failed first load puts the query in error; a parent is added, then
+  // removed, while the error stands (`unparent while the query is in error`).
+  // A constant prefix, so generated and constructed histories share one value
+  // that fast-check can take back.
+  const unparentInErrorPrefix: { steps: ReadonlyArray<LazyStep> } = {
+    steps: [
+      { kind: `settle-last-fail` },
+      { kind: `parent`, key: 2 },
+      { kind: `unparent`, key: 1 },
+    ],
+  }
   // Prefixes that enter a declared reach state that random steps alone rarely
   // reach at the base run count, with the driver options the state needs.
   // Random steps follow each one.
@@ -9068,6 +9093,7 @@ describe(`lazy join demand grammar`, () => {
       ],
       holdChildReady: false,
     },
+    unparentInErrorPrefix,
   ]
   // The driver options a lazy history runs under, by name.
   type LazyOptions = {
@@ -9225,10 +9251,24 @@ describe(`lazy join demand grammar`, () => {
       arbitrary: lazyArbitrary,
       runs: 100,
       fixedSeeds: [20261214],
+      states: [unparentInErrorState],
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
+      ],
+      // The failed first load puts the query in error; the parent is added,
+      // then removed, while the error stands. The generated steps follow.
+      constructed: [
+        {
+          name: `unparent while the query is in error`,
+          enters: [unparentInErrorState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: unparentInErrorPrefix, rest: steps.rest },
+            options,
+          ],
+        },
       ],
     },
     model: recordedAssertionJudgment,
@@ -9368,9 +9408,11 @@ describe(`lazy join demand grammar`, () => {
       states: lazyCoveredReachStates,
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
         ...lazyRetryReachStates,
         ...[
           ...lazyReachStates,
+          unparentInErrorState,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -9543,10 +9585,12 @@ describe(`lazy join demand grammar`, () => {
       states: lazyRecoveryReachStates,
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...[
           ...lazyReachStates,
+          unparentInErrorState,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -9749,6 +9793,7 @@ describe(`lazy join demand grammar`, () => {
       ),
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...lazyRecoveryReachStates,
@@ -10125,6 +10170,7 @@ describe(`lazy join demand grammar`, () => {
         ...lazyCoveredReachStates,
         ...[
           ...lazyReachStates,
+          unparentInErrorState,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -10315,6 +10361,7 @@ describe(`lazy join demand grammar`, () => {
       ),
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...lazyRecoveryReachStates,

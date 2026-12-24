@@ -2657,7 +2657,9 @@ describe(`SubsetDemand.replaces retention space law`, () => {
             for (const d of replayState?.unloaded ?? []) {
               if (!live.has(d)) retiredInUnloaded++
             }
-            observe(`reach`, `replay-release-unloaded`)
+            // Reached only while the truncate replay is open, the state the
+            // scenario is about: a regression that closes it early fails reach.
+            if (replayState) observe(`reach`, `replay-release-unloaded`)
             observe(`result`, {
               retainedRetiredCount: retiredInUnloaded,
             } satisfies RetiredDemandPruningObs)
@@ -2669,6 +2671,7 @@ describe(`SubsetDemand.replaces retention space law`, () => {
           return
         }
 
+        const replace = { started: false }
         const col = createCollection<Row, number>({
           id: `cleanup-starting-${history.churnCount}`,
           getKey: (r) => r.id,
@@ -2681,6 +2684,7 @@ describe(`SubsetDemand.replaces retention space law`, () => {
                 loadSubset: () => {
                   call++
                   if (call === 2) {
+                    replace.started = true
                     sub.replaceSnapshots(w1, [w2])
                     void col.cleanup()
                   }
@@ -2714,7 +2718,9 @@ describe(`SubsetDemand.replaces retention space law`, () => {
               }
             }
           }
-          observe(`reach`, `cleanup-starting-replaces`)
+          // Reached only when the second load starts the replacement and
+          // cleanup, so a scenario that never starts one fails reach.
+          if (replace.started) observe(`reach`, `cleanup-starting-replaces`)
           observe(`result`, {
             retainedRetiredCount: danglingReplaces,
           } satisfies RetiredDemandPruningObs)
