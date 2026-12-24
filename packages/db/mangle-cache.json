@@ -666,7 +666,6 @@
   "unindexedSubscriptions": "j0",
   "appendOptimisticChangeEvent": "j1",
   "previousVirtualProps": "j2",
-  "wasPositive": "j3",
   "applyOptimisticMutationsDelta": "j4",
   "markEqualityRoutingBypass": "j6",
   "registerSubscriptionRoute": "j8",
@@ -688,5 +687,8 @@
   "endHold": "fm",
   "holdAtFailure": "hL",
   "holdRows": "j7",
-  "reloadPublicCollection": "kj"
+  "reloadPublicCollection": "kj",
+  "nowKey": "j3",
+  "syncedOrderCheck": "kk",
+  "wasKey": "kl"
 }
