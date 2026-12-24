@@ -1344,8 +1344,8 @@ describe(`Collection cleanup admission oracle`, () => {
   >({
     id: `cleanup-restart.discarded-attribution`,
     law: {
-      statement: `After cleanup, a fresh start publishes a source write as a new Collection would: $origin remote, even for a key whose optimistic insert was discarded.`,
-      authority: `Docs-settled (maintainer veto in PR review): docs/guides/error-handling.md, cleanup section: "Cleanup discards all of its state, so the next preload() or subscriber starts it fresh, as a new Collection would"; docs/guides/mutations.md: "Explicit cleanup() still clears rows even while a handler persists".`,
+      statement: `After cleanup, a fresh start publishes a source write as a new Collection would: $origin remote, even for a key whose optimistic insert was discarded, unless a live fresh mutation on the key is pending.`,
+      authority: `Docs-settled (maintainer veto in PR review): docs/guides/error-handling.md, cleanup section: "Cleanup discards all of its state, so the next preload() or subscriber starts it fresh, as a new Collection would"; docs/guides/mutations.md: "Explicit cleanup() still clears rows even while a handler persists". The "unless a live fresh mutation on the key is pending" exception follows the virtual-props.ts contract (a source write is local while a same-key local mutation is pending); rollback-attribution covers that live local insert.`,
       limits: `One key. A discarded insert that is either still pending or still persisting, one fresh start by preload(), one fresh write on the same key that either completes or a truncate listener rolls back, and one truncating sync with one source insert. Subscribers instead of preload, and failed writes, are not covered.`,
     },
     owns: [
