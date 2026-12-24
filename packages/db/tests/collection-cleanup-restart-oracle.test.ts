@@ -87,6 +87,7 @@
  * model. This suite does not establish full demand/replay histories, transport
  * shutdown, persistence-wrapper behavior, or general row-publication laws.
  */
+import fc from 'fast-check'
 import { describe, expect, vi } from 'vitest'
 import {
   BasicIndex,
@@ -98,9 +99,8 @@ import {
 import { createDeferred } from '../src/deferred'
 import { Query } from '../src/query/builder/index.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
-import { differs, oracleProperty, pass } from './oracle-config.js'
 import { createTransaction } from '../src/transactions.js'
-import fc from 'fast-check'
+import { differs, oracleProperty, pass } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
