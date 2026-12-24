@@ -3937,7 +3937,7 @@ const pendingAttributionState = `local write after a pending local insert crosse
 
 type RollbackAttributionExpectation =
   | { side: `rolled-back`; published: Array<PublishedKeyEvent> }
-  | { side: `pending`; visibleOrigin: `local` }
+  | { side: `pending`; visibleOrigin: `local`; settledOrigin: `local` }
 
 oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
   id: `optimistic-transaction.rollback-attribution`,
@@ -4039,7 +4039,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
             { type: `insert`, v: history.sourceValue, origin: `remote` },
           ],
         }
-      : { side: `pending`, visibleOrigin: `local` },
+      : { side: `pending`, visibleOrigin: `local`, settledOrigin: `local` },
   driver: async (history, observe) => {
     let begin!: () => void
     let write!: (
@@ -4154,6 +4154,14 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       )
       observe(`published for key 201`, published.slice(-1))
       observe(`visible origin for key 201`, col.get(201)?.$origin)
+      if (!history.rolledBack) {
+        // Settlement drops the optimistic overlay, so the synced row that the
+        // source write left must now carry the attribution it was written with.
+        const beforeSettle = published.length
+        await local.commit()
+        observe(`settled visible origin for key 201`, col.get(201)?.$origin)
+        observe(`settled published for key 201`, published.slice(beforeSettle))
+      }
     } finally {
       sub.unsubscribe()
       for (const tx of [local, other]) if (tx.state === `pending`) tx.rollback()
@@ -4188,6 +4196,24 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         `a published event carries $origin ${String(remote.origin)}`,
         `rollback attribution`,
       )
+    // After the pending insert settles, the synced row keeps local attribution,
+    // and every event that settlement publishes carries it too.
+    const settled = observed(`settled visible origin for key 201`)
+    if (settled !== expected.settledOrigin)
+      return violation(
+        `settled visible origin for key 201`,
+        `expected settled $origin ${expected.settledOrigin}, observed ${String(settled)}`,
+        `rollback attribution`,
+      )
+    const settledRemote = (
+      observed(`settled published for key 201`) as Array<PublishedKeyEvent>
+    ).find((event) => event.origin !== `local`)
+    if (settledRemote)
+      return violation(
+        `settled published for key 201`,
+        `a settlement event carries $origin ${String(settledRemote.origin)}`,
+        `rollback attribution`,
+      )
     return pass
   },
   calibrations: [
@@ -4213,7 +4239,20 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         ),
     },
     {
-      name: `rejects a pending insert whose visible row loses local attribution after a truncate`,
+      name: `rejects a pending insert whose row loses local attribution once it settles`,
+      history: {
+        constructed: `a source insert after a pending insert after its truncating commit`,
+      },
+      law: `rollback attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled visible origin for key 201`
+            ? { ...entry, value: `remote` }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a pending insert whose row loses local attribution after a truncate`,
       history: {
         constructed: `a source insert after a pending insert after its truncating commit`,
       },
