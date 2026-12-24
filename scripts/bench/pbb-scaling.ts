@@ -1056,7 +1056,10 @@ async function main() {
     if (exponent(writeRatio) > CLIFF.write && large.writeMs >= 0.4) {
       flags.push(`WRITE_CLIFF(${writeRatio.toFixed(1)}×)`)
     }
-    if (exponent(allocRatio) > CLIFF.write && large.allocBytesPerOp >= 64 * 1024) {
+    if (
+      exponent(allocRatio) > CLIFF.write &&
+      large.allocBytesPerOp >= 64 * 1024
+    ) {
       flags.push(`ALLOC_CLIFF(${allocRatio.toFixed(1)}×)`)
     }
     if (exponent(hydrateRatio) > CLIFF.hydrate && large.hydrateMs >= 15) {

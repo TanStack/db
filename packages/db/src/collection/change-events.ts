@@ -452,21 +452,13 @@ function lookupSelectiveNonOrderByKeys<
         pending.push(node.args[i] as BasicExpression<boolean>)
       continue
     }
-    const match = selectiveEqualityKeys(
-      node,
-      collection,
-      orderByPath,
-      maxKeys,
-    )
+    const match = selectiveEqualityKeys(node, collection, orderByPath, maxKeys)
     if (match) return match
   }
   return undefined
 }
 
-function selectiveEqualityKeys<
-  T extends object,
-  TKey extends string | number,
->(
+function selectiveEqualityKeys<T extends object, TKey extends string | number>(
   expr: BasicExpression<boolean>,
   collection: CollectionLike<T, TKey>,
   orderByPath: ReadonlyArray<string> | undefined,

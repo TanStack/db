@@ -1532,7 +1532,10 @@ export class CollectionSubscription
    * only `next`'s keys. The active acquisition is unchanged until it is released,
    * so a partial shrink keeps its coverage without a new request.
    */
-  narrowSnapshot(where: BasicExpression<boolean>, next: BasicExpression<boolean>): void {
+  narrowSnapshot(
+    where: BasicExpression<boolean>,
+    next: BasicExpression<boolean>,
+  ): void {
     // The controller narrows only a kept segment, and a kept segment's demand
     // is always held here (cleanup detaches demand, never drops it while a
     // segment keeps it), so the lookup cannot miss.

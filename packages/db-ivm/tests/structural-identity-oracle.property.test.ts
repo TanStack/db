@@ -1744,7 +1744,9 @@ describe(`structuralIdentity`, () => {
       },
       {
         name: `rejects straddle reads above the declared bound`,
-        history: { constructed: `shared object appearing on both sides of MAX_IDENTITY_DEPTH` },
+        history: {
+          constructed: `shared object appearing on both sides of MAX_IDENTITY_DEPTH`,
+        },
         law: `shared DAG memoized work`,
         corrupt: (trace) =>
           trace.map((entry) =>

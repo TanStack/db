@@ -89,11 +89,7 @@ const takePrefix = <K>(
   return keys.slice(0, count)
 }
 
-function build(
-  id: string,
-  history: Transparency,
-  indexed: boolean,
-) {
+function build(id: string, history: Transparency, indexed: boolean) {
   const options = mockSyncCollectionOptions<Row>({
     id,
     getKey: keyOf,
@@ -131,18 +127,18 @@ function readKeys(
   let changes: ReturnType<typeof collection.currentStateAsChanges>
   try {
     changes = collection.currentStateAsChanges({
-    ...(where ? { where } : {}),
-    orderBy: [
-      {
-        expression: new PropRef([`priority`]),
-        compareOptions: {
-          direction: history.direction,
-          nulls: `first`,
-          stringSort: `locale`,
+      ...(where ? { where } : {}),
+      orderBy: [
+        {
+          expression: new PropRef([`priority`]),
+          compareOptions: {
+            direction: history.direction,
+            nulls: `first`,
+            stringSort: `locale`,
+          },
         },
-      },
-    ],
-    ...(history.limit === undefined ? {} : { limit: history.limit }),
+      ],
+      ...(history.limit === undefined ? {} : { limit: history.limit }),
     })
   } catch (error) {
     return { threw: error instanceof Error ? error.name : String(error) }
@@ -230,7 +226,10 @@ describe(`Ordering index transparency oracle`, () => {
     },
     model: (history) => {
       const matching = history.rows
-        .filter((row) => history.whereGroup === null || row.group === history.whereGroup)
+        .filter(
+          (row) =>
+            history.whereGroup === null || row.group === history.whereGroup,
+        )
         .sort((a, b) =>
           history.direction === `asc`
             ? a.priority - b.priority
@@ -244,15 +243,23 @@ describe(`Ordering index transparency oracle`, () => {
       if (history.limit === 2.5) observe(`reach`, `indexed fractional limit`)
       if (history.whereGroup !== null && history.limit === 2)
         observe(`reach`, `indexed filtered limit`)
-      if (history.direction === `desc`) observe(`reach`, `indexed descending limit`)
+      if (history.direction === `desc`)
+        observe(`reach`, `indexed descending limit`)
       const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`
-      const indexed = readKeys(build(`transparency-indexed-${token}`, history, true), history)
-      const unindexed = readKeys(build(`transparency-scan-${token}`, history, false), history)
+      const indexed = readKeys(
+        build(`transparency-indexed-${token}`, history, true),
+        history,
+      )
+      const unindexed = readKeys(
+        build(`transparency-scan-${token}`, history, false),
+        history,
+      )
       observe(`result`, { indexed, unindexed } satisfies Reads)
     },
     check: (_history, trace, expected) => {
       const entry = trace.find((item) => item.checkpoint === `result`)
-      if (!entry) return violation(`result`, `missing result`, `ordered read keys`)
+      if (!entry)
+        return violation(`result`, `missing result`, `ordered read keys`)
       const actual = entry.value as Reads
       if (JSON.stringify(actual.indexed) !== JSON.stringify(expected.keys)) {
         return violation(
@@ -278,7 +285,10 @@ describe(`Ordering index transparency oracle`, () => {
         corrupt: (trace) =>
           trace.map((entry) =>
             entry.checkpoint === `result`
-              ? { ...entry, value: { ...(entry.value as Reads), indexed: [`r-4`] } }
+              ? {
+                  ...entry,
+                  value: { ...(entry.value as Reads), indexed: [`r-4`] },
+                }
               : entry,
           ),
       },
@@ -293,9 +303,9 @@ describe(`Ordering index transparency oracle`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as Reads),
-                    unindexed: ((entry.value as Reads).unindexed as Array<
-                      string | number
-                    >).slice(1),
+                    unindexed: (
+                      (entry.value as Reads).unindexed as Array<string | number>
+                    ).slice(1),
                   },
                 }
               : entry,

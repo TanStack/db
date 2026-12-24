@@ -1325,9 +1325,7 @@ describe(`buildCursor properties`, () => {
         return origGet(key)
       }
 
-      const readKeys = (
-        target: typeof col,
-      ): SelectiveRead => {
+      const readKeys = (target: typeof col): SelectiveRead => {
         try {
           return (
             target
@@ -1626,7 +1624,9 @@ describe(`buildCursor properties`, () => {
       },
       {
         name: `rejects a thrown selective read`,
-        history: { constructed: `and-conjunct with a literal before the selective authorId` },
+        history: {
+          constructed: `and-conjunct with a literal before the selective authorId`,
+        },
         law: `selective snapshot keys`,
         corrupt: (trace) =>
           trace.map((entry) =>

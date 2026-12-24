@@ -685,10 +685,10 @@ describe(`optimizer residual convergence`, () => {
       spec.kind === `ordered-and`
         ? `reads ${spec.depth} nested AND terms in requested order through an ordered index without stack overflow`
         : spec.kind === `direct`
-        ? `optimizes ${spec.depth} nested ${spec.op.toUpperCase()} terms without stack overflow`
-        : spec.kind === `queryref-join-or`
-          ? `pushes ${spec.depth} nested OR terms through joined QueryRef without stack overflow`
-          : `optimizes two empty AND clauses as identity true without throwing`,
+          ? `optimizes ${spec.depth} nested ${spec.op.toUpperCase()} terms without stack overflow`
+          : spec.kind === `queryref-join-or`
+            ? `pushes ${spec.depth} nested OR terms through joined QueryRef without stack overflow`
+            : `optimizes two empty AND clauses as identity true without throwing`,
     resolve: (spec) => spec,
     model: (spec): DeepStackExpected => {
       if (spec.kind === `empty-and-pair`) {

@@ -1732,7 +1732,10 @@ oracleProperty<
       ) => void
       let withoutCommit!: () => void
       let withoutReady!: () => void
-      const withoutPending = createCollection<{ id: number; v: number }, number>({
+      const withoutPending = createCollection<
+        { id: number; v: number },
+        number
+      >({
         id: `batch-delta-one-pending-${history.operation}-${history.batchSize}-${history.priorPending}`,
         getKey: (row) => row.id,
         startSync: true,
@@ -1891,7 +1894,9 @@ oracleProperty<
     const log = Math.ceil(Math.log2(Math.max(1, history.priorPending)))
     if (
       actual.rawOps >
-      actual.rawOpsWithOnePending + batchPendingSlackOps + batchLogSlackOps * log
+      actual.rawOpsWithOnePending +
+        batchPendingSlackOps +
+        batchLogSlackOps * log
     )
       return violation(
         `result.rawOps`,
@@ -2082,7 +2087,11 @@ function applyMergeBatch(
 }
 
 function replayMergeScript(ops: Array<MergeOp>): MergeReplay {
-  const replay: MergeReplay = { txs: new Map(), truncated: new Set(), threw: false }
+  const replay: MergeReplay = {
+    txs: new Map(),
+    truncated: new Set(),
+    threw: false,
+  }
   const tx = (id: number) => {
     let entry = replay.txs.get(id)
     if (!entry) {
@@ -2192,28 +2201,72 @@ const mergeScripts: Record<
   },
   'reordered-mutations': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal },
+      },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal },
+      },
       { op: `reverse`, tx: 0 },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `update`, v: history.seedVal + 1 } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: {
+          coll: `col`,
+          key: 101,
+          type: `update`,
+          v: history.seedVal + 1,
+        },
+      },
     ],
     focus: { coll: `col`, key: 101, read: `overlay` },
     observe: `transactions`,
   }),
   'same-length-splice': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal } },
-      { op: `replace`, tx: 0, index: 0, entry: { coll: `col`, key: 103, type: `insert`, v: history.seedVal } },
-      { op: `batch`, tx: 0, entries: [{ coll: `col`, key: 103, type: `update`, v: history.seedVal + 10 }] },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal },
+      },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal },
+      },
+      {
+        op: `replace`,
+        tx: 0,
+        index: 0,
+        entry: { coll: `col`, key: 103, type: `insert`, v: history.seedVal },
+      },
+      {
+        op: `batch`,
+        tx: 0,
+        entries: [
+          { coll: `col`, key: 103, type: `update`, v: history.seedVal + 10 },
+        ],
+      },
     ],
     focus: { coll: `col`, key: 103, read: `transaction` },
     observe: `transactions`,
   }),
   'cancel-revive-order': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal },
+      },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal },
+      },
       {
         op: `batch`,
         tx: 0,
@@ -2229,36 +2282,104 @@ const mergeScripts: Record<
   }),
   'apply-mutations-interleave': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal } },
-      { op: `batch`, tx: 0, entries: [{ coll: `col`, key: 103, type: `insert`, v: history.seedVal + 3 }] },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 102, type: `insert`, v: history.seedVal + 2 } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 101, type: `insert`, v: history.seedVal },
+      },
+      {
+        op: `batch`,
+        tx: 0,
+        entries: [
+          { coll: `col`, key: 103, type: `insert`, v: history.seedVal + 3 },
+        ],
+      },
+      {
+        op: `write`,
+        tx: 0,
+        entry: {
+          coll: `col`,
+          key: 102,
+          type: `insert`,
+          v: history.seedVal + 2,
+        },
+      },
     ],
     focus: { coll: `col`, key: 103, read: `overlay` },
     observe: `transactions`,
   }),
   'reentrant-truncate-rollback': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 201, type: `insert`, v: history.seedVal + 1 } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: {
+          coll: `col`,
+          key: 201,
+          type: `insert`,
+          v: history.seedVal + 1,
+        },
+      },
       { op: `truncate`, coll: `col` },
       { op: `rollback`, tx: 0 },
-      { op: `write`, tx: 1, entry: { coll: `col`, key: 202, type: `insert`, v: history.seedVal + 2 } },
+      {
+        op: `write`,
+        tx: 1,
+        entry: {
+          coll: `col`,
+          key: 202,
+          type: `insert`,
+          v: history.seedVal + 2,
+        },
+      },
     ],
     focus: { coll: `col`, key: 202, read: `overlay` },
     observe: `col`,
   }),
   'reentrant-cross-collection-rollback': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 201, type: `insert`, v: history.seedVal + 1 } },
-      { op: `write`, tx: 0, entry: { coll: `peer`, key: 201, type: `insert`, v: history.seedVal + 1 } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: {
+          coll: `col`,
+          key: 201,
+          type: `insert`,
+          v: history.seedVal + 1,
+        },
+      },
+      {
+        op: `write`,
+        tx: 0,
+        entry: {
+          coll: `peer`,
+          key: 201,
+          type: `insert`,
+          v: history.seedVal + 1,
+        },
+      },
       { op: `rollback`, tx: 0 },
-      { op: `write`, tx: 1, entry: { coll: `peer`, key: 202, type: `insert`, v: history.seedVal + 2 } },
+      {
+        op: `write`,
+        tx: 1,
+        entry: {
+          coll: `peer`,
+          key: 202,
+          type: `insert`,
+          v: history.seedVal + 2,
+        },
+      },
     ],
     focus: { coll: `peer`, key: 202, read: `overlay` },
     observe: `peer`,
   }),
   'rejected-merge-atomic': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 1, type: `delete`, v: history.seedVal } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 1, type: `delete`, v: history.seedVal },
+      },
       {
         op: `batch`,
         tx: 0,
@@ -2267,16 +2388,32 @@ const mergeScripts: Record<
           { coll: `col`, key: 1, type: `update`, v: history.seedVal + 1 },
         ],
       },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 3, type: `insert`, v: 3 } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 3, type: `insert`, v: 3 },
+      },
     ],
     focus: { coll: `col`, key: 1, read: `overlay` },
     observe: `transactions`,
   }),
   'overlapping-same-key': (history) => ({
     ops: [
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 10 } },
-      { op: `write`, tx: 1, entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 20 } },
-      { op: `write`, tx: 0, entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 11 } },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 10 },
+      },
+      {
+        op: `write`,
+        tx: 1,
+        entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 20 },
+      },
+      {
+        op: `write`,
+        tx: 0,
+        entry: { coll: `col`, key: 1, type: `update`, v: history.seedVal + 11 },
+      },
     ],
     focus: { coll: `col`, key: 1, read: `overlay` },
     observe: `transactions`,
@@ -2294,9 +2431,7 @@ function mergeWorkBudget(history: MergeInvariantsHistory): number {
   return history.kind === `overlapping-same-key` ? 400 : 200
 }
 
-function expectedMergeObservation(
-  history: MergeInvariantsHistory,
-): {
+function expectedMergeObservation(history: MergeInvariantsHistory): {
   payload: Array<[number, number | string]>
   threw: boolean
   finalValue: number | undefined
@@ -2309,11 +2444,21 @@ function expectedMergeObservation(
   if (script.observe === `transactions`) {
     for (const transaction of replay.txs.values()) {
       for (const entry of transaction.entries) {
-        payload.push(mergeObservation({ key: entry.key, type: entry.type, modified: { v: entry.v } }))
+        payload.push(
+          mergeObservation({
+            key: entry.key,
+            type: entry.type,
+            modified: { v: entry.v },
+          }),
+        )
       }
     }
   } else {
-    for (const [key, value] of visibleMergeRows(replay, history.seedVal, script.observe)) {
+    for (const [key, value] of visibleMergeRows(
+      replay,
+      history.seedVal,
+      script.observe,
+    )) {
       payload.push([key, value])
     }
   }
@@ -2647,7 +2792,10 @@ oracleProperty<
         observe(`result`, {
           payload: tx.mutations.map(mergeObservation),
           threw: false,
-          finalValue: (tx.mutations.find((m) => m.key === 103)?.modified as { v: number } | undefined)?.v,
+          finalValue: (
+            tx.mutations.find((m) => m.key === 103)?.modified as
+              { v: number } | undefined
+          )?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -2708,7 +2856,10 @@ oracleProperty<
         observe(`result`, {
           payload: tx.mutations.map(mergeObservation),
           threw: false,
-          finalValue: (tx.mutations.find((m) => m.key === 101)?.modified as { v: number } | undefined)?.v,
+          finalValue: (
+            tx.mutations.find((m) => m.key === 101)?.modified as
+              { v: number } | undefined
+          )?.v,
           mapSetOps: 0,
           spliceMoves: 0,
         } satisfies MergeInvariantsObs)
@@ -3533,7 +3684,9 @@ oracleProperty<
       ReturnType<typeof createTransaction<Record<string, unknown>>>
     > = []
     let begin!: () => void
-    let write!: (message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>) => void
+    let write!: (
+      message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+    ) => void
     let commit!: () => void
     let markReady!: () => void
     const std = createCollection<{ id: number; v: number }, number>({
@@ -3675,12 +3828,15 @@ oracleProperty<
   check: (_plan, observations, expected) => {
     const cutAt = (name: string) =>
       observations.find(({ checkpoint }) => checkpoint === name)?.value as
-        | TieOrderCut
-        | undefined
+        TieOrderCut | undefined
     const [afterFirst, afterSecond, afterZAgain, afterSync] =
       tieOrderCheckpoints.map(cutAt)
     if (!afterFirst || !afterSecond || !afterZAgain || !afterSync)
-      return violation(`result.state`, `missing tie-order checkpoint`, `tie order`)
+      return violation(
+        `result.state`,
+        `missing tie-order checkpoint`,
+        `tie order`,
+      )
     for (const [name, observed] of tieOrderCheckpoints.map(
       (name) => [name, cutAt(name)!] as const,
     )) {
@@ -3809,7 +3965,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       {
         name: `a remote insert after a rollback inside a truncate listener`,
         enters: [rollbackAttributionState],
-        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
           ...base,
           site: `truncate-listener`,
           rolledBack: true,
@@ -3818,7 +3976,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       {
         name: `a remote insert in the truncating batch after a rollback`,
         enters: [rollbackAttributionState],
-        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
           ...base,
           site: `same-batch`,
           rolledBack: true,
@@ -3827,7 +3987,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       {
         name: `a remote insert after a rollback after its commit`,
         enters: [rollbackAttributionState],
-        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
           ...base,
           site: `after-commit`,
           rolledBack: true,
@@ -3836,7 +3998,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       {
         name: `a source insert after a pending insert crosses a truncate inside a listener`,
         enters: [pendingAttributionState],
-        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
           ...base,
           site: `truncate-listener`,
           rolledBack: false,
@@ -3845,7 +4009,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       {
         name: `a source insert in the truncating batch after a pending insert`,
         enters: [pendingAttributionState],
-        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
           ...base,
           site: `same-batch`,
           rolledBack: false,
@@ -3854,7 +4020,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       {
         name: `a source insert after a pending insert after its truncating commit`,
         enters: [pendingAttributionState],
-        build: (base: RollbackAttributionHistory): RollbackAttributionHistory => ({
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
           ...base,
           site: `after-commit`,
           rolledBack: false,
@@ -3874,7 +4042,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       : { side: `pending`, visibleOrigin: `local` },
   driver: async (history, observe) => {
     let begin!: () => void
-    let write!: (message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>) => void
+    let write!: (
+      message: Omit<ChangeMessage<{ id: number; v: number }, number>, `key`>,
+    ) => void
     let commit!: () => void
     let markReady!: () => void
     let truncate!: () => void
@@ -3884,7 +4054,12 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       startSync: true,
       autoIndex: `off`,
       onInsert: async () => {},
-      sync: { sync: ({ markReady }) => { markReady(); return () => {} } },
+      sync: {
+        sync: ({ markReady }) => {
+          markReady()
+          return () => {}
+        },
+      },
     })
     const col = createCollection<{ id: number; v: number }, number>({
       id: `rollback-attribution-${history.site}-${history.sourceValue}`,
@@ -4027,10 +4202,12 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           entry.checkpoint === `published for key 201`
             ? {
                 ...entry,
-                value: (entry.value as Array<PublishedKeyEvent>).map((event) => ({
-                  ...event,
-                  origin: `local`,
-                })),
+                value: (entry.value as Array<PublishedKeyEvent>).map(
+                  (event) => ({
+                    ...event,
+                    origin: `local`,
+                  }),
+                ),
               }
             : entry,
         ),

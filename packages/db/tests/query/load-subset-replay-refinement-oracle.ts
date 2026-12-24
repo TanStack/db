@@ -6036,40 +6036,40 @@ async function runErrorOrderMatrix(
     for (const joined of [false, `some`, `none`, `inner`] as const) {
       for (const limit of [1, 2, 3] as const) {
         for (const offset of [0, 1] as const) {
-        for (const markers of [false, true]) {
-          for (const newest of [false, true]) {
-            const observed = await checkOrderedReplay(
-              [
-                { type: `hold` },
-                markers
-                  ? { type: `truncateMarkers` }
-                  : { type: `truncate`, armAfterStart: false },
-                { type: `window`, offset, limit },
-                { type: `settle`, ok: false, newest },
+          for (const markers of [false, true]) {
+            for (const newest of [false, true]) {
+              const observed = await checkOrderedReplay(
+                [
+                  { type: `hold` },
+                  markers
+                    ? { type: `truncateMarkers` }
+                    : { type: `truncate`, armAfterStart: false },
+                  { type: `window`, offset, limit },
+                  { type: `settle`, ok: false, newest },
+                  {
+                    type: `settle`,
+                    ok: false,
+                    newest: !newest,
+                    keepHolding: false,
+                  },
+                ],
                 {
-                  type: `settle`,
-                  ok: false,
-                  newest: !newest,
-                  keepHolding: false,
+                  ...ordinaryOrderedScenario,
+                  direction,
+                  joined,
+                  limit,
+                  markerMode: `on-demand`,
+                  includes: true,
                 },
-              ],
-              {
-                ...ordinaryOrderedScenario,
-                direction,
-                joined,
-                limit,
-                markerMode: `on-demand`,
-                includes: true,
-              },
-            )
-            for (const state of [
-              `ownReplayFailureComparisons`,
-              `siblingReplayFailureComparisons`,
-            ] as const) {
-              if (observed[state] > 0) record(state)
+              )
+              for (const state of [
+                `ownReplayFailureComparisons`,
+                `siblingReplayFailureComparisons`,
+              ] as const) {
+                if (observed[state] > 0) record(state)
+              }
             }
           }
-        }
         }
       }
     }

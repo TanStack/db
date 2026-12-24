@@ -504,8 +504,7 @@ describe(`compiled lazy demand oracle`, () => {
           if (!existing) continue
           model.delete(step.id)
           batch.push([[existing.id, existing], -1])
-          if (retimed.delete(step.id))
-            reachDateState(`retimed key retired`)
+          if (retimed.delete(step.id)) reachDateState(`retimed key retired`)
         }
         lastObserved = undefined
         input.sendData(batch)
@@ -559,8 +558,11 @@ describe(`compiled lazy demand oracle`, () => {
     model: recordedAssertionJudgment,
     driver: (history, observe) => {
       reachDateState = (state) => observe(`reach`, state)
-      return recordAssertionJudgment(`compiled lazy demand`, history, observe, () =>
-        runDateDemandHistory(history, observe),
+      return recordAssertionJudgment(
+        `compiled lazy demand`,
+        history,
+        observe,
+        () => runDateDemandHistory(history, observe),
       )
     },
     check: forwardAssertionJudgment,
@@ -572,8 +574,12 @@ describe(`compiled lazy demand oracle`, () => {
         },
         law: `compiled lazy demand`,
         driver: (history, observe) =>
-          recordAssertionJudgment(`compiled lazy demand`, history, observe, () =>
-            runDateDemandHistory(history, observe, { extraDemandKey: true }),
+          recordAssertionJudgment(
+            `compiled lazy demand`,
+            history,
+            observe,
+            () =>
+              runDateDemandHistory(history, observe, { extraDemandKey: true }),
           ),
       },
     ],
@@ -1100,7 +1106,9 @@ describe(`compiled lazy demand oracle`, () => {
           }
           return inner
         }
-        type SetIteratorMethod = (this: Set<unknown>) => IterableIterator<unknown>
+        type SetIteratorMethod = (
+          this: Set<unknown>,
+        ) => IterableIterator<unknown>
         const patchIterator = (
           original: SetIteratorMethod,
         ): SetIteratorMethod =>
@@ -1814,11 +1822,7 @@ describe(`compiled lazy demand oracle`, () => {
     check: (_history, trace, expected) => {
       const entry = trace.find((item) => item.checkpoint === `result`)
       if (!entry) {
-        return violation(
-          `result`,
-          `missing result`,
-          `live key demand value`,
-        )
+        return violation(`result`, `missing result`, `live key demand value`)
       }
       const actual = entry.value as {
         initialDemand: Array<number>

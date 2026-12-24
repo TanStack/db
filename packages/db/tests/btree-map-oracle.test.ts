@@ -1082,8 +1082,9 @@ describe(`BTree Map oracle`, () => {
     },
     model: (history): BTreeTakeWorkExpected => {
       const removed = new Set(history.removed)
-      const live = Array.from({ length: history.size }, (_, i) => i + 1)
-        .filter((key) => !removed.has(key))
+      const live = Array.from({ length: history.size }, (_, i) => i + 1).filter(
+        (key) => !removed.has(key),
+      )
       const ascending = live.sort(
         (a, b) =>
           btreeTakeScore(history, a) - btreeTakeScore(history, b) || a - b,
@@ -1108,7 +1109,8 @@ describe(`BTree Map oracle`, () => {
         forward: btreeTakePrefix(forwardFrom, history.takeCount),
         reverse: btreeTakePrefix(reverseFrom, history.takeCount),
         // Infinity reads the whole range, which is not an O(log N) read.
-        maxComparisons: history.takeCount === Number.POSITIVE_INFINITY ? Infinity : 80,
+        maxComparisons:
+          history.takeCount === Number.POSITIVE_INFINITY ? Infinity : 80,
       }
     },
     driver: (history, observe) => {
@@ -1173,14 +1175,18 @@ describe(`BTree Map oracle`, () => {
         return violation(`result`, `missing result`, `btree take keys`)
       }
       const actual = entry.value as BTreeTakeWorkObs
-      if (JSON.stringify(actual.forward.keys) !== JSON.stringify(expected.forward)) {
+      if (
+        JSON.stringify(actual.forward.keys) !== JSON.stringify(expected.forward)
+      ) {
         return violation(
           `result.forward`,
           `expected forward keys ${JSON.stringify(expected.forward.slice(0, 5))}, got ${JSON.stringify(actual.forward.keys.slice(0, 5))}`,
           `btree forward take keys`,
         )
       }
-      if (JSON.stringify(actual.reverse.keys) !== JSON.stringify(expected.reverse)) {
+      if (
+        JSON.stringify(actual.reverse.keys) !== JSON.stringify(expected.reverse)
+      ) {
         return violation(
           `result.reverse`,
           `expected reverse keys ${JSON.stringify(expected.reverse.slice(0, 5))}, got ${JSON.stringify(actual.reverse.keys.slice(0, 5))}`,
@@ -1224,7 +1230,9 @@ describe(`BTree Map oracle`, () => {
       },
       {
         name: `rejects an emptied forward singleton while the reverse read keeps its key`,
-        history: { constructed: `tied representative removed before singleton takes` },
+        history: {
+          constructed: `tied representative removed before singleton takes`,
+        },
         law: `btree forward take keys`,
         corrupt: (trace) =>
           trace.map((entry) =>

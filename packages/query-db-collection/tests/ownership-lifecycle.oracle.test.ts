@@ -1244,7 +1244,9 @@ function preStartDemandModel(h: PreStartDemandHistory): Array<Observation> {
   // Without rotation the demand joins the old fetch. A written row wins over
   // its result; an unwritten row takes the old success.
   const oldRows: PreStartRows =
-    h.oldOutcome === `success` && !h.write ? [{ id: `old`, name: `Old` }] : written
+    h.oldOutcome === `success` && !h.write
+      ? [{ id: `old`, name: `Old` }]
+      : written
   const settledRows = h.rotated
     ? [{ id: `fresh`, name: `Fresh` }, ...written]
     : oldRows
@@ -1254,9 +1256,7 @@ function preStartDemandModel(h: PreStartDemandHistory): Array<Observation> {
     {
       checkpoint: `settled`,
       value: {
-        outcome: rejected
-          ? `rejected:retired fetch failed`
-          : `loaded`,
+        outcome: rejected ? `rejected:retired fetch failed` : `loaded`,
         rows: [...settledRows].sort((a, b) => a.id.localeCompare(b.id)),
         calls: h.rotated ? 1 : 0,
       },
@@ -1341,7 +1341,12 @@ async function runPreStartDemandHistory(
   )
   for (let turn = 0; turn < 5; turn++)
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
-  if (h.write) await collection.utils.writeInsert({ id: `old`, category: `active`, name: `Written` })
+  if (h.write)
+    await collection.utils.writeInsert({
+      id: `old`,
+      category: `active`,
+      name: `Written`,
+    })
   const rowsNow = () =>
     collection.toArray
       .map((row) => ({ id: row.id, name: row.name }))
@@ -1363,7 +1368,7 @@ oracleProperty({
     authority:
       'docs/collections/query-collection.md#direct-writes-and-query-sync',
     limits:
-      'One managed SQLite Query Collection and one older Query fetch in flight, with the demand joining it; the write is the same Collection\'s, made after the old fetch started, and one row is involved.',
+      "One managed SQLite Query Collection and one older Query fetch in flight, with the demand joining it; the write is the same Collection's, made after the old fetch started, and one row is involved.",
   },
   owns: [`src/query.ts#queryCollectionOptions`],
   histories: preStartDemandHistories,
@@ -2303,7 +2308,9 @@ oracleProperty<
   },
   model: (history) => {
     const persisted = history.scenario.startsWith(`persisted`)
-    const held = history.scenario !== `plain-empty` && history.scenario !== `persisted-empty`
+    const held =
+      history.scenario !== `plain-empty` &&
+      history.scenario !== `persisted-empty`
     const detail = persisted && held
     const roll: RefusalRoll = persisted
       ? {
@@ -2340,7 +2347,8 @@ oracleProperty<
     const persisted = history.scenario.startsWith(`persisted`)
     const retained = history.scenario === `persisted-retained`
     const holdsPrior =
-      history.scenario !== `plain-empty` && history.scenario !== `persisted-empty`
+      history.scenario !== `plain-empty` &&
+      history.scenario !== `persisted-empty`
     const storage = createOwnershipStorage()
     const fixture = persisted
       ? createPersistedOwnershipFixture(
@@ -2427,12 +2435,10 @@ oracleProperty<
       // without settlement, which is how a re-request that never fetches shows.
       const callsBefore = queryFn.mock.calls.length
       const retry = subset([`shared`, `detail`])
-      const retried = retry
-        .preload()
-        .then(
-          () => `loaded`,
-          () => `failed`,
-        )
+      const retried = retry.preload().then(
+        () => `loaded`,
+        () => `failed`,
+      )
       const outcome = await Promise.race([
         retried,
         (async () => {
@@ -2487,7 +2493,12 @@ oracleProperty<
     return (
       differs(`before`, rollback, at(`before`), expected.before) ??
       differs(`rejected`, rollback, at(`rejected`), expected.rejected) ??
-      differs(`afterRefusal`, rollback, at(`afterRefusal`), expected.afterRefusal) ??
+      differs(
+        `afterRefusal`,
+        rollback,
+        at(`afterRefusal`),
+        expected.afterRefusal,
+      ) ??
       (expected.afterRefusedCleanup === undefined
         ? undefined
         : differs(
@@ -2504,9 +2515,19 @@ oracleProperty<
             at(`reacquireFetch`),
             expected.reacquireFetch,
           )) ??
-      differs(`reacquire`, reacquisition, at(`reacquire`), expected.reacquire) ??
+      differs(
+        `reacquire`,
+        reacquisition,
+        at(`reacquire`),
+        expected.reacquire,
+      ) ??
       differs(`afterUpdate`, update, at(`afterUpdate`), expected.afterUpdate) ??
-      differs(`afterCleanup`, rollback, at(`afterCleanup`), expected.afterCleanup) ??
+      differs(
+        `afterCleanup`,
+        rollback,
+        at(`afterCleanup`),
+        expected.afterCleanup,
+      ) ??
       pass
     )
   },
@@ -2763,9 +2784,7 @@ async function runForeignPatchHistory(
   const callsBeforeAcquisition = queryFn.mock.calls.length
   holdNextRequest = true
   const acquisition = a._sync.loadSubset({})
-  await boundary(
-    () => queryFn.mock.calls.length === callsBeforeAcquisition + 1,
-  )
+  await boundary(() => queryFn.mock.calls.length === callsBeforeAcquisition + 1)
   for (let turn = 0; turn < 5; turn++)
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
   observe('pending', { x: a.get('x')?.name, z: a.get('z')?.name })
