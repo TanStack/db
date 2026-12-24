@@ -3906,45 +3906,57 @@ oracleProperty<
 })
 
 /**
- * Attribution after a rolled-back local write.
+ * Attribution after a rolled-back local write, and while a local insert is live.
  *
  * A source write publishes as `local` only while a local mutation on its key
- * is still pending or held. A failed or rolled-back mutation gives its writes
+ * is still pending or persisting. A failed or rolled-back mutation gives its writes
  * no local attribution (the `$origin` contract in virtual-props.ts). The driver
  * rolls back an optimistic insert in one of three places: inside a `truncate`
  * listener, while the sync batch that contains the truncate is still being
- * applied, in a later sync batch that writes the same key, or after the sync
- * commit that carried the truncate has returned. A source insert of that key
- * must then publish as `remote`, and the last event for the key is the one
- * checked. The rule does not depend on an unrelated pending write, so the
- * driver sometimes adds one.
+ * applied, or after the sync commit that carried the truncate has returned. A
+ * source insert of that key must then publish as `remote`, and the last event
+ * for the key is the one checked. The rule does not depend on an unrelated
+ * pending write, so the driver sometimes adds one.
  *
- * The other half of the law is the keep side: an optimistic insert that is
- * still pending when the truncate arrives keeps its attribution, so the same
- * source insert publishes as `local`. The driver then leaves the insert
- * pending in each of the same three places, and the last event is again the
- * one checked.
+ * The keep side has three phases for the local insert when the source write
+ * arrives. A pending insert keeps its attribution across the truncate, and after
+ * the source write the visible row and any event it publishes are `local`. A
+ * persisting insert, whose handler is still held, does the same; once the handler
+ * resolves, the settled row keeps `local`. An insert that settles between the
+ * truncate and the source write is no longer pending when the source write
+ * arrives, so its source write is `remote`.
+ *
+ * The keep-side wording and the settle-between case are a docs-settled restatement
+ * (the virtual-props.ts contract: a source write is local only while a same-key
+ * local mutation is pending). The maintainer may veto it in PR review.
  */
 type RollbackAttributionHistory = {
   site: `truncate-listener` | `same-batch` | `after-commit`
   rolledBack: boolean
+  localPhase: `pending` | `persisting` | `settled-before-source`
   pendingOther: boolean
   sourceValue: number
 }
 type PublishedKeyEvent = { type: string; v: number | null; origin: unknown }
 const rollbackAttributionState = `remote write after a rolled-back local insert`
 const pendingAttributionState = `local write after a pending local insert crosses a truncate`
+const persistingAttributionState = `local write while a persisting local insert crosses a truncate`
+const settledBeforeSourceState = `remote write after a pending local insert settles between the truncate and the source write`
 
 type RollbackAttributionExpectation =
-  | { side: `rolled-back`; published: Array<PublishedKeyEvent> }
-  | { side: `pending`; visibleOrigin: `local`; settledOrigin: `local` }
+  | {
+      side: `remote`
+      visibleOrigin: `remote`
+      published: Array<PublishedKeyEvent>
+    }
+  | { side: `local`; visibleOrigin: `local`; settledOrigin: `local` }
 
 oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
   id: `optimistic-transaction.rollback-attribution`,
   law: {
-    statement: `For every optimistic insert that is rolled back, whether inside a truncate listener, in the sync batch that carries the truncate, or after its sync commit, a source insert of that key that follows publishes with $origin remote; for every optimistic insert that is still pending across a truncating sync, after a source insert of that key the key's visible row has $origin local, and any event that insert publishes carries $origin local.`,
-    authority: `Virtual row property contract in virtual-props.ts: a failed mutation gives its queued writes no local attribution, and a source write is local only while a same-key local mutation is pending. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: a truncate does not end a pending local insert's attribution.`,
-    limits: `One optimistic insert on one key, either rolled back once or still pending across the truncate, one unrelated pending insert in some histories, and one later source insert. The source update and multi-key transactions are covered by other owners.`,
+    statement: `For every optimistic insert that is rolled back, whether inside a truncate listener, in the sync batch that carries the truncate, or after its sync commit, a source insert of that key that follows publishes with $origin remote; for every optimistic insert that is still pending when a source insert of its key arrives across a truncating sync, after that source insert the key's visible row has $origin local, and any event that insert publishes carries $origin local.`,
+    authority: `Virtual row property contract in virtual-props.ts: a failed mutation gives its queued writes no local attribution, and a source write is local only while a same-key local mutation is pending. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: a truncate does not end a pending local insert's attribution. Docs-settled restatement (maintainer veto in PR review): "still pending when a source insert arrives" follows the same contract, so a source write after the insert settles is remote.`,
+    limits: `One optimistic insert on one key, rolled back once, pending, persisting with its handler held, or settled between the truncate and the source write; one unrelated pending insert in some histories; and one later source insert. Persisting inserts run on the listener and same-batch sites; settling between the truncate and the source write runs on the listener and after-commit sites. The source update and multi-key transactions are covered by other owners.`,
   },
   owns: [
     `src/collection/state.ts#CollectionStateManager.commitNextPendingTransactionBatch`,
@@ -3955,12 +3967,22 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
     arbitrary: fc.record({
       site: fc.constantFrom(`truncate-listener`, `same-batch`, `after-commit`),
       rolledBack: fc.boolean(),
+      localPhase: fc.constantFrom(
+        `pending`,
+        `persisting`,
+        `settled-before-source`,
+      ),
       pendingOther: fc.boolean(),
       sourceValue: fc.integer({ min: 1, max: 50 }),
     }),
     runs: 40,
     fixedSeeds: [20261222],
-    states: [rollbackAttributionState, pendingAttributionState],
+    states: [
+      rollbackAttributionState,
+      pendingAttributionState,
+      persistingAttributionState,
+      settledBeforeSourceState,
+    ],
     constructed: [
       {
         name: `a remote insert after a rollback inside a truncate listener`,
@@ -4004,6 +4026,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           ...base,
           site: `truncate-listener`,
           rolledBack: false,
+          localPhase: `pending`,
         }),
       },
       {
@@ -4015,6 +4038,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           ...base,
           site: `same-batch`,
           rolledBack: false,
+          localPhase: `pending`,
         }),
       },
       {
@@ -4026,20 +4050,64 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           ...base,
           site: `after-commit`,
           rolledBack: false,
+          localPhase: `pending`,
+        }),
+      },
+      {
+        name: `a remote insert after a persisting insert crosses a truncate inside a listener`,
+        enters: [persistingAttributionState],
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
+          ...base,
+          site: `truncate-listener`,
+          rolledBack: false,
+          localPhase: `persisting`,
+        }),
+      },
+      {
+        name: `a remote insert in the truncating batch under a persisting insert`,
+        enters: [persistingAttributionState],
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
+          ...base,
+          site: `same-batch`,
+          rolledBack: false,
+          localPhase: `persisting`,
+        }),
+      },
+      {
+        name: `a remote insert after a pending insert settles between the truncate and the source write`,
+        enters: [settledBeforeSourceState],
+        build: (
+          base: RollbackAttributionHistory,
+        ): RollbackAttributionHistory => ({
+          ...base,
+          site: `truncate-listener`,
+          rolledBack: false,
+          localPhase: `settled-before-source`,
         }),
       },
     ],
   },
-  resolve: (history) => history,
+  // A settle-between history needs a sync commit between the truncate and the
+  // source write, and the same batch has none; it is not a legal shape there.
+  resolve: (history) =>
+    history.site === `same-batch` &&
+    history.localPhase === `settled-before-source`
+      ? { ...history, localPhase: `pending` }
+      : history,
   model: (history): RollbackAttributionExpectation =>
-    history.rolledBack
+    history.rolledBack || history.localPhase === `settled-before-source`
       ? {
-          side: `rolled-back`,
+          side: `remote`,
+          visibleOrigin: `remote`,
           published: [
             { type: `insert`, v: history.sourceValue, origin: `remote` },
           ],
         }
-      : { side: `pending`, visibleOrigin: `local`, settledOrigin: `local` },
+      : { side: `local`, visibleOrigin: `local`, settledOrigin: `local` },
   driver: async (history, observe) => {
     let begin!: () => void
     let write!: (
@@ -4098,9 +4166,15 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         })
       }
     })
+    // A persisting insert's handler is held until the settle step below.
+    const held = createDeferred<void>()
     const local = createTransaction({
       autoCommit: false,
-      mutationFn: async () => {},
+      mutationFn: async () => {
+        // Only a persisting insert holds its handler; the other phases settle at once.
+        if (history.localPhase === `persisting` && !history.rolledBack)
+          await held.promise
+      },
     })
     void local.when(`settled`).catch(() => undefined)
     local.mutate(() => {
@@ -4111,6 +4185,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       mutationFn: async () => {},
     })
     void other.when(`settled`).catch(() => undefined)
+    let persisting: Promise<unknown> | undefined
     try {
       if (history.pendingOther) {
         // The pending transaction also writes key 201 in a peer collection. A
@@ -4120,12 +4195,24 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           peer.insert({ id: 201, v: 30 })
         })
       }
+      if (history.localPhase === `persisting` && !history.rolledBack)
+        persisting = local.commit()
+      void persisting?.catch(() => undefined)
       const remoteInsert = () =>
         write({ type: `insert`, value: { id: 201, v: history.sourceValue } })
       // A pending insert keeps its attribution across the truncate, so the
       // rollback happens only on the rolled-back side.
       const rollBack = () => {
         if (history.rolledBack) local.rollback()
+      }
+      // The settle-between phase completes the insert after the truncate and
+      // before the source write.
+      const settleBetween = async () => {
+        if (
+          history.localPhase === `settled-before-source` &&
+          !history.rolledBack
+        )
+          await local.commit()
       }
       if (history.site === `same-batch`) {
         if (history.rolledBack) col.on(`truncate`, rollBack)
@@ -4138,6 +4225,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         begin()
         truncate()
         commit()
+        await settleBetween()
         published.length = 0
         begin()
         remoteInsert()
@@ -4151,6 +4239,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         truncate()
         commit()
         rollBack()
+        await settleBetween()
         published.length = 0
         begin()
         remoteInsert()
@@ -4161,19 +4250,28 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           `reach`,
           history.rolledBack
             ? rollbackAttributionState
-            : pendingAttributionState,
+            : history.localPhase === `persisting`
+              ? persistingAttributionState
+              : history.localPhase === `settled-before-source`
+                ? settledBeforeSourceState
+                : pendingAttributionState,
         )
       observe(`published for key 201`, published.slice(-1))
       observe(`visible origin for key 201`, col.get(201)?.$origin)
-      if (!history.rolledBack) {
+      if (
+        !history.rolledBack &&
+        history.localPhase !== `settled-before-source`
+      ) {
         // Settlement drops the optimistic overlay, so the synced row that the
         // source write left must now carry the attribution it was written with.
         const beforeSettle = published.length
-        await local.commit()
+        held.resolve()
+        await (persisting ?? local.commit())
         observe(`settled visible origin for key 201`, col.get(201)?.$origin)
         observe(`settled published for key 201`, published.slice(beforeSettle))
       }
     } finally {
+      held.resolve()
       sub.unsubscribe()
       for (const tx of [local, other]) if (tx.state === `pending`) tx.rollback()
     }
@@ -4181,7 +4279,14 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
   check: (_plan, observations, expected) => {
     const observed = (checkpoint: string) =>
       observations.find((entry) => entry.checkpoint === checkpoint)?.value
-    if (expected.side === `rolled-back`)
+    const visible = observed(`visible origin for key 201`)
+    if (visible !== expected.visibleOrigin)
+      return violation(
+        `visible origin for key 201`,
+        `expected visible $origin ${expected.visibleOrigin}, observed ${String(visible)}`,
+        `rollback attribution`,
+      )
+    if (expected.side === `remote`)
       return (
         differs(
           `published for key 201`,
@@ -4189,15 +4294,6 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
           observed(`published for key 201`),
           expected.published,
         ) ?? pass
-      )
-    // Pending: the visible row is local, and any event the source write
-    // publishes is local too. The law does not fix the event's type or value.
-    const visible = observed(`visible origin for key 201`)
-    if (visible !== expected.visibleOrigin)
-      return violation(
-        `visible origin for key 201`,
-        `expected visible $origin ${expected.visibleOrigin}, observed ${String(visible)}`,
-        `rollback attribution`,
       )
     const events = observed(`published for key 201`) as Array<PublishedKeyEvent>
     const remote = events.find((event) => event.origin !== `local`)
@@ -4207,7 +4303,7 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         `a published event carries $origin ${String(remote.origin)}`,
         `rollback attribution`,
       )
-    // After the pending insert settles, the synced row keeps local attribution,
+    // After the local insert settles, the synced row keeps local attribution,
     // and every event that settlement publishes carries it too.
     const settled = observed(`settled visible origin for key 201`)
     if (settled !== expected.settledOrigin)
@@ -4255,6 +4351,45 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
                   }),
                 ),
               }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a rolled-back row whose visible $origin is local`,
+      history: {
+        constructed: `a remote insert after a rollback after its commit`,
+      },
+      law: `rollback attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `visible origin for key 201`
+            ? { ...entry, value: `local` }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a settled-before-source row whose visible $origin keeps local attribution`,
+      history: {
+        constructed: `a remote insert after a pending insert settles between the truncate and the source write`,
+      },
+      law: `rollback attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `visible origin for key 201`
+            ? { ...entry, value: `local` }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a persisting insert whose settled row loses local attribution`,
+      history: {
+        constructed: `a remote insert after a persisting insert crosses a truncate inside a listener`,
+      },
+      law: `rollback attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled visible origin for key 201`
+            ? { ...entry, value: `remote` }
             : entry,
         ),
     },
