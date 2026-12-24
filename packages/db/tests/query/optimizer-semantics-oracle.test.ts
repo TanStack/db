@@ -692,9 +692,15 @@ describe(`optimizer residual convergence`, () => {
     resolve: (spec) => spec,
     model: (spec): DeepStackExpected => {
       if (spec.kind === `empty-and-pair`) {
-        return { threw: false, ids: [1, 2, 3, 4] }
+        // Both empty ANDs are identity true: no clause is left in either place.
+        return {
+          threw: false,
+          ids: [1, 2, 3, 4],
+          plan: { outerWhere: 0, innerWhere: 0, innerIsOr: false },
+        }
       }
-      if (spec.kind === `ordered-and`) return { threw: false, ids: [1] }
+      // The matches (v = 1, keep) are 1, 5 and 6 in requested id order.
+      if (spec.kind === `ordered-and`) return { threw: false, ids: [1, 5, 6] }
       if (spec.kind === `queryref-join-or`) {
         // Pushdown moves the whole OR into the QueryRef, so the outer WHERE is
         // empty and the QueryRef holds one OR clause.
@@ -717,6 +723,17 @@ describe(`optimizer residual convergence`, () => {
         { id: 3, v: null, keep: true },
         { id: 4, v: 1, keep: false },
       ]
+      // The ordered reads insert their matches out of requested order, so a
+      // reversed traversal of the id index changes the returned sequence.
+      const orderedRows: Array<DeepRow> = [
+        { id: 6, v: 1, keep: true },
+        { id: 2, v: 0, keep: true },
+        { id: 1, v: 1, keep: true },
+        { id: 5, v: 1, keep: true },
+        { id: 4, v: 1, keep: false },
+        { id: 3, v: null, keep: true },
+      ]
+      const dataset = plan.kind === `ordered-and` ? orderedRows : sourceRows
       const col = createCollection<DeepRow, number>({
         id: `deep-stack-${plan.kind}-${`depth` in plan ? plan.depth : 0}`,
         getKey: (row) => row.id,
@@ -724,7 +741,7 @@ describe(`optimizer residual convergence`, () => {
         sync: {
           sync: ({ begin, write, commit, markReady }) => {
             begin()
-            for (const row of sourceRows) {
+            for (const row of dataset) {
               write({ type: `insert`, value: row })
             }
             commit()
@@ -736,18 +753,34 @@ describe(`optimizer residual convergence`, () => {
       if (plan.kind === `empty-and-pair`) {
         let threw = false
         let ids: Array<number> = []
+        let q: ReturnType<typeof createLiveQueryCollection> | undefined
         try {
           const { optimizedQuery } = optimizeQuery({
             from: new CollectionRef(col as never, `r`),
             where: [new Func(`and`, []), new Func(`and`, [])],
           })
-          // If optimizer preserves identity true without throwing, every row matches.
-          if ((optimizedQuery.where?.length ?? 0) === 0) {
-            ids = sourceRows.map((r) => r.id)
-          }
+          observe(`plan`, {
+            outerWhere: optimizedQuery.where?.length ?? 0,
+            innerWhere: 0,
+            innerIsOr: false,
+          } satisfies DeepStackPlanObs)
+          // The rows come from the production read of the same two empty
+          // WHERE clauses, so the expectation is not derived from the fixture.
+          q = createLiveQueryCollection((qb) =>
+            qb
+              .from({ r: col })
+              .where(() => new Func(`and`, []))
+              .where(() => new Func(`and`, []))
+              .select(({ r }) => ({ id: r.id })),
+          )
+          await q.preload()
+          ids = q.toArray
+            .map((r) => (r as { id: number }).id)
+            .sort((a, b) => a - b)
         } catch {
           threw = true
         } finally {
+          await q?.cleanup()
           await col.cleanup()
         }
         observe(`result`, { threw, ids } satisfies DeepStackObs)
@@ -989,6 +1022,28 @@ describe(`optimizer residual convergence`, () => {
           trace.map((entry) =>
             entry.checkpoint === `result`
               ? { ...entry, value: { threw: true, ids: [] } }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a reversed ordered AND read`,
+        history: { enumerated: 6 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { threw: false, ids: [6, 5, 1] } }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an empty-where optimized read that returns no rows`,
+        history: { enumerated: 5 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { threw: false, ids: [] } }
               : entry,
           ),
       },
