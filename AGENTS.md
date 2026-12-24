@@ -35,7 +35,7 @@ oracle guide below and a small [instrument library](docs/contributing/instrument
 that is also available for other design work. Select instruments as needed;
 routine work does not require a full instrument sequence.
 
-<!-- BEGIN @tanstack/oracles (template 8) -->
+<!-- BEGIN @tanstack/oracles (template 9) -->
 
 ## Oracle tests
 
@@ -110,6 +110,11 @@ watch --log <path> --pid <n>`, which blocks until a line to act on
 - When the developer keeps asking about a promise, is surprised by a
   result, or types `/oracles-explain`, read
   `node_modules/@tanstack/oracles/skills/oracles-explain/SKILL.md` in full
+  and follow it.
+- When the developer asks for a picture, a visualization, or a diagram of
+  an oracle history, a bug, a set of runs, or a law question, or types
+  `/oracles-visualize`, read
+  `node_modules/@tanstack/oracles/skills/oracles-visualize/SKILL.md` in full
   and follow it.
 - Lint each oracle file and each changed production file after you edit it.
   Fix every report. Do not disable a rule.
