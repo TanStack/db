@@ -4159,7 +4159,9 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
       if (truncateEvents > 0)
         observe(
           `reach`,
-          history.rolledBack ? rollbackAttributionState : pendingAttributionState,
+          history.rolledBack
+            ? rollbackAttributionState
+            : pendingAttributionState,
         )
       observe(`published for key 201`, published.slice(-1))
       observe(`visible origin for key 201`, col.get(201)?.$origin)
@@ -4214,9 +4216,18 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
         `expected settled $origin ${expected.settledOrigin}, observed ${String(settled)}`,
         `rollback attribution`,
       )
-    const settledRemote = (
-      observed(`settled published for key 201`) as Array<PublishedKeyEvent>
-    ).find((event) => event.origin !== `local`)
+    const settledEvents = observed(
+      `settled published for key 201`,
+    ) as Array<PublishedKeyEvent>
+    if (settledEvents.length === 0)
+      return violation(
+        `settled published for key 201`,
+        `settlement published no event for key 201`,
+        `rollback attribution`,
+      )
+    const settledRemote = settledEvents.find(
+      (event) => event.origin !== `local`,
+    )
     if (settledRemote)
       return violation(
         `settled published for key 201`,
@@ -4244,6 +4255,19 @@ oracleProperty<RollbackAttributionHistory, RollbackAttributionExpectation>({
                   }),
                 ),
               }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects a settlement that publishes no event for the key`,
+      history: {
+        constructed: `a source insert after a pending insert after its truncating commit`,
+      },
+      law: `rollback attribution`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `settled published for key 201`
+            ? { ...entry, value: [] }
             : entry,
         ),
     },
