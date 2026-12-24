@@ -160,6 +160,9 @@ function bulkSync<T extends object, TKey extends string | number>(
   col.utils.markReady()
 }
 
+// The authors the inArrayFilter scenario selects; writes keep their targets in it.
+const hotAuthors = [1, 2, 3, 4, 5, 6, 7, 8]
+
 function buildQuery(
   scenario: Scenario,
   n: number,
@@ -236,7 +239,6 @@ function buildQuery(
   }
 
   if (scenario.queryKind === `inArrayFilter`) {
-    const hotAuthors = [1, 2, 3, 4, 5, 6, 7, 8]
     return {
       query: createLiveQueryCollection((q) =>
         q
@@ -436,11 +438,12 @@ type ScaleMeasurement = {
   leakBytesPerCycle: number
 }
 
+/** Null when the scenario cannot supply a full batch of targets in its scope. */
 async function measureAtScale(
   scenario: Scenario,
   n: number,
   inspector: Session,
-): Promise<ScaleMeasurement> {
+): Promise<ScaleMeasurement | null> {
   const usersData: Array<User> = Array.from({ length: n }, (_, i) => ({
     id: i + 1,
     name: `User ${String(i + 1).padStart(5, `0`)}`,
@@ -548,12 +551,17 @@ async function measureAtScale(
           )
           .slice(0, scenario.batchSize)
           .map((r) => r.id)
-      : visibleSet.size > 0
-        ? [...visibleSet].slice(0, scenario.batchSize)
-        : issuesData
-            .filter((r) => r.status === `open`)
-            .slice(-scenario.batchSize)
-            .map((r) => r.id)
+      : [...visibleSet].slice(0, scenario.batchSize)
+  if (targetIssueIds.length < scenario.batchSize) {
+    await Promise.all([
+      query.cleanup(),
+      extraCleanup?.(),
+      issues.cleanup(),
+      users.cleanup(),
+      comments.cleanup(),
+    ])
+    return null
+  }
 
   const targetUserIds = targetIssueIds.map((id) => issueById.get(id)!.authorId)
   const targetCommentIds = commentsData
@@ -820,6 +828,13 @@ async function measureAtScale(
           for (const issue of prev)
             issues.utils.write({ type: `insert`, value: issue })
           issues.utils.commit()
+        } else {
+          issues.utils.begin()
+          for (const issue of prev) {
+            issueById.set(issue.id, issue)
+            issues.utils.write({ type: `update`, value: issue })
+          }
+          issues.utils.commit()
         }
       }
     }
@@ -870,6 +885,17 @@ async function measureAtScale(
   const samples: Array<number> = []
   let totalAllocBytes = 0
   for (let i = 0; i < measuredIters; i++) {
+    if (
+      scenario.queryKind === `inArrayFilter` &&
+      scenario.targetScope === `inWindow`
+    ) {
+      for (const id of targetIssueIds) {
+        if (!hotAuthors.includes(issueById.get(id)!.authorId))
+          throw new Error(
+            `target ${id} left the filter before measured write ${i}`,
+          )
+      }
+    }
     await inspector.post(`HeapProfiler.startSampling`, {
       samplingInterval: 2048,
       includeObjectsCollectedByMajorGC: true,
@@ -1030,9 +1056,14 @@ async function main() {
     `Running Multi-Spectrum PBB across ${unique.length} scenarios (seed=${seed}, N=${smallN} vs N=${largeN}, gc=${hasGc ? `on` : `off`})...`,
   )
 
+  const unavailable: Array<string> = []
   for (const s of unique) {
     const small = await measureAtScale(s, smallN, inspector)
     const large = await measureAtScale(s, largeN, inspector)
+    if (small === null || large === null) {
+      unavailable.push(formatScenario(s))
+      continue
+    }
     const writeRatio = large.writeMs / Math.max(small.writeMs, 0.01)
     const hydrateRatio = large.hydrateMs / Math.max(small.hydrateMs, 0.1)
     const allocRatio =
@@ -1048,6 +1079,11 @@ async function main() {
         largeN,
         inspector,
       )
+      // Targets depend on the scenario, not the index, so this run has them too.
+      if (unindexed === null)
+        throw new Error(
+          `unindexed run lost the targets of ${formatScenario(s)}`,
+        )
       unindexedWriteMs = unindexed.writeMs
       indexInversionRatio = large.writeMs / Math.max(unindexed.writeMs, 0.01)
     }
@@ -1103,6 +1139,10 @@ async function main() {
   }
 
   inspector.disconnect()
+  console.log(
+    `Skipped ${unavailable.length} of ${unique.length} scenarios: no full batch of targets in scope at both scales`,
+  )
+  for (const label of unavailable) console.log(`  skipped: ${label}`)
 
   const byWrite = [...findings].sort((a, b) => b.writeRatio - a.writeRatio)
   console.log(
