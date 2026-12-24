@@ -1,22 +1,18 @@
-import fc from 'fast-check'
-import { vi } from 'vitest'
-import { KeyScheduler } from '../src/executor/KeyScheduler'
-import { TransactionExecutor } from '../src/executor/TransactionExecutor'
-import { OutboxManager } from '../src/outbox/OutboxManager'
-import { NonRetriableError } from '../src/types'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  useOracleClock,
-  violation,
-} from '../../db/tests/oracle-property'
-import { FakeStorageAdapter } from './harness'
-import type { Observation } from '../../db/tests/oracle-property'
-import type { OfflineTransaction } from '../src/types'
-
 /**
  * # Why does a ready transaction wait, and what stops the queue?
+ *
+ * This oracle owns the executor's serial FIFO run with retries, permanent
+ * failures and storage faults, checked on provider calls, the outbox, each
+ * caller's settlement and the timers left when idle. It owns
+ * `TransactionExecutor`'s `executeAll` and `clear`.
+ *
+ * ```ts
+ * executor.executeAll()  // → runs transactions one at a time in creation order; a ready tail waits for a delayed head
+ *                        // → runs the head and the ready tail at the head's nextAttemptAt, until a retriable failure or a storage fault
+ *                        // → retries a failed head after its backoff, before anything behind it
+ *                        // → rejects the caller of a NonRetriableError or a storage fault with that error; only a storage fault stops the queue
+ *                        // → holds no timer, once every plan has played out
+ * ```
  *
  * Contract (the package README: "FIFO Sequential Processing", "Retry
  * decisions", and the offline-execution settlement section):
@@ -95,6 +91,22 @@ import type { OfflineTransaction } from '../src/types'
  * permanent failure's removal, and no real browser timers. Backoff lengths
  * are not judged, only that a retry waits past the deadline cut.
  */
+import fc from 'fast-check'
+import { vi } from 'vitest'
+import { KeyScheduler } from '../src/executor/KeyScheduler'
+import { TransactionExecutor } from '../src/executor/TransactionExecutor'
+import { OutboxManager } from '../src/outbox/OutboxManager'
+import { NonRetriableError } from '../src/types'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  useOracleClock,
+  violation,
+} from '../../db/tests/oracle-property'
+import { FakeStorageAdapter } from './harness'
+import type { Observation } from '../../db/tests/oracle-property'
+import type { OfflineTransaction } from '../src/types'
 
 // ---------------------------------------------------------------------------
 // History

@@ -1,4 +1,15 @@
 /**
+ * This oracle owns an Electric Collection's promise that a mutation handler's
+ * promise decides its transaction, checked at each public cut of the installed
+ * Electric SDK path. It owns `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.insert(row)                  // → the transaction settles as the onInsert handler's promise settles
+ * collection.utils.awaitTxId(txid)        // → resolves once the source writes with that txid are accepted
+ *                                         // → those writes publish when the optimistic state drops, also after the handler rejects
+ * onUpdate: async () => ({ txid: 55 })    // → starts no confirmation: the returned value is discarded
+ * ```
+ *
  * The existing shared mutation-confirmation model judges each public cut from
  * the installed Electric SDK path. Its complete finite Electric grammar varies
  * CRUD, peer presence, handler outcome, discarded legacy return and explicit

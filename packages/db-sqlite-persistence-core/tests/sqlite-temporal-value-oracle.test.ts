@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This oracle owns the promise that accepted Date, ISO string,
+ * `Temporal.Instant`, and `Temporal.PlainDate` values keep their type and
+ * value across a SQLite close and reopen, checked on what the reopened
+ * adapter reads and queries. It owns `src/sqlite-value.ts` and
+ * `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * adapter.applyCommittedTx(target, tx); close; reopen     // → each value comes back as the same type and value
+ * reopened.loadSubset(target, { where: eq(...) | gt(...) }) // → the keys the earlier/later order selects
+ * reopened.loadSubset(target, { orderBy, limit: 1 })        // → the first or last row of that order
+ * reopened.loadCollectionMetadata(target)                  // → typed collection metadata
+ * reopened.pullSince(...)                                   // → replay with each changed row's typed inline and explicit metadata
+ * ```
+ *
  * Can accepted typed values survive a SQLite close/reopen without losing meaning?
  *
  * Authority: the existing core adapter contract preserves Date and BigInt.

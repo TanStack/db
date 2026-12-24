@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the SQLite core adapter's promises for baseline lineage
+ * across schema reset and reopen, and for subset reads within the binding
+ * cap, checked on durable state after each reopen and on the rows and
+ * statements of each `loadSubset`. It owns `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * new SQLiteCorePersistenceAdapter({ driver, schemaVersion: v + 1, schemaMismatchPolicy: 'sync-present-reset' })
+ * // → the schema reset clears collection metadata together with its persisted baseline
+ * new SQLiteCorePersistenceAdapter({ driver, schemaVersion: v }) // → after reopen or raw row loss, metadata and baseline are kept
+ * adapter.loadSubset(target, { where })                          // → exactly the matching rows, with no statement above the binding cap
+ * ```
+ *
  * Oracle owner for two SQLite core adapter laws. The shared contract suite
  * (sqlite-core-adapter-contract-suite.ts) registers these tests in every host
  * package and in the sqlite3 CLI runtime test.

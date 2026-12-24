@@ -1,18 +1,15 @@
-import { describe } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import { hash } from '../src/hashing/hash'
-import { oracleProperty } from '../../db/tests/oracle-property.js'
-import { oracleCellId } from '../../db/tests/oracle-config.js'
-import {
-  arbitraryNonIndexEntries,
-  checkHashComparisons,
-  comparisonReferences,
-  observePermutedHashes,
-} from './hash-value-oracle.js'
-import type { ComparisonRecorder } from './hash-value-oracle.js'
-import type { Arbitrary } from 'fast-check'
-
 /**
+ * This oracle owns `hash`'s deterministic fingerprint of flat values, checked
+ * on the digests that `hash` returns for equivalent values. It owns
+ * `src/hashing/hash.ts#hash`.
+ *
+ * ```ts
+ * hash(value)          // → the same digest on every call
+ * hash(copy)           // → the same digest as hash(value), when copy is an equal object, array, Date, Uint8Array, Map or Set
+ * hash({ a: 1, b: 2 }) // → the same digest as hash({ b: 2, a: 1 })
+ * hash(-0)             // → the same digest as hash(0)
+ * ```
+ *
  * The hash is a deterministic fingerprint of its declared value domain.
  * `hash-identity-oracle.property.test.ts` owns D2 value identity. This file
  * checks the equal-hash consequence for flat equivalent constructors and
@@ -28,6 +25,19 @@ import type { Arbitrary } from 'fast-check'
  * separate owners. Keeping them separate makes this file's flat-value model
  * small enough to inspect.
  */
+import { describe } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { hash } from '../src/hashing/hash'
+import { oracleProperty } from '../../db/tests/oracle-property.js'
+import { oracleCellId } from '../../db/tests/oracle-config.js'
+import {
+  arbitraryNonIndexEntries,
+  checkHashComparisons,
+  comparisonReferences,
+  observePermutedHashes,
+} from './hash-value-oracle.js'
+import type { ComparisonRecorder } from './hash-value-oracle.js'
+import type { Arbitrary } from 'fast-check'
 
 // Arbitraries for generating test values
 const arbitraryPrimitive = fc.oneof(

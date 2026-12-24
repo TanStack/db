@@ -1,4 +1,27 @@
 // @vitest-environment node
+/**
+ * This oracle owns how sync metadata survives recovery on SQLite-backed
+ * persisted Collections: held or failed recoveries, reloads, restarts, peer
+ * notices and gaps, checked on source reads, subscriber changes, and durable
+ * metadata at each cut. It owns `src/persisted.ts`,
+ * `src/sqlite-core-adapter.ts`, and
+ * `src/broadcast-coordinator.ts#BroadcastCollectionCoordinator.applyLocalMutationsOnce`.
+ *
+ * ```ts
+ * commit() with its recovery held, then client.hydrate(...), a peer source's commit(), or collection.cleanup() // → reads and durable metadata equal the session model at every cut
+ * write({ type: 'update', value: partial }) after a failed read        // → recovers unobserved durable metadata, unless the update writes its own
+ * a peer coordinator commit that names a row metadata write            // → subscribers see the named metadata with the changed row
+ * a peer coordinator commit that deletes a row, then sets its metadata // → earlier metadata cleared; the set is visible only in this sync run
+ * collection.cleanup() during a row-key callback                       // → the pending storage application retires; both runs settle without a provider error
+ * ```
+ *
+ * Seven more oracles follow the first, each with its own comment: unknown
+ * reloads and named row writes, baseline acceptance after a failed read,
+ * notices across a restart, named metadata beside a row reload, ordered peer
+ * metadata, a named gap trigger, and retirement during a metadata read. Each
+ * drives real `node:sqlite` through the session oracle's SQLite driver and
+ * compares with the session or recovery model in `packages/db/tests`.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import {

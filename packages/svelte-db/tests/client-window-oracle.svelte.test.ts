@@ -1,4 +1,17 @@
 /**
+ * This oracle owns Svelte's receipt of the shared transported-page and window
+ * laws for a `useLiveQuery` page over a hydrated `DbClient`, and its
+ * explicit-key recovery, read after `flushSync()`. It owns
+ * `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ client: browser, query: page(next) }).data   // → the transported page's rows, after a move before local readiness
+ * useLiveQuery({ client: browser, query: page(first) }).data  // → a peer keeps its own page when another hook moves
+ * useLiveQuery({ client: browser, query: page(first) }).data  // → the local rows of the first page, after local readiness
+ * useLiveQuery({ client, queryKey: () => [`recovery`, key], query }).data // → the window it showed, after a rejected key read and an imperative setWindow, with the key unchanged
+ * useLiveQuery({ client, queryKey: () => [`recovery`, key], query }).data // → the proposed query's rows, when the key changes
+ * ```
+ *
  * Svelte receiving driver for the shared transported-page/window laws.
  * It supplies real runes and flushSync, JSON server preloads, held browser
  * readiness and fresh old-page readers. The independent sort/slice judgment

@@ -1,27 +1,18 @@
-import { describe, expect, vi } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import { Temporal } from 'temporal-polyfill'
-import { createCollection } from '../src/collection/index.js'
-import { CollectionInErrorStateError } from '../src/errors.js'
-import { BasicIndex } from '../src/indexes/basic-index.js'
-import { BTreeIndex } from '../src/indexes/btree-index.js'
-import { eq } from '../src/query/builder/functions.js'
-import { PropRef } from '../src/query/ir.js'
-import { mockSyncCollectionOptions } from './utils'
-import { oracleCellId, oracleProperty } from './oracle-config'
-import { expectExactIdentities } from './index-identity-oracle'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from './oracle-assertion-adapter'
-import { clean, rejection } from './calibration-rejection'
-import { indexTypes, withCollectionCleanup } from './index-update-support'
-import type { BaseIndex } from '../src/indexes/base-index.js'
-
 /**
+ * This oracle owns the lookups and ordered reads of BasicIndex and BTreeIndex:
+ * after every add, update, remove, or build, each read returns what a plain Map
+ * from source key to value implies, checked on the direct index reads and on
+ * the Collection's indexed reads. It owns `src/indexes/basic-index.ts` and
+ * `src/indexes/btree-index.ts`.
+ *
+ * ```ts
+ * index.lookup(`eq`, value)                     // → exactly the live source keys whose value equals value, also across comparator-equal values
+ * index.rangeQuery({ from, to, fromInclusive }) // → the live keys in range; an absent lower bound includes the minimum
+ * index.takeFromStart(n)                        // → each live key once, in value order, nulls first by default
+ * index.build(entries)                          // → replaces every indexed key; later reads follow entries alone
+ * collection.insert(row)                        // → crashes the Collection, when an index comparator returns an invalid result; the next mutation throws CollectionInErrorStateError
+ * ```
+ *
  * An index is a derived multimap from indexed value to source keys.
  *
  * Authority: docs/reference/interfaces/IndexInterface.md and the Collection
@@ -56,6 +47,29 @@ import type { BaseIndex } from '../src/indexes/base-index.js'
  * A separate two-value callback grammar checks legacy scalar input kinds for
  * immutable Date, Temporal.Instant, and byte values across both index types.
  */
+
+import { describe, expect, vi } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { Temporal } from 'temporal-polyfill'
+import { createCollection } from '../src/collection/index.js'
+import { CollectionInErrorStateError } from '../src/errors.js'
+import { BasicIndex } from '../src/indexes/basic-index.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { eq } from '../src/query/builder/functions.js'
+import { PropRef } from '../src/query/ir.js'
+import { mockSyncCollectionOptions } from './utils'
+import { oracleCellId, oracleProperty } from './oracle-config'
+import { expectExactIdentities } from './index-identity-oracle'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from './oracle-assertion-adapter'
+import { clean, rejection } from './calibration-rejection'
+import { indexTypes, withCollectionCleanup } from './index-update-support'
+import type { BaseIndex } from '../src/indexes/base-index.js'
 
 type IndexValue = number
 

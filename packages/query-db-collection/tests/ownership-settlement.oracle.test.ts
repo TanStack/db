@@ -1,6 +1,19 @@
 /**
  * # When does a public refetch settle?
  *
+ * This oracle owns when Query Collection's public refetch settles, checked on
+ * promise outcomes, public rows, publications, exact error identities and
+ * work through real QueryClient and Collection paths. It owns
+ * `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * collection.utils.refetch() // → fulfills after its exact accepted application, including a valid empty result
+ *                            // → rejects, when the successful Query result has an invalid shape
+ *                            // → stays pending until the replacement applies, when its result is deferred
+ *                            // → is cancelled, when cleanup retires it while deferred
+ *                            // → settles at the fetch boundary, when called inside a mutation handler
+ * ```
+ *
  * A successful admitted result has an explicit applied, rejected or cancelled
  * terminal outcome. Deferring a result is not terminal: its caller waits for
  * the replacement. Outside an active mutation phase, successful public refetch

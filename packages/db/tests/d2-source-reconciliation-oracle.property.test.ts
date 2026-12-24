@@ -1,3 +1,40 @@
+/**
+ * This oracle owns the promise that `reconcileChangesForD2` turns source-key
+ * change messages into exact signed row changes across graph lifetimes, checked
+ * after every helper action. It owns
+ * `src/query/live/utils.ts#reconcileChangesForD2`.
+ *
+ * ```ts
+ * reconcileChangesForD2(changes, sentRows) // → signed changes that integrate to the authoritative source rows
+ *                                          // → each retraction carries the row that was sent, whatever previous value the source reported
+ *                                          // → the same source rows, sent rows and integrated relation for disjoint source histories in either order
+ *                                          // → the changed source payload replayed exactly, when a graph restarts
+ * ```
+ *
+ * D2 source reconciliation turns source-key snapshots into exact signed row
+ * changes across graph lifetimes. The contribution-conservation and
+ * publication laws in `src/query/live/ARCHITECTURE.md` authorize the graph
+ * result; the `reconcileChangesForD2` boundary owns the exact sent-row value
+ * used for each retraction.
+ *
+ * The model and its per-step check live in
+ * `d2-source-reconciliation-model-oracle.ts`. The model has three separate
+ * nodes: authoritative source rows, production's
+ * sent-row memory, and an independently integrated weighted relation. Generated
+ * batches may lie about previous values, reuse equal keys of different JS
+ * types, replay rows, delete, truncate, tear down, and restart. The reference
+ * derives truth from the source-key map, never from reported previous values.
+ *
+ * After each helper cut the raw reconciled messages must integrate to the
+ * source relation. Ordered Effect and live-query Collection tests check exact
+ * retractions at indexed and scan consumer boundaries. The generated model
+ * exercises the reconciliation helper; fixed cases receive controlled
+ * truncate replay and live-query graph restart through actual consumers.
+ * The controlled source injects stale change messages; a provider E2E owner
+ * such as `electric-db-collection/e2e/electric.e2e.test.ts` must show which
+ * events a real source emits and the public result they produce. These cuts do
+ * not establish every graph shape or publication schedule.
+ */
 import { fc } from '@fast-check/vitest'
 import { expect, it as vitestIt } from 'vitest'
 import {
@@ -28,32 +65,6 @@ import type {
 } from './d2-source-reconciliation-model-oracle.js'
 
 const it = oracleReplayTest(vitestIt)
-
-/**
- * D2 source reconciliation turns source-key snapshots into exact signed row
- * changes across graph lifetimes. The contribution-conservation and
- * publication laws in `src/query/live/ARCHITECTURE.md` authorize the graph
- * result; the `reconcileChangesForD2` boundary owns the exact sent-row value
- * used for each retraction.
- *
- * The model and its per-step check live in
- * `d2-source-reconciliation-model-oracle.ts`. The model has three separate
- * nodes: authoritative source rows, production's
- * sent-row memory, and an independently integrated weighted relation. Generated
- * batches may lie about previous values, reuse equal keys of different JS
- * types, replay rows, delete, truncate, tear down, and restart. The reference
- * derives truth from the source-key map, never from reported previous values.
- *
- * After each helper cut the raw reconciled messages must integrate to the
- * source relation. Ordered Effect and live-query Collection tests check exact
- * retractions at indexed and scan consumer boundaries. The generated model
- * exercises the reconciliation helper; fixed cases receive controlled
- * truncate replay and live-query graph restart through actual consumers.
- * The controlled source injects stale change messages; a provider E2E owner
- * such as `electric-db-collection/e2e/electric.e2e.test.ts` must show which
- * events a real source emits and the public result they produce. These cuts do
- * not establish every graph shape or publication schedule.
- */
 
 const sourceRowArbitrary = fc.record({
   id: fc.integer({ min: 0, max: 3 }),

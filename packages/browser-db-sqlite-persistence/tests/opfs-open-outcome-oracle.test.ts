@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the OPFS open settlement promise under jsdom, checked on
+ * how the open settles and on the Worker it started. It owns
+ * `src/opfs-database.ts#openBrowserWASQLiteOPFSDatabase`.
+ *
+ * ```ts
+ * openBrowserWASQLiteOPFSDatabase({ databaseName, timeoutMs, signal }) // → rejects with PersistenceUnavailableError, on a capability failure
+ *                                                                      // → rejects with TimeoutError, at the deadline
+ *                                                                      // → rejects with the signal's reason, on an abort
+ *                                                                      // → terminates the worker it started, when it fails or is interrupted; a later open can still succeed
+ * ```
+ *
  * jsdom production driver for the OPFS open outcome oracle in
  * `opfs-open-outcome-oracle.ts`. It calls the public opener with a controlled
  * Worker, which can refuse construction, fail to load its script (an `error`

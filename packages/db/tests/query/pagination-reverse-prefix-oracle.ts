@@ -1,4 +1,20 @@
 /**
+ * This oracle owns the ordered prefix of a positive-offset window after a later
+ * independent tail delivery, checked on the live query's `toArray` after
+ * `preload()`, after the delivery and after `utils.setWindow(...)`. It owns
+ * `src/query/live/ordered-source-loader.ts`, `readOrderedPrefixKeys` and
+ * `countOrderedPrefixRows` in `src/utils/index-optimization.ts`, and
+ * `countSourceRows` in `src/collection/subscription.ts` and
+ * `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(rank, { direction, nulls }).limit(width)).preload()
+ *   // → the first `width` source rows in rank order
+ * live.utils.setWindow({ offset: width, limit: width })
+ *   // → the source's sort-and-slice at that offset, after a later tail row arrived
+ *   // → the same rows whether the provider reads the cursor or the offset, for either index direction
+ * ```
+ *
  * A later source row cannot advance an established ordered prefix. After an
  * exact initial acquisition and an independent tail delivery, a positive-offset
  * public window still equals the primary pagination model's sort-and-slice.

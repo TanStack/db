@@ -1,5 +1,21 @@
 // @vitest-environment node
-/** Actual Chromium SQLite receives the same generated predicate-union law. */
+/**
+ * This oracle owns, on native PowerSync over real browser SQLite in on-demand
+ * mode, the promise that the source rows follow the union of the active
+ * subset predicates. It owns `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * collection.subscribeChanges(cb).requestSnapshot({ where: eq(rank, 2) })
+ *   // → the Collection holds the source rows that match any active predicate
+ * collection.subscribeChanges(cb).requestSnapshot({})
+ *   // → with no predicate, every source row
+ * subscription.unsubscribe() // → rows a surviving predicate supports stay, with their live values
+ * ```
+ *
+ * Actual Chromium SQLite receives the same generated predicate-union law.
+ * `powersync-db-collection/tests/demand-union-oracle-suite.ts` states the law
+ * and its limits.
+ */
 import { afterAll, beforeAll } from 'vitest'
 import { registerDemandUnion } from '../../powersync-db-collection/tests/demand-union-oracle-suite'
 import { startAdapterChromium } from '../tests/adapter-chromium-host'

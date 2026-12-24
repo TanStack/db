@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the values that React's `useLiveQueryEffect` passes to its
+ * callbacks, checked after `act` and one host turn. It owns
+ * `src/useLiveQueryEffect.ts#useLiveQueryEffect`.
+ *
+ * ```ts
+ * useLiveQueryEffect({ query, onEnter, onUpdate, onExit })  // → each event carries the current Effect values the shared callback model owes
+ *                                                           // → the same values, whichever callbacks are supplied
+ * rerender({ query, onUpdate: next })                       // → later events reach next, without a remount
+ * ```
+ *
  * React receiving driver for the core Effect metadata owner's callback law.
  * The shared oracle authors source versions, callback changes and comparisons.
  * Real renderHook/act commits supply the hook's callback-replacement premise.

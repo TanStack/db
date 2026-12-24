@@ -1,22 +1,15 @@
-import { describe } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-import {
-  SENTINEL,
-  nodes,
-  num,
-  primitiveArb,
-} from './hash-identity-grammar-oracle.js'
-import { MODULES, realize } from './hash-identity-values.js'
-import type { Spec } from './hash-identity-grammar-oracle.js'
-import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
-
 /**
  * # Do cyclic values keep D2 value identity?
+ *
+ * This oracle owns D2 value identity for cyclic values, checked on what
+ * `equalHashValues` and `hash` return or throw. It owns `hash`,
+ * `equalHashValues`, and `registerOpaqueHash` in `src/hashing/hash.ts`.
+ *
+ * ```ts
+ * equalHashValues(cyclic, sameCyclic) // → true, when both are built from one cyclic spec
+ * equalHashValues(cyclic, changed)    // → false, when one leaf differs
+ * hash(cyclic)                        // → throws TypeError "Cannot hash cyclic structural values"
+ * ```
  *
  * `equalHashValues` compares two values without a digest and permits cycles:
  * a pair it has met before closes a cycle. `hash` rejects a cyclic value with
@@ -46,6 +39,22 @@ import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
  * Cycles through other carriers, and pairs that differ only in a back-edge
  * target, would need a bisimulation model.
  */
+import { describe } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+import {
+  SENTINEL,
+  nodes,
+  num,
+  primitiveArb,
+} from './hash-identity-grammar-oracle.js'
+import { MODULES, realize } from './hash-identity-values.js'
+import type { Spec } from './hash-identity-grammar-oracle.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 
 // ---------------------------------------------------------------------------
 // Cyclic histories. A back edge points at a container ancestor. The unequal

@@ -1,4 +1,18 @@
-/** Both native hosts execute one exact-query isolation model and comparison. */
+/**
+ * This oracle owns the promise that two exact-query Collections share one
+ * reusable Neon client independently, checked on each Collection's rows and
+ * status after every answer and cleanup. It owns the production entry that
+ * each receiving host passes as `owns`.
+ *
+ * ```ts
+ * createCollection(realtimeCollectionOptions({ client, query }))  // → shows only its own query's latest complete answer
+ * peer.cleanup()                                                  // → the survivor keeps its readiness, rows and later delivery
+ *                                                                 // → the peer's subscription and callbacks are released once
+ * ```
+ *
+ * Both native hosts execute one exact-query isolation model and comparison.
+ * The law and its limits are stated in `neon-shared-client-oracle.ts`.
+ */
 import {
   oracleProperty,
   pass,

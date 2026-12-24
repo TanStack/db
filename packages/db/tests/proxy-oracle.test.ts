@@ -1,3 +1,35 @@
+/**
+ * # Does a draft behave like the native value it represents?
+ *
+ * This oracle owns the promise that a draft behaves like the native value it
+ * represents, checked on the callback's results, the change set that
+ * `withChangeTracking` returns and the row `collection.update` stores. It owns
+ * `src/proxy.ts`.
+ *
+ * ```ts
+ * withChangeTracking(row, (d) => d.items.forEach((item) => item.value++)) // → the native visits; applying the changes gives the native row; row is unchanged
+ * withChangeTracking(row, (d) => { d.items[0].value = -0 })               // → a change, when the value was 0
+ * withChangeTracking(row, (d) => Object.defineProperty(d, 'k', desc))     // → the native result and descriptor; an enumerable value is a change
+ * withChangeTracking(row, (d) => { Object.freeze(d); d.nested.x = 1 })    // → the nested write is kept: the changes give the native row
+ * collection.update(1, (d) => d.items.map((item) => (item.value = 2)))    // → the stored row is the native row after the handler confirms it
+ * ```
+ *
+ * A mutation draft promises ordinary JavaScript object, array, Map, Set, Date,
+ * RegExp, class, and Temporal behavior while recording the smallest correct
+ * change set. Reads must not create changes. Writes and deletes must preserve
+ * descriptors, keys, iteration, cycles, aliases, and revert-to-original rules.
+ * The input object must remain unchanged.
+ *
+ * Fixed examples of individual language operations live in proxy.test.ts.
+ * The array callback oracle is differential: it runs the same callback history on a plain native row and
+ * on a draft, then compares callback results, visit order, reconstructed rows,
+ * change records, peers, and the untouched baseline. Generated two-step
+ * histories explore interactions that single method tests cannot reach.
+ *
+ * Detachment and Map/Set iterator identity have deeper contract owners in the
+ * companion files. Keeping those graphs separate prevents this broad language
+ * conformance suite from growing another copy of their models.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../src/collection/index'
@@ -16,25 +48,6 @@ import {
 } from './oracle-assertion-adapter'
 import type { Observation, Verdict } from './oracle-property'
 import type { FrozenRow, StoredRow } from './proxy-native-rows'
-/**
- * # Does a draft behave like the native value it represents?
- *
- * A mutation draft promises ordinary JavaScript object, array, Map, Set, Date,
- * RegExp, class, and Temporal behavior while recording the smallest correct
- * change set. Reads must not create changes. Writes and deletes must preserve
- * descriptors, keys, iteration, cycles, aliases, and revert-to-original rules.
- * The input object must remain unchanged.
- *
- * Fixed examples of individual language operations live in proxy.test.ts.
- * The array callback oracle is differential: it runs the same callback history on a plain native row and
- * on a draft, then compares callback results, visit order, reconstructed rows,
- * change records, peers, and the untouched baseline. Generated two-step
- * histories explore interactions that single method tests cannot reach.
- *
- * Detachment and Map/Set iterator identity have deeper contract owners in the
- * companion files. Keeping those graphs separate prevents this broad language
- * conformance suite from growing another copy of their models.
- */
 
 const accessPaths = [
   `element`,

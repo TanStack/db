@@ -22,7 +22,7 @@
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
-    "test:oracles": "vitest --run --coverage.enabled=false tests/persisted-options.test.ts"
+    "test:oracles": "vitest --run --coverage.enabled=false tests/persisted-options-oracle.test.ts"
   },
   "type": "module",
   "main": "dist/cjs/index.cjs",

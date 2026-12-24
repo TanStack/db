@@ -1,6 +1,20 @@
 /**
  * # When does SQLite use a persisted expression index?
  *
+ * This oracle owns the Node SQLite adapter's indexed reads: which rows a
+ * predicate read returns and whether SQLite uses the persisted expression
+ * index, checked on the SQL candidates, the public keys and the query plan.
+ * It owns `src/node-driver.ts`.
+ *
+ * ```ts
+ * await adapter.ensureIndex(collection, signature, { expressionSql })
+ * await adapter.loadSubset(collection, { where: eq(ref(path), target) }) // → the keys a full scan matches, through the matching named expression index
+ * await adapter.loadSubset(collection, { where })                        // → SQL candidates that keep every JavaScript Number/BigInt, range and text match
+ * await adapter.loadSubset(collection, { where, orderBy })               // → the promised order, for every generated matrix
+ * await adapter.applyCommittedTx(collection, tx)                         // → a signed-64-bit BigInt round-trips exactly
+ *                                                                        // → rejects with the documented range error, when a BigInt is outside SQLite's signed range
+ * ```
+ *
  * Contract and source: RFC #1659 invariant 8 requires persisted index DDL and
  * the indexed runtime predicate to have the same SQLite expression shape.
  * SQLite requires syntactically matching expressions before an expression

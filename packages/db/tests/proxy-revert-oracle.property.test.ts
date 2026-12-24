@@ -1,50 +1,18 @@
-import fc from 'fast-check'
-import { describe, expect } from 'vitest'
-import { createChangeProxy } from '../src/proxy'
-import { asProductionError } from './oracle-error-observation'
-import { differs, oracleProperty, pass } from './oracle-property'
-import {
-  FIELDS,
-  FIXED_SEED,
-  HOLE,
-  S,
-  Secret,
-  applicable,
-  canon,
-  classWriteArb,
-  encode,
-  expectedChanges,
-  historyArb,
-  nativeHistoryArb,
-  nestedRoundTripArb,
-  partialRevertArb,
-  prim,
-  primArb,
-  realize,
-  realizeRoot,
-  resolve,
-  signedZeroArb,
-  signedZeroHistory,
-  signedZeroPaths,
-  step,
-  typedKind,
-} from './proxy-revert-model-oracle'
-import type { Observation, Verdict } from './oracle-property'
-import type {
-  Field,
-  History,
-  MapValue,
-  NativeHistory,
-  NativeRow,
-  Op,
-  Primitive,
-  Root,
-  SignedZeroInput,
-  Spec,
-} from './proxy-revert-model-oracle'
-
 /**
  * # Which draft writes count as changes, and which count as reverts?
+ *
+ * This oracle owns the promise of which draft writes count as changes,
+ * checked after the last write of a history on what `getChanges()` reports
+ * and what the draft of `createChangeProxy(row)` reads. It owns
+ * `src/proxy.ts`.
+ *
+ * ```ts
+ * draft.title = 'b'; getChanges()                    // → { title: 'b' }, when title was 'a'
+ * draft.title = 'b'; draft.title = 'a'; getChanges() // → {} or { title: 'a' } (a revert; an equal value may repeat)
+ * draft.title = 'a'; getChanges()                    // → {}, when title was 'a'
+ * delete draft.title; getChanges()                   // → { title: undefined }
+ * draft.n = -0; getChanges()                         // → { n: -0 }, when n was 0
+ * ```
  *
  * A draft records the changes a callback makes to a row. A write that makes a
  * value structurally equal to its original again is a revert. `getChanges()`
@@ -115,6 +83,50 @@ import type {
  *   draft reads a class instance of the original row as a plain object; the
  *   detachment contract owns that boundary.
  */
+import fc from 'fast-check'
+import { describe, expect } from 'vitest'
+import { createChangeProxy } from '../src/proxy'
+import { asProductionError } from './oracle-error-observation'
+import { differs, oracleProperty, pass } from './oracle-property'
+import {
+  FIELDS,
+  FIXED_SEED,
+  HOLE,
+  S,
+  Secret,
+  applicable,
+  canon,
+  classWriteArb,
+  encode,
+  expectedChanges,
+  historyArb,
+  nativeHistoryArb,
+  nestedRoundTripArb,
+  partialRevertArb,
+  prim,
+  primArb,
+  realize,
+  realizeRoot,
+  resolve,
+  signedZeroArb,
+  signedZeroHistory,
+  signedZeroPaths,
+  step,
+  typedKind,
+} from './proxy-revert-model-oracle'
+import type { Observation, Verdict } from './oracle-property'
+import type {
+  Field,
+  History,
+  MapValue,
+  NativeHistory,
+  NativeRow,
+  Op,
+  Primitive,
+  Root,
+  SignedZeroInput,
+  Spec,
+} from './proxy-revert-model-oracle'
 
 // ---------------------------------------------------------------------------
 // Driver.

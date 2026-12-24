@@ -345,11 +345,11 @@ alter role authenticator set pgrst.db_aggregates_enabled = 'true';
 notify pgrst, 'reload config';
 ```
 
-The result follows TanStack DB's aggregate rules, not SQL's:
+The result follows TanStack DB's aggregate rules, which follow SQL's except here:
 
 - A query that matches no rows resolves to `[]`, or to `undefined` with `findOne`.
-- A `sum` over only `null` values is `0`.
-- An `avg` divides the sum by the number of matching rows, including rows where the value is `null`.
+- A `sum` or `avg` over only `null` values is `undefined`, where SQL gives `null`.
+- An `avg` is a JavaScript number: the sum divided by the number of values that are not `null`.
 
 ### Everything else
 

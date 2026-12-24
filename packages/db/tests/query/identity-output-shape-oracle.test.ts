@@ -1,3 +1,44 @@
+/**
+ * This oracle owns the promise that query identity follows compiled output,
+ * checked on the output bags that compiled queries and live-query Collections
+ * publish. It owns `getQueryIdentity`, `getLoadSubsetDemandKey`,
+ * `queriesMatchForCaching`, `getEqualityValueIdentity`, `compileQuery`,
+ * `compileExpression`, `processSelect`, `createCollection` and
+ * `createLiveQueryCollection`.
+ *
+ * ```ts
+ * getQueryIdentity(a) === getQueryIdentity(b)          // → only when both compile to the same output bag, lexical keys and multiplicity included
+ * createLiveQueryCollection({ query: (q) => q.from(...).select(...) }) // → each selected field is own enumerable data; no inherited setter runs
+ * eq(left, right)                                      // → D2 keys, operand identity and the predicate agree with the declared equality of the values
+ * q.innerJoin({ right }, (r) => and(eq(...), eq(...))) // → every equality kept; a changed operand changes the output and the identity
+ * ```
+ *
+ * Query identity may erase syntax only when compiled output stays observable-
+ * equivalent.
+ *
+ * The model builds pairs of query IRs across explicit projection, nested query,
+ * implicit join/union, and empty grouping forms. Fresh D2 graphs materialize
+ * both queries over the same finite source rows. Equal identity is permitted
+ * only when complete output bags—including lexical keys and multiplicity—match;
+ * output-sensitive aliases remain part of identity.
+ *
+ * For an explicit join, an IR.Select field may hold a ConditionalSelect.
+ * Copying its public fields preserves its branches. Both the instance and
+ * the copy must publish the selected value after each graph run. Only the
+ * conditional node is copied. User records and literal values stay data.
+ * A separate live projection below checks inherited names on public rows.
+ *
+ * Result mutants remove peers, collapse identity, corrupt aliases or weights,
+ * and require the checker to fail. This calibrates the implication that matters:
+ * equal QueryIdentity implies equal compiled results, not merely equal hashes.
+ *
+ * Equality-value identity (D2 keyed state) and equality-operand identity
+ * (query IR) must partition supported values alike. The value-pair grammar
+ * declares expected equality independently, then checks both identity paths
+ * at key construction. Hand-written pairs and their public group rows are
+ * ordinary tests in identity-output-shape.test.ts. This law does not claim
+ * that SQL NULL matches a row.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { D2, MultiSet, output } from '@tanstack/db-ivm'
 import { Temporal } from 'temporal-polyfill'
@@ -37,34 +78,6 @@ import type { EqualityPair } from './identity-output-shape-support.js'
 import type { Observation, Verdict } from '../oracle-config.js'
 import type { CollectionImpl } from '../../src/collection/index.js'
 import type { QueryIR } from '../../src/query/ir.js'
-
-/**
- * Query identity may erase syntax only when compiled output stays observable-
- * equivalent.
- *
- * The model builds pairs of query IRs across explicit projection, nested query,
- * implicit join/union, and empty grouping forms. Fresh D2 graphs materialize
- * both queries over the same finite source rows. Equal identity is permitted
- * only when complete output bags—including lexical keys and multiplicity—match;
- * output-sensitive aliases remain part of identity.
- *
- * For an explicit join, an IR.Select field may hold a ConditionalSelect.
- * Copying its public fields preserves its branches. Both the instance and
- * the copy must publish the selected value after each graph run. Only the
- * conditional node is copied. User records and literal values stay data.
- * A separate live projection below checks inherited names on public rows.
- *
- * Result mutants remove peers, collapse identity, corrupt aliases or weights,
- * and require the checker to fail. This calibrates the implication that matters:
- * equal QueryIdentity implies equal compiled results, not merely equal hashes.
- *
- * Equality-value identity (D2 keyed state) and equality-operand identity
- * (query IR) must partition supported values alike. The value-pair grammar
- * declares expected equality independently, then checks both identity paths
- * at key construction. Hand-written pairs and their public group rows are
- * ordinary tests in identity-output-shape.test.ts. This law does not claim
- * that SQL NULL matches a row.
- */
 
 type User = { id: number; label: string }
 type Post = { id: number; userId: number; title: string }

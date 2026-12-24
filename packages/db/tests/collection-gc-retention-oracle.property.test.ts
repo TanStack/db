@@ -1,3 +1,35 @@
+/**
+ * This oracle owns a Collection's garbage-collection retention, checked on
+ * its status and rows at each elapsed-time step and host idle opportunity.
+ * It owns `src/collection/lifecycle.ts`; the shared module
+ * `collection-gc-retention-oracle.ts` states the law, the model and the check.
+ *
+ * ```ts
+ * createCollection({ gcTime: 1000, ... }) // → retires no earlier than 1000ms after every subscriber, preload and persisting transaction released it
+ *                                         // → retires only at a host idle opportunity, once eligible
+ * createCollection({ gcTime: 0, ... })    // → never retires automatically
+ * collection.preload()                    // → also held for a 50ms handoff after the preload settles
+ * collection.cleanup()                    // → retires despite every hold; 'cleaned-up' only after adapter cleanup settles
+ * ```
+ *
+ * The shared companion owns the boundary law/model/checker. This constructive
+ * grammar varies the release cause, startup age, configured delay, sibling
+ * holds and idle budget. Pending rollback is distinct from handler failure.
+ * Every generated case ends by draining eligible idle work and explicit cleanup.
+ * It rejects settling a pending transaction or unsubscribing a missing owner;
+ * arbitrary suffix commands are interpreted only when legal in the model.
+ *
+ * Removing idle renewal loses obsolete callback authority; fixing only success
+ * loses failure/rollback. Removing small gcTime loses startup/last-unsubscribe
+ * distinctions; removing startup age admits an always-50ms settlement patch.
+ * Removing pending or preload loses the different kinds of non-handler release.
+ * Warm preloads can renew queued idle work before or during persisting holds;
+ * failed preloads can be the first or last release. Siblings settle in either
+ * order with independent outcomes. Held adapter cleanup crosses transaction
+ * settlement and elapsed eligibility without publishing retirement early.
+ * Removing any of these crossings loses a legal timing, rather than merely a
+ * new payload. Cleanup restart and pending-row restoration are not generated.
+ */
 import fc from 'fast-check'
 import { expect, vi } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -47,25 +79,6 @@ vi.mock('../src/utils/browser-polyfills', async (importOriginal) => {
   }
 })
 
-/**
- * The shared companion owns the boundary law/model/checker. This constructive
- * grammar varies the release cause, startup age, configured delay, sibling
- * holds and idle budget. Pending rollback is distinct from handler failure.
- * Every generated case ends by draining eligible idle work and explicit cleanup.
- * It rejects settling a pending transaction or unsubscribing a missing owner;
- * arbitrary suffix commands are interpreted only when legal in the model.
- *
- * Removing idle renewal loses obsolete callback authority; fixing only success
- * loses failure/rollback. Removing small gcTime loses startup/last-unsubscribe
- * distinctions; removing startup age admits an always-50ms settlement patch.
- * Removing pending or preload loses the different kinds of non-handler release.
- * Warm preloads can renew queued idle work before or during persisting holds;
- * failed preloads can be the first or last release. Siblings settle in either
- * order with independent outcomes. Held adapter cleanup crosses transaction
- * settlement and elapsed eligibility without publishing retirement early.
- * Removing any of these crossings loses a legal timing, rather than merely a
- * new payload. Cleanup restart and pending-row restoration are not generated.
- */
 type BoundaryHistory = {
   gcTime: number
   ready: boolean

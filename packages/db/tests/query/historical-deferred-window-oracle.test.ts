@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the settlement of a window move that a source replay
+ * defers, checked on the ordered live-query Collection's public rows once the
+ * move settles. It owns the live-query Collection config builder, its
+ * Collection subscriber and ordered source loader, and the subscription and
+ * ordered snapshots of `src/collection/`.
+ *
+ * ```ts
+ * live.utils.setWindow({ offset: 1, limit: 3 }) // → while a truncate replay is pending: a promise that settles after the replay and the window's source loads apply
+ * await move; live.toArray                       // → the requested window of the full sort, ascending or descending
+ * ```
+ *
  * A current move deferred by root replay completes after that replay and the
  * source work its requested window needs. This receiving property composes five
  * commands already owned by checkOrderedReplay. It uses that owner's native

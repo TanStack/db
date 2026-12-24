@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the ordered result of an indexed `orderBy` query over
+ * values of mixed kinds, checked on the ordered IDs that its live query and
+ * the source's ordered snapshot return. It owns `createCollection`,
+ * `createLiveQueryCollection`, `BasicIndex` and `BTreeIndex`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.value, direction).limit(2))
+ *                      // → the same ordered IDs as the same query over an unindexed copy of the source
+ *                      // → the same again after an update, insert or delete changes a value's kind
+ * source.currentStateAsChanges({ orderBy, limit: 2 }) // → the same ordered IDs as the full scan
+ * ```
+ *
  * An index is a physical route for an `orderBy` query. It cannot choose a
  * different public prefix from a full-source scan of the same query, either
  * on the first read or after a source value changes kind. This follows the

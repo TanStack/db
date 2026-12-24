@@ -1,3 +1,27 @@
+/**
+ * This oracle owns `groupBy`'s grouping of Temporal values as keys, checked on
+ * the group counts its output holds after `graph.run()`. It owns
+ * `src/operators/groupBy.ts#groupBy`.
+ *
+ * ```ts
+ * groupBy(({ date }) => ({ date }), { count: groupByOperators.count() }) // → a different Temporal kind or representation forms its own group
+ *                                                                         // → fresh values with the same kind and representation share one group
+ * ```
+ *
+ * Temporal values are valid db-ivm group keys. The established hash key domain
+ * distinguishes Temporal kind and string representation. Distinct keys form
+ * distinct groups; fresh keys with the same kind and representation coalesce.
+ * The public groupBy key is a record, so each Temporal value is nested in it.
+ *
+ * The model below counts fixture-defined identity classes. The bounded
+ * grammar crosses all Temporal kinds recognized by structural hashing with a
+ * different value and a matching fresh value. One initial batch reaches the
+ * public groupBy operator; its output is checked after graph.run(). This owner
+ * keeps alternate string representations in separate groups. Values with
+ * altered Temporal prototypes or methods and separately loaded polyfill copies
+ * are outside this contract. Symbols, cycles, and mutable RegExp state are also
+ * out of scope.
+ */
 import { Temporal } from 'temporal-polyfill'
 import { describe, expect } from 'vitest'
 import {
@@ -15,21 +39,6 @@ import {
   recordedAssertionJudgment,
 } from '../../db/tests/oracle-assertion-adapter.js'
 
-/**
- * Temporal values are valid db-ivm group keys. The established hash key domain
- * distinguishes Temporal kind and string representation. Distinct keys form
- * distinct groups; fresh keys with the same kind and representation coalesce.
- * The public groupBy key is a record, so each Temporal value is nested in it.
- *
- * The model below counts fixture-defined identity classes. The bounded
- * grammar crosses all Temporal kinds recognized by structural hashing with a
- * different value and a matching fresh value. One initial batch reaches the
- * public groupBy operator; its output is checked after graph.run(). This owner
- * keeps alternate string representations in separate groups. Values with
- * altered Temporal prototypes or methods and separately loaded polyfill copies
- * are outside this contract. Symbols, cycles, and mutable RegExp state are also
- * out of scope.
- */
 const temporalCases = [
   {
     name: 'Duration',

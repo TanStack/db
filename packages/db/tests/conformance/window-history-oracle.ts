@@ -1,4 +1,17 @@
 /**
+ * This oracle owns how an adapter-owned ordered list query moves its window
+ * when its outer limit or offset changes, checked at each framework driver's
+ * settled cut. It owns the hook that each framework's conformance suite passes
+ * to `registerWindowHistoryOracle` as `owns`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row }).orderBy(({ row }) => row.rank).offset(2).limit(2)) // → the rows of a full sort, filter and slice of the source
+ *                                                                                        // → the same live-query Collection, when only the outer offset or limit changed
+ *                                                                                        // → a new live-query Collection, when the plan changed
+ *                                                                                        // → its last settled page while a move is pending; only the latest requested window publishes
+ * source.insert(row)                                                                     // → the current page stays live
+ * ```
+ *
  * An outer limit/offset change moves the existing window. It does not replace
  * the live-query Collection or recompile its upstream plan (maintainer decision,
  * 2026-10-30, issue #2291). This extends the recompilation law in contract.ts.

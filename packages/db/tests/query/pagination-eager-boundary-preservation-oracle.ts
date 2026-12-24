@@ -1,13 +1,21 @@
 /**
+ * This oracle owns an ordered live query's window after a retirement callback
+ * delivers a source deletion, checked on its public rows at every publication.
+ * It owns the code its caller lists: `src/query/live/ordered-source-loader.ts`
+ * and `readOrderedSnapshot` in `src/collection/subscription.ts` and
+ * `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * await live.preload()      // → the eligible rows in complete source order
+ * invalidateLoadedSubsets() // → the current window after repair and retirement, with any previously unseen replacement row
+ *                           // → the prior complete window stays public until that replacement row applies
+ * ```
+ *
  * A retirement callback may deliver a real source deletion. The current source
  * prefix, including its complete leading tie, must then be revalidated before
  * an unseen replacement can be skipped by strict continuation. This is the
  * primary pagination owner's window law at a native Collection receiving path.
  *
- * ```ts
- * await live.preload() // -> the eligible rows in complete source order
- * invalidateLoadedSubsets() // -> the current window after repair and retirement
- * ```
  * Lower source keys fail the LEFT-join filter but share the visible rows'
  * leading value. Their secondary values sort later. After a repaired prefix
  * and tie settle, releasing an older acquisition makes the provider replace a

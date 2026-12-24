@@ -170,9 +170,11 @@ TANSTACK_DB_ORACLE_RUNS_MULTIPLIER=100 TANSTACK_DB_ORACLE_SEED=863 \
   tests/cursor-pagination.boundary-oracle.test.ts \
   tests/cursor-pagination-oracle.integration.test.ts \
   tests/cursor-pagination.no-peek.test.ts \
-  tests/cursor-pagination-oracle.no-peek.integration.test.ts \
   --typecheck.enabled=false --maxWorkers=1 --testTimeout=60000
 ```
+
+The no-peek bridge oracle runs from `packages/db`, which owns the window
+controller it judges: `tests/live-query-window-no-peek-oracle.integration.test.ts`.
 
 Full-package command: `../../node_modules/.bin/vitest run --typecheck.enabled=false --maxWorkers=2`.
 Types are checked separately with `tsc --noEmit -p packages/query-db-collection/tsconfig.json`

@@ -1,3 +1,49 @@
+/**
+ * # Does replay replace a source atomically under hostile timing?
+ *
+ * This oracle owns replay publication for a Collection subscription under
+ * hostile timing, checked on every intermediate `subscribeChanges` batch and on
+ * the public rows, error, and readiness. It owns
+ * `src/collection/subscription.ts` and `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * begin(); truncate(); write(row); commit() // → the public snapshot changes once, to the newest complete replay's rows
+ *                                           // → the last complete snapshot stays, when the replay fails or completes only in part
+ *                                           // → an older, failed, aborted or released attempt publishes nothing when it settles
+ * subscription.requestSnapshot({ where })   // → its keys are skipped by the next ordered local snapshot, when it runs during a pending replay
+ * collection.cleanup()                      // → retires the sync run; its obsolete replay work cannot publish
+ * ```
+ *
+ * Replay rebuilds a subscription while old acquisitions, source writes,
+ * optimistic state, callbacks, and cleanup may still be in flight. The public
+ * snapshot must change only when the newest complete replay earns authority.
+ * Older, failed, aborted, or released work may settle and release resources,
+ * but it must not leak rows or overwrite a newer snapshot. A newer replay
+ * aborts the older attempts' loads, and an abort ends a load (maintainer
+ * decision): the newest replay does not wait for them. An `unloadSubset`
+ * that throws is an adapter bug: the subscription reports it uncaught once,
+ * and it is not a replay failure, so the replay continues as if the release
+ * had succeeded.
+ * A direct snapshot can select source rows while replay keeps publication
+ * private. A later ordered local snapshot must continue after those selected
+ * rows, including during subscriber callback reentry.
+ *
+ * Small scenario records describe source rows, logical demands, replay
+ * attempts, settlement order, release points, and later source actions; their
+ * grammar lives in collection-subscription-replay-grammar-oracle.ts. Plain
+ * Map-based reducers compute the expected snapshot and event batches. The
+ * production driver uses real Collection subscriptions, indexes, transactions,
+ * and callback reentry. It compares every intermediate publication, not only
+ * the final rows.
+ *
+ * `collection-subscription-lifecycle-publication-oracle.property.test.ts`
+ * owns the general public-row and exact-batch law. This file applies it to
+ * replay-specific schedules, including same-key source changes after a failed
+ * replay. The Collection `subscribeChanges` contract supplies the public
+ * observation. General owner/attempt status is modeled in the lifecycle
+ * grammar, and optimistic transaction semantics in the optimistic-history
+ * oracle.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect, it } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
@@ -46,40 +92,6 @@ import type {
   LoadSubsetOptions,
 } from '../src/types.js'
 import type { Scheduler } from 'fast-check'
-
-/**
- * # Does replay replace a source atomically under hostile timing?
- *
- * Replay rebuilds a subscription while old acquisitions, source writes,
- * optimistic state, callbacks, and cleanup may still be in flight. The public
- * snapshot must change only when the newest complete replay earns authority.
- * Older, failed, aborted, or released work may settle and release resources,
- * but it must not leak rows or overwrite a newer snapshot. A newer replay
- * aborts the older attempts' loads, and an abort ends a load (maintainer
- * decision): the newest replay does not wait for them. An `unloadSubset`
- * that throws is an adapter bug: the subscription reports it uncaught once,
- * and it is not a replay failure, so the replay continues as if the release
- * had succeeded.
- * A direct snapshot can select source rows while replay keeps publication
- * private. A later ordered local snapshot must continue after those selected
- * rows, including during subscriber callback reentry.
- *
- * Small scenario records describe source rows, logical demands, replay
- * attempts, settlement order, release points, and later source actions; their
- * grammar lives in collection-subscription-replay-grammar-oracle.ts. Plain
- * Map-based reducers compute the expected snapshot and event batches. The
- * production driver uses real Collection subscriptions, indexes, transactions,
- * and callback reentry. It compares every intermediate publication, not only
- * the final rows.
- *
- * `collection-subscription-lifecycle-publication-oracle.property.test.ts`
- * owns the general public-row and exact-batch law. This file applies it to
- * replay-specific schedules, including same-key source changes after a failed
- * replay. The Collection `subscribeChanges` contract supplies the public
- * observation. General owner/attempt status is modeled in the lifecycle
- * grammar, and optimistic transaction semantics in the optimistic-history
- * oracle.
- */
 
 type SourceWriteOrigin =
   | { type: `initial`; demandId: ReplayDemandId }

@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the check that callers of one reusable DbClient live-query
+ * result declare the same local `getKey` and `schema`, at every public
+ * admission path, checked on the call's throw or rejection, dehydration, the
+ * observer's rows, and the source's subscribers. It owns
+ * `prepareLiveQueryValue` and `resolveLiveQueryValue`.
+ *
+ * ```ts
+ * client.preloadLiveQuery({ query, getKey: otherKey })     // → throws naming getKey or schema, when a caller of the same query and queryKey declared another reference
+ * observer.preload()                                       // → rejects for that conflict, before a held source delivers
+ * observer.subscribe(listener)                             // → throws for that conflict, and the source gains no subscriber
+ * observer.getServerSnapshot()                             // → throws for that conflict
+ * client.preloadLiveQuery({ query, getKey, queryKey: k2 }) // → accepted: a distinct queryKey permits other declarations
+ * ```
+ *
  * Reusable local declarations must be checked at every public admission path,
  * before a result is returned and before a rejected caller retains resources.
  * The shared declaration model judges two attempts, then a compatible original

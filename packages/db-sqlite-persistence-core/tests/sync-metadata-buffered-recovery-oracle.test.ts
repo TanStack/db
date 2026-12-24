@@ -1,5 +1,18 @@
 // @vitest-environment node
 /**
+ * This oracle owns a partial source update buffered behind a failed SQLite
+ * subset read, checked on its applied receipt, the row and metadata that
+ * subscribers see, and durable storage. It owns `PersistedCollectionRuntime`'s
+ * `seedBaselineMetadata` and `applyBufferedTransactionsWithBaselineUnsafe`, and
+ * `applyTransactionToCollection`, in `src/persisted.ts`.
+ *
+ * ```ts
+ * write({ type: 'update', value: partial }); commit(signal) // → the receipt stays pending and no row publishes while the read holds the update
+ * the same update, after the failed read recovers           // → the first subscriber callback sees the row with its latest durable metadata
+ * controller.abort() before handoff                         // → publishes nothing; the peer's committed metadata edit stays durable
+ * a cancelled source write, then a later seed               // → the later seed still replaces the stored seed
+ * ```
+ *
  * D4, D9, D18 and D21 govern a partial source update buffered behind a failed
  * subset read. The applied receipt stays pending while the read holds the
  * update. Its first subscriber callback sees the recovered row with the

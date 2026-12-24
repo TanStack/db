@@ -1,3 +1,40 @@
+/**
+ * This module states the executor-environment oracle: which storage and
+ * coordination `startOfflineExecutor(config)` selects, what it reports, and
+ * how initialization settles, checked on the executor's public fields,
+ * callbacks and `waitForInit()`. Its receiving file,
+ * `executor-environment-oracle.property.test.ts`, registers it and names the
+ * owned code, `src/OfflineExecutor.ts`.
+ *
+ * ```ts
+ * startOfflineExecutor({ storage })    // → uses the supplied storage; otherwise available IndexedDB, then localStorage
+ *                                      // → mode 'online-only' and a storage-failure diagnostic, when no store is available
+ *                                      // → supplied coordination; otherwise Web Locks, then BroadcastChannel, then the single-tab leader
+ * executor.isOfflineEnabled            // → true only with a store and live leadership, and false after dispose()
+ * executor.waitForInit()               // → fulfills, or rejects on a probe, leadership or replay failure; settles across dispose()
+ * ```
+ *
+ * An executor uses supplied storage, or prefers available IndexedDB over
+ * localStorage. Without either store it initializes in online-only mode and
+ * reports storage failure. With storage, supplied coordination wins; otherwise
+ * Web Locks precedes BroadcastChannel, then the single-tab leader fallback.
+ * Storage availability and leadership are distinct: only a live leader enables
+ * offline admission. Disposal during initialization closes that admission and
+ * still lets waitForInit settle after its held dependency answers.
+ *
+ * Authority: the offline-transactions guide, "Storage and leadership"
+ * and "React Native and Expo"; README storage/coordination configuration;
+ * public StorageDiagnostic, OfflineConfig and waitForInit contracts. Existing
+ * storage-failure contract tests establish diagnostic codes. The leadership
+ * startup owner establishes preservation of an Error rejection by identity.
+ * Required diagnostic fields exist even while initialization is pending; their
+ * provisional values and all diagnostic wording remain implementation freedom.
+ *
+ * Controlled probe answers and controlled election collaborators supply the
+ * environment premises. The real factory selects adapters and initializes the
+ * real outbox/executor. Public adapter reads identify which store it selected.
+ * This does not establish native browser durability or native election timing.
+ */
 import fc from 'fast-check'
 import { vi } from 'vitest'
 import { startOfflineExecutor } from '../src/OfflineExecutor'
@@ -20,29 +57,6 @@ import type {
   StorageDiagnostic,
   StorageDiagnosticCode,
 } from '../src/types'
-
-/**
- * An executor uses supplied storage, or prefers available IndexedDB over
- * localStorage. Without either store it initializes in online-only mode and
- * reports storage failure. With storage, supplied coordination wins; otherwise
- * Web Locks precedes BroadcastChannel, then the single-tab leader fallback.
- * Storage availability and leadership are distinct: only a live leader enables
- * offline admission. Disposal during initialization closes that admission and
- * still lets waitForInit settle after its held dependency answers.
- *
- * Authority: the offline-transactions guide, "Storage and leadership"
- * and "React Native and Expo"; README storage/coordination configuration;
- * public StorageDiagnostic, OfflineConfig and waitForInit contracts. Existing
- * storage-failure contract tests establish diagnostic codes. The leadership
- * startup owner establishes preservation of an Error rejection by identity.
- * Required diagnostic fields exist even while initialization is pending; their
- * provisional values and all diagnostic wording remain implementation freedom.
- *
- * Controlled probe answers and controlled election collaborators supply the
- * environment premises. The real factory selects adapters and initializes the
- * real outbox/executor. Public adapter reads identify which store it selected.
- * This does not establish native browser durability or native election timing.
- */
 
 type FailureKind = `none` | `security` | `quota` | `other`
 type Backend = `custom` | `indexeddb` | `localstorage` | `none`

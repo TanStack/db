@@ -1,17 +1,16 @@
-import { describe, expect } from 'vitest'
-import { createCollection } from '../../src/collection/index.js'
-import { createDeferred } from '../../src/deferred.js'
-import { createTransaction } from '../../src/transactions.js'
-import { LoadSubsetOperationAbortedError } from '../../src/errors.js'
-import { oracleProperty } from '../oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
-
 /**
  * # When can an abort cancel a load?
+ *
+ * This oracle owns what an aborted on-demand load leaves in its source
+ * Collection while another transaction delays publication, checked on the
+ * load's settlement, the change events and the Collection's rows. It owns
+ * `createCollection` and `createTransaction`.
+ *
+ * ```ts
+ * loadSubset({ signal })  // → rejects with AbortError, whenever the signal aborts
+ *                         // → the row is discarded, when the abort comes before commit() accepts the batch
+ *                         // → the row stays and publishes once, when the abort comes after acceptance
+ * ```
  *
  * The applied-receipt contract in
  * `packages/db/src/query/live/ARCHITECTURE.md` owns this boundary. An
@@ -35,6 +34,17 @@ import {
  * parked optimistic transaction, and three abort phases. It checks the direct
  * source Collection boundary, not a live-query graph or other schedules.
  */
+import { describe, expect } from 'vitest'
+import { createCollection } from '../../src/collection/index.js'
+import { createDeferred } from '../../src/deferred.js'
+import { createTransaction } from '../../src/transactions.js'
+import { LoadSubsetOperationAbortedError } from '../../src/errors.js'
+import { oracleProperty } from '../oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter.js'
 
 type Row = { id: string; group: string }
 

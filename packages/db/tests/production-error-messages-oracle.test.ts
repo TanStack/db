@@ -1,6 +1,20 @@
 /**
  * # What does an error say in development and in production?
  *
+ * This oracle owns the message of every error TanStack DB throws or logs, in
+ * development and in production builds, checked on `error.message`, the error's
+ * class and fields, the console text, and the generated errors page. It owns
+ * `src/errors.ts`, `src/error-message.ts`, the Effect `reportError`, and
+ * `CollectionConfigBuilder.setWindow` and `recordSubsetError`.
+ *
+ * ```ts
+ * new DuplicateKeyError(`a`).message
+ *   // → its full text frozen in fixtures/error-messages.json, in development
+ *   // → `TanStack DB error 16 (key="a"): https://tanstack.com/db/latest/docs/errors#error-16`, in production
+ * new DuplicateKeyError(`a`) instanceof DuplicateKeyError // → true, with the same name and fields in both modes
+ * new SchemaValidationError(type, issues).message          // → its development text, in both modes
+ * ```
+ *
  * TanStack DB ships full error messages to development builds and short code
  * lines to production builds. A maintainer decision on 2026-10-07 fixes the
  * production form and the switch:

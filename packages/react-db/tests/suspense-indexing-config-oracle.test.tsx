@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the output indexing settings that each
+ * `useLiveSuspenseQuery` binding receives, checked at admission and after
+ * React Suspense commits its rows. It owns
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery` and
+ * `src/DbProvider.tsx#DbProvider`.
+ *
+ * ```ts
+ * useLiveSuspenseQuery({ query, autoIndex, defaultIndexType })  // → an output Collection with this binding's declared settings, when a peer reads the same query
+ *                                                               // → an independent output Collection, when the peer declares equal settings
+ *                                                               // → the same settings through ordinary renders, until query identity changes
+ * ```
+ *
  * Each initially mounted Suspense binding receives its declared output indexing
  * settings, even when a peer already reads the same source and query. The
  * shared handoff owner's explicit-output law applies to each binding; cache

@@ -140,9 +140,12 @@ export type ImmediateMaterializationReceiver = (
 export function immediateEagerMaterializationOptions(
   receive: ImmediateMaterializationReceiver,
   receiver: string,
-): OraclePropertyOptions<
-  ImmediateMaterializationHistory,
-  ImmediateMaterializationExpected
+): Omit<
+  OraclePropertyOptions<
+    ImmediateMaterializationHistory,
+    ImmediateMaterializationExpected
+  >,
+  `owns`
 > {
   const obligations = new WeakMap<
     ImmediateMaterializationHistory,

@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This receiver owns TrailBase's mutation-confirmation promise in real
+ * Chromium, checked on the public cuts the page returns. It owns
+ * `../trailbase-db-collection/src/trailbase.ts#trailBaseCollectionOptions`.
+ *
+ * ```ts
+ * collection.insert(row).isPersisted.promise // → fulfills only after the backend response and a new source event arrive
+ *                                            // → rejects promptly, when HTTP is available and its source has stopped
+ * collection.cleanup()                       // → accepted proof survives; a retired request adopts no replacement run's event
+ * ```
+ *
+ * `registerMutationEventConformance` in
+ * `trailbase-db-collection/tests/mutation-events-sdk-oracle-suite.ts` states
+ * the full law, authority and limits.
+ *
  * Real Chromium receives the identical two-obligation histories, model and
  * public-cut comparison as Node. The page imports only the production driver;
  * expected observations stay in the shared registrar. Native host errors join

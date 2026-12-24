@@ -1,4 +1,17 @@
 /**
+ * This oracle owns the initial ordered window of a Date-ordered live query
+ * over an indexed on-demand source, checked on the window that a successful
+ * preload exposes and on the requests the source adapter receives. It owns
+ * `src/query/live/ordered-source-loader.ts`, which
+ * `ordered-work-oracle.property.test.ts` passes as `owns` when it registers
+ * these histories.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.data.rank, direction).limit(width))
+ * live.preload()      // → resolves with the model's complete window, for a stored Date or a nested getter that returns a fresh Date
+ * loadSubset(request) // → never receives the same exact demand twice while the initial window settles
+ * ```
+ *
  * A fixed source must settle its initial ordered window without asking twice
  * for the same semantic demand. This extends the ordered-work owner's existing
  * distinct-request judgment to native indexed Collection loading with Dates.
