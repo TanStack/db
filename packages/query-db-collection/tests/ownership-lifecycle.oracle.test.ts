@@ -792,11 +792,81 @@ function directOrderModel(h: DirectOrderHistory): Array<Observation> {
             : undefined,
       },
     },
+    // The peer keeps its own fetched row until a Query fetch replaces it. The
+    // writer's direct write does not patch a Query that another Collection owns
+    // (docs/collections/query-collection.md, Accepted on-demand direct write).
+    // A refetch, from the peer's final refetch or the acquisition's
+    // revalidation, replaces the Query result the peer projects.
+    {
+      checkpoint: 'peer-acquired',
+      value: { x: h.finalRefetch || revalidated ? 'Server 2' : 'Server 1' },
+    },
     {
       checkpoint: 'released',
       value: remoteMayReplace ? undefined : directX.value,
     },
   ]
+}
+
+/** The docs settle that an on-demand Collection that has not acquired its scope
+ * "may instead revalidate on acquisition" after another Collection's cache
+ * edit. A revalidating acquisition may make one refetch, or none. Without the
+ * refetch the unverified edit is still not applied, so the accepted direct rows
+ * stand. This accepts either outcome for a revalidating history, normalizing
+ * each checkpoint's permitted value to the model's own; any other value, and two
+ * or more refetches, still differ. */
+function permitRevalidation(
+  trace: ReadonlyArray<Observation>,
+  expected: ReadonlyArray<Observation>,
+): Array<Observation> {
+  const at = (checkpoint: string) =>
+    expected.find((entry) => entry.checkpoint === checkpoint)
+  const work = at(`acquisition-work`)?.value as
+    { before: number; after: number } | undefined
+  const pending = at(`pending`)?.value as
+    { x: string | undefined; y: string | undefined } | undefined
+  if (
+    work === undefined ||
+    pending === undefined ||
+    work.after !== work.before + 1
+  )
+    return [...trace]
+  const direct = pending.x
+  return trace.map((entry) => {
+    const want = at(entry.checkpoint)
+    if (want === undefined) return entry
+    const got = entry.value as Record<string, unknown>
+    if (entry.checkpoint === `acquisition-work`) {
+      const extra =
+        (got as { after: number; before: number }).after -
+        (got as { after: number; before: number }).before
+      return extra === 0 || extra === 1
+        ? { ...entry, value: want.value }
+        : entry
+    }
+    if (entry.checkpoint === `acquired`) {
+      const value = got as { x: unknown; y: unknown }
+      const wanted = want.value as { x: unknown; y: unknown }
+      const okX = value.x === wanted.x || value.x === direct
+      const okY = value.y === wanted.y || value.y === pending.y
+      return okX && okY ? { ...entry, value: want.value } : entry
+    }
+    if (entry.checkpoint === `released`) {
+      const released = entry.value as string | undefined
+      return released === want.value || released === direct
+        ? { ...entry, value: want.value }
+        : entry
+    }
+    if (entry.checkpoint === `peer-acquired`) {
+      // Without the refetch the peer keeps its fetched row.
+      const value = got as { x: unknown }
+      return value.x === `Server 1` ||
+        value.x === (want.value as { x: unknown }).x
+        ? { ...entry, value: want.value }
+        : entry
+    }
+    return entry
+  })
 }
 
 /** A complete finite overlap grammar retains the original seven histories.
@@ -1085,6 +1155,9 @@ async function runDirectWriteOrderHistory(
     after: queryFn.mock.calls.length,
   })
   observe('acquired', { x: a.get('x')?.name, y: a.get('y')?.name })
+  // The peer already acquired this Query, so it projects the Query's cache
+  // rows, including a cache patch the writer made.
+  observe('peer-acquired', { x: b.get('x')?.name })
   a._sync.unloadSubset({})
   observe('released', a.get('x')?.name)
 }
@@ -2702,7 +2775,7 @@ oracleProperty({
     authority:
       'docs/collections/query-collection.md#direct-writes-and-query-sync',
     limits:
-      'Two on-demand Collections share one exact Query; one extra same/other key write, optional cache edit and final refetch.',
+      'Two on-demand Collections share one exact Query; one extra same/other key write, optional cache edit and final refetch. After a cache edit, the acquisition may revalidate or not (docs/collections/query-collection.md: "may instead revalidate on acquisition"); the check accepts one or no refetch there and still rejects two or more.',
   },
   owns: [`src/query.ts#queryCollectionOptions`],
   histories: directOrderHistories,
@@ -2715,8 +2788,29 @@ oracleProperty({
     }
   },
   check: (_h, trace, expected) =>
-    checkCuts(trace, expected, 'direct fetch order'),
+    checkCuts(
+      permitRevalidation(trace, expected),
+      expected,
+      'direct fetch order',
+    ),
   calibrations: [
+    {
+      name: `rejects two refetches after a cache edit`,
+      history: { enumerated: 2 },
+      law: 'direct fetch order',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `acquisition-work`
+            ? {
+                ...entry,
+                value: {
+                  before: (entry.value as { before: number }).before,
+                  after: (entry.value as { before: number }).before + 2,
+                },
+              }
+            : entry,
+        ),
+    },
     {
       name: `rejects a cache edit that reaches rows before the revalidation lands`,
       // The first revalidating history: write-first, no later write, cache edit.
@@ -2746,26 +2840,36 @@ const foreignPatchHistories: Array<ForeignPatchHistory> = [
   { peerKey: 'new' },
 ]
 function foreignPatchModel(h: ForeignPatchHistory): Array<Observation> {
+  // An existing-key peer write patches a row the acquisition must refetch, so
+  // its acquisition has a real pending state: the peer's patch is not visible.
+  // A new-key peer write leaves the cached row unedited, and the acquisition
+  // may or may not refetch: there is no pending state to observe, and `x` at
+  // `acquired` is an allowed set (see permitNewKeyAcquisition).
+  if (h.peerKey === 'new')
+    return [{ checkpoint: 'acquired', value: { x: 'Server 2', z: undefined } }]
   return [
-    // Until the acquisition's own server result lands, the peer's patch has
-    // no authority in this Collection.
-    {
-      checkpoint: 'pending',
-      value: {
-        x: h.peerKey === 'new' ? 'Server 1' : undefined,
-        z: undefined,
-      },
-    },
-    // An unedited cached result may or may not refetch for a new-key peer
-    // write; the adopted law states no choice, so only `z` is owed there.
-    {
-      checkpoint: 'acquired',
-      value:
-        h.peerKey === 'existing'
-          ? { x: 'Server 2', z: undefined }
-          : { z: undefined },
-    },
+    { checkpoint: 'pending', value: { x: undefined, z: undefined } },
+    { checkpoint: 'acquired', value: { x: 'Server 2', z: undefined } },
   ]
+}
+/** For a new-key peer write, the acquisition may keep the unedited cached row
+ * (`Server 1`) or refetch (`Server 2`). The docs state no choice, so both are
+ * accepted and `z` must stay absent. Other values still differ. */
+function permitNewKeyAcquisition(
+  trace: ReadonlyArray<Observation>,
+  expected: ReadonlyArray<Observation>,
+): Array<Observation> {
+  return trace.map((entry) => {
+    if (entry.checkpoint !== `acquired`) return entry
+    const value = entry.value as { x: unknown; z: unknown }
+    const allowed =
+      value.z === undefined &&
+      (value.x === `Server 1` || value.x === `Server 2`)
+    const want = expected.find((e) => e.checkpoint === `acquired`)
+    return allowed && want !== undefined
+      ? { ...entry, value: want.value }
+      : entry
+  })
 }
 async function runForeignPatchHistory(
   { peerKey }: ForeignPatchHistory,
@@ -2814,19 +2918,20 @@ async function runForeignPatchHistory(
   const callsBeforeAcquisition = queryFn.mock.calls.length
   holdNextRequest = true
   const acquisition = a._sync.loadSubset({})
-  await boundary(() => queryFn.mock.calls.length === callsBeforeAcquisition + 1)
-  for (let turn = 0; turn < 5; turn++)
-    await new Promise<void>((resolve) => setTimeout(resolve, 0))
-  observe('pending', { x: a.get('x')?.name, z: a.get('z')?.name })
+  // Only an existing-key write leaves a pending state to observe: the new-key
+  // acquisition may complete without a request.
+  if (peerKey === `existing`) {
+    await boundary(
+      () => queryFn.mock.calls.length === callsBeforeAcquisition + 1,
+    )
+    for (let turn = 0; turn < 5; turn++)
+      await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    observe('pending', { x: a.get('x')?.name, z: a.get('z')?.name })
+  }
   holdNextRequest = false
   revalidation.resolve([{ id: `x`, name: `Server 2` }])
   await acquisition
-  observe(
-    'acquired',
-    peerKey === `existing`
-      ? { x: a.get('x')?.name, z: a.get('z')?.name }
-      : { z: a.get('z')?.name },
-  )
+  observe('acquired', { x: a.get('x')?.name, z: a.get('z')?.name })
 }
 
 oracleProperty({
@@ -2837,7 +2942,7 @@ oracleProperty({
     authority:
       'docs/collections/query-collection.md#direct-writes-and-query-sync',
     limits:
-      'Two on-demand Collections share one exact Query; the peer writes one row, existing or new, before the acquisition, and the acquisition is observed while its server result is pending. For a new key only the peer row is owed after the acquisition: the law does not say whether an unedited cached result refetches. "Written" in this law means the own writes of the acquiring Collection: another Collection\'s local cache edit alone has no server-result authority for that scope (docs/collections/query-collection.md, Direct writes and Query sync), so a write by the peer leaves the server result standing here.',
+      'Two on-demand Collections share one exact Query; the peer writes one row, existing or new, before the acquisition. An existing-key acquisition is observed while its server result is pending. For a new key there is no pending state; the acquired row may be the unedited cached `Server 1` or a refetched `Server 2`, both accepted, and the peer row must stay absent. "Written" in this law means the own writes of the acquiring Collection: another Collection\'s local cache edit alone has no server-result authority for that scope (docs/collections/query-collection.md, Direct writes and Query sync), so a write by the peer leaves the server result standing here.',
   },
   owns: [`src/query.ts#queryCollectionOptions`],
   histories: foreignPatchHistories,
@@ -2849,9 +2954,24 @@ oracleProperty({
       await runCleanups()
     }
   },
-  check: (_h, trace, expected) =>
-    checkCuts(trace, expected, 'direct fetch order'),
+  check: (h, trace, expected) =>
+    checkCuts(
+      h.peerKey === `new` ? permitNewKeyAcquisition(trace, expected) : trace,
+      expected,
+      'direct fetch order',
+    ),
   calibrations: [
+    {
+      name: `rejects a new-key peer row that reaches the acquisition`,
+      history: { enumerated: 1 },
+      law: 'direct fetch order',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `acquired`
+            ? { ...entry, value: { x: `Server 2`, z: `Peer write` } }
+            : entry,
+        ),
+    },
     {
       name: `rejects a peer cache patch that reaches rows before the acquisition lands`,
       history: { enumerated: 0 },
@@ -2860,6 +2980,144 @@ oracleProperty({
         trace.map((entry) =>
           entry.checkpoint === `pending`
             ? { ...entry, value: { x: `Peer write`, z: undefined } }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/** The docs settle this: "A fresh persisted Collection instance cannot recover
+ * the order of a stored direct write and a retained Query cache row with the
+ * same key, whether the row has a subset owner or not. It refetches that Query
+ * when the subset is acquired, then applies the new server result. The earlier
+ * direct write still starts no request by itself." (docs/collections/
+ * query-collection.md, Direct Writes and Query Sync.) The history stores a
+ * direct write, leaves its Query retained in the cache, and starts a fresh
+ * instance over the same storage. */
+type FreshCollisionHistory = { directName: `Direct` | `Hand written` }
+const freshCollisionHistories: Array<FreshCollisionHistory> = [
+  { directName: `Direct` },
+  { directName: `Hand written` },
+]
+function freshCollisionModel(_h: FreshCollisionHistory): Array<Observation> {
+  return [
+    // The stored direct write starts no request: only the first instance's fetch.
+    { checkpoint: `before`, value: { calls: 1 } },
+    { checkpoint: `acquired`, value: { calls: 2, x: `Server 2` } },
+  ]
+}
+async function runFreshCollisionHistory(
+  { directName }: FreshCollisionHistory,
+  observe: RecordFact,
+): Promise<void> {
+  type Row = { id: string; category: string; name: string }
+  const id = `fresh-collision-${directName.replace(/ /g, `-`)}`
+  const queryClient = createQueryClient()
+  // Node SQLite persistence: its capability scans persisted rows, which the
+  // collision check needs. Both instances share one database.
+  const driver = new BetterSqlite3SQLiteDriver({ filename: `:memory:` })
+  cleanups.push(async () => {
+    driver.close()
+  })
+  const persistence = createNodeSQLitePersistence({
+    database: driver.getDatabase(),
+  })
+  let provider: Array<Row> = [{ id: `x`, category: `shared`, name: `Server 1` }]
+  const queryFn = vi.fn(() => Promise.resolve(structuredClone(provider)))
+  const instance = () => {
+    const queryOptions = queryCollectionOptions<Row>({
+      id,
+      queryClient,
+      // The subset's own Query, so a fresh instance finds the cached row.
+      queryKey: (opts) => [id, getLoadSubsetDemandKey(opts)],
+      queryFn,
+      getKey: (row) => row.id,
+      syncMode: `on-demand`,
+      startSync: true,
+      // Fresh, so only the collision can start the refetch.
+      staleTime: Number.POSITIVE_INFINITY,
+      retry: false,
+    })
+    return createCollection(
+      persistedCollectionOptions<
+        Row,
+        string | number,
+        never,
+        QueryCollectionUtils<Row, string | number, Row, unknown>
+      >({
+        ...queryOptions,
+        persistence: persistence.resolvePersistenceForCollection!({
+          collectionId: id,
+          mode: `sync-present`,
+        }),
+      }),
+    )
+  }
+  const first = instance()
+  cleanups.push(async () => {
+    await first.cleanup().catch(() => undefined)
+    queryClient.clear()
+  })
+  await first._sync.loadSubset({})
+  await first.utils.writeUpdate({
+    id: `x`,
+    category: `shared`,
+    name: directName,
+  })
+  // The first instance stops; the stored direct row remains in storage.
+  await first.cleanup()
+  // The retained Query row the fresh instance finds in the cache.
+  const cachedKey = [id, getLoadSubsetDemandKey({})]
+  if (queryClient.getQueryData(cachedKey) === undefined)
+    queryClient.setQueryData(cachedKey, [
+      { id: `x`, category: `shared`, name: `Server 1` },
+    ])
+  // The provider's next answer differs from the stored and cached rows.
+  provider = [{ id: `x`, category: `shared`, name: `Server 2` }]
+  const fresh = instance()
+  cleanups.push(async () => {
+    await fresh.cleanup().catch(() => undefined)
+  })
+  await fresh.stateWhenReady()
+  observe(`before`, { calls: queryFn.mock.calls.length })
+  await fresh._sync.loadSubset({})
+  observe(`acquired`, {
+    calls: queryFn.mock.calls.length,
+    x: fresh.get(`x`)?.name,
+  })
+}
+
+oracleProperty({
+  id: 'query-db.ownership.fresh-persisted-collision',
+  law: {
+    statement:
+      'A fresh persisted Collection refetches a Query whose retained row collides with a stored direct write when the subset is acquired, then applies the new server result; the earlier direct write starts no request by itself.',
+    authority:
+      'docs/collections/query-collection.md, Direct Writes and Query Sync: "A fresh persisted Collection instance cannot recover the order of a stored direct write and a retained Query cache row with the same key ... It refetches that Query when the subset is acquired, then applies the new server result."',
+    limits:
+      'One key, one stored direct write, one retained Query row, a fresh instance over the same storage and QueryClient, and one subset acquisition. Subset owners beyond the single retained row and multi-row collisions are not generated.',
+  },
+  owns: [`src/query.ts#queryCollectionOptions`, `src/query-sync.ts`],
+  histories: freshCollisionHistories,
+  model: freshCollisionModel,
+  driver: async (h, observe) => {
+    try {
+      await runFreshCollisionHistory(h, observe)
+    } finally {
+      await runCleanups()
+    }
+  },
+  check: (_h, trace, expected) =>
+    checkCuts(trace, expected, 'fresh persisted collision'),
+  calibrations: [
+    {
+      name: `rejects a fresh instance that keeps the colliding cached row`,
+      history: { enumerated: 0 },
+      law: 'fresh persisted collision',
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `acquired`
+            ? { ...entry, value: { calls: 1, x: `Server 1` } }
             : entry,
         ),
     },
