@@ -1109,7 +1109,10 @@ export class CollectionConfigBuilder<
 
       this.maybeRunGraphFn = () => this.scheduleGraphRun()
 
-      this.scheduleGraphRun()
+      // Run the initial graph synchronously so subscribers created inside an
+      // active transaction's mutate() callback observe the pre-write rows
+      // before the transaction's writes, matching createEffect().
+      this.maybeRunGraph()
     } catch (error) {
       try {
         teardown()
@@ -1626,6 +1629,7 @@ export class CollectionConfigBuilder<
     // A Collection read under several aliases changes this query's tree once
     // per change, so its relay is registered once.
     const relayed = new Set<object>()
+    const deferredSources: Array<string> = []
     const loaders = this.collectionSources.map((source) => {
       const { sourceId, alias, collection } = source
       const collectionId = collection.id
@@ -1687,6 +1691,7 @@ export class CollectionConfigBuilder<
       const subscription = collectionSubscriber.subscribe()
       this.subscriptions[sourceId] = subscription
       if (subscription.isDeferringAcquisition()) {
+        deferredSources.push(sourceId)
         // No subscriber or preload yet: source reads stay local, and the
         // deferred provider work starts when the first one arrives.
         syncState.unsubscribeCallbacks.add(
@@ -1730,6 +1735,21 @@ export class CollectionConfigBuilder<
     // Mark as subscribed so the graph can start running
     // (graph only runs when all collections are subscribed)
     syncState.subscribedToAllCollections = true
+
+    if (deferredSources.length > 0) {
+      const syncRunGeneration = this.syncRunGeneration
+      syncState.unsubscribeCallbacks.add(
+        this.liveQueryCollection!._onFirstSubscriberOrPreload(() => {
+          if (
+            syncRunGeneration === this.syncRunGeneration &&
+            this.currentSyncConfig &&
+            this.currentSyncState
+          ) {
+            this.maybeRunGraph()
+          }
+        }),
+      )
+    }
 
     // Note: We intentionally don't call updateLiveQueryStatus() here.
     // The graph hasn't run yet, so marking ready would be premature.

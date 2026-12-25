@@ -107,23 +107,12 @@ function historyRecord(
     }),
   })
 }
-// A reader that starts inside the first transaction starts over empty
-// source Collections. Over existing rows it owes the rows when it was
-// created, then one batch for the transaction, as outside a transaction. A
-// subscriber skips the first of those (#2547), and the model counts every
-// batch inside the first transaction toward it.
-export const historyArb: fc.Arbitrary<History> = fc.oneof(
-  {
-    weight: 5,
-    arbitrary: historyRecord(
-      fc.constantFrom(...constructions, `preload-in-publication` as const),
-      3,
-    ),
-  },
-  {
-    weight: 1,
-    arbitrary: historyRecord(fc.constant(`preload-in-transaction` as const), 0),
-  },
+// A reader that starts inside the first transaction owes the rows present
+// when it was created, then one batch for the transaction, matching an
+// Effect (#2547).
+export const historyArb: fc.Arbitrary<History> = historyRecord(
+  fc.constantFrom(...constructions, ...deferredStarts),
+  3,
 )
 
 // The state in which a reader that does not wait for its dependency publishes
@@ -146,6 +135,8 @@ export const deferredStartStates = {
   'preload-in-transaction': `a reader starts in a transaction while a live-query Collection it reads has a deferred sync start`,
   'preload-in-publication': `a reader starts in a change publication while a live-query Collection it reads has a deferred sync start`,
 } as const
+
+export const inTransactionSeededState = `a reader starts in a transaction over seeded source rows`
 
 type JoinedRow = {
   aId: number | null
@@ -449,6 +440,12 @@ export async function driver(
     // Reach is measured: the client deferred the sync start of `inner`.
     if (deferred.has(inner.collection as never))
       observe(`reach`, deferredStartStates[deferredStart!])
+    if (
+      deferredStart === `preload-in-transaction` &&
+      history.inner !== `client` &&
+      (seeded.A.size > 0 || seeded.B.size > 0)
+    )
+      observe(`reach`, inTransactionSeededState)
     subscribe(
       createLiveQueryCollection({ ...prepared, startSync: true } as never),
     )
@@ -514,22 +511,39 @@ export async function driver(
         present[write.source].add(write.key)
       }
     }
+    let observedStart = deferredStart !== `preload-in-transaction`
     for (const [index, writes] of history.transactions.entries()) {
       const opening =
         index === 0 && deferredStart === `preload-in-transaction`
           ? startDeferred
           : () => {}
+      const observeDeferredStart = () => {
+        if (index === 0 && deferredStart === `preload-in-transaction`) {
+          observe(`start`, {
+            collection: fromCollection.take(),
+            effect: fromEffect.take(),
+            rows: sortRows([...joined!.values()].map(joinedRow)),
+          })
+          observedStart = true
+        }
+      }
       try {
         if (splitOpening && index === 0) {
-          tx.mutate(opening)
+          tx.mutate(() => {
+            opening()
+            observeDeferredStart()
+          })
           for (const write of writes) tx.mutate(() => apply(write))
         } else
           tx.mutate(() => {
             opening()
+            observeDeferredStart()
             writes.forEach(apply)
           })
       } catch (error) {
-        observe(`transaction ${index}`, { thrown: String(error) })
+        observe(observedStart ? `transaction ${index}` : `start`, {
+          thrown: String(error),
+        })
         return
       }
       observe(`transaction ${index}`, {
@@ -572,15 +586,15 @@ type Reading =
 
 const thrownDifference = `a throw from the reader's start or the transaction`
 
-// When the readers have started, before the transactions, their rows equal
-// the join of the seed. How many batches carry those rows is not part of the
-// law. A reader that starts in the first transaction has no such checkpoint.
+// When the readers have started, before the transactions (or immediately after
+// creation inside the first transaction, before its writes), their rows equal
+// the join of the rows their sources held then. How many batches carry those
+// rows is not part of the law.
 function checkStart(
-  history: History,
+  _history: History,
   trace: ReadonlyArray<Observation>,
   start: Array<JoinedRow>,
 ): Verdict | undefined {
-  if (history.joined === `preload-in-transaction`) return undefined
   const law = atomicPublicationLaw
   const actual = trace.find((entry) => entry.checkpoint === `start`)?.value as
     Reading | undefined
