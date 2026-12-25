@@ -1,5 +1,12 @@
 # @tanstack/node-db-sqlite-persistence
 
+## 1.0.0-rc.1.11
+
+### Patch Changes
+
+- Updated dependencies [[`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043)]:
+  - @tanstack/db-sqlite-persistence-core@1.0.0-rc.1.11
+
 ## 1.0.0-rc.1.10
 
 ### Patch Changes

@@ -1,5 +1,15 @@
 # @tanstack/supabase-db-collection
 
+## 1.0.0-rc.1.4
+
+### Patch Changes
+
+- Make `min`, `max`, `sum`, and `avg` follow SQL. They skip `null` and `undefined`, and a group with no other value gives `undefined`. Before, a `null` counted as `0`: `min(null, 2)` was `0`, `avg(null, 2)` was `1`, and a `sum` of only `null` values was `0`. Over a field that can be `null` or `undefined`, or a left-joined field, their result types now include `undefined`: `sum(row.maybeAmount)` is `number | undefined`, and `min(row.label)` over `string | null` is `string | undefined`. `min` and `max` now compare values in the sorting order, with strings in UTF-16 code-unit order, and return one of the group's values when it holds one. Before, they compared with `<`: `max(true, 0.5, 'a')` was `1`, numeric text sorted as a number, and a result with `NaN` or text depended on the order in which rows arrived. Supabase's `experimental_queryOnce` gives the same `sum` and `avg` on its server path. ([#2571](https://github.com/TanStack/db/pull/2571))
+
+- Updated dependencies [[`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043), [`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043), [`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043), [`a422810`](https://github.com/TanStack/db/commit/a422810215c72d841ae3bca0eb7d289879597d6a), [`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043), [`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043), [`3d1dc8f`](https://github.com/TanStack/db/commit/3d1dc8f1999ce341d6c5d84d9e51d9bd4bb91b02), [`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043), [`8866937`](https://github.com/TanStack/db/commit/8866937b342390d4fb40c5fe29328a4d2933b043)]:
+  - @tanstack/db@1.0.0-rc.1.11
+  - @tanstack/query-db-collection@1.5.6
+
 ## 1.0.0-rc.1.3
 
 ### Patch Changes
