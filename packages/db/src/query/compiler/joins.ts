@@ -410,7 +410,7 @@ export function processJoins(
           {
             key: unknown
             weight: number
-            demandKey: unknown
+            demandKey?: unknown
             instances: Map<unknown, number>
           }
         >()
@@ -429,7 +429,7 @@ export function processJoins(
             // remaining instance of the value takes over.
             const touched = new Map<
               string,
-              { wasKey: unknown; nowKey: unknown }
+              { wasKey: unknown; nowKey?: unknown }
             >()
             for (const [
               [joinKey, [, , joinValue]],
@@ -438,10 +438,7 @@ export function processJoins(
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
               if (!touched.has(joinKey)) {
-                touched.set(joinKey, {
-                  wasKey: previous?.demandKey,
-                  nowKey: undefined,
-                })
+                touched.set(joinKey, { wasKey: previous?.demandKey })
               }
               const instances =
                 previous?.instances ?? new Map<unknown, number>()
@@ -455,14 +452,14 @@ export function processJoins(
                 demandWeights.set(joinKey, {
                   key: previous?.key ?? joinValue,
                   weight: nextWeight,
-                  demandKey: undefined,
                   instances,
                 })
               }
             }
             for (const [joinKey, info] of touched) {
               const entry = demandWeights.get(joinKey)
-              if (entry === undefined || entry.weight <= 0) continue
+              // Stored weights are never zero: a zero total deletes the entry.
+              if (entry === undefined || entry.weight < 0) continue
               if (!entry.instances.has(entry.key))
                 entry.key = entry.instances.keys().next().value
               entry.demandKey = entry.key
