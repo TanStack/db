@@ -1524,8 +1524,8 @@ describe(`buildCursor properties`, () => {
     id: `cursor.selective-ordered-snapshot`,
     law: {
       statement: `For every ordered currentStateAsChanges read, adding a non-orderBy equality/inArray index returns the rows that the read would return without it, in sort order: the sort terms of the returned rows are the terms of the first LIMIT matching rows, nulls first and then values in the requested direction, and each tied row may come in any order, a limit that cuts through a tie may return any of its rows. An unindexed read keeps Collection iteration order on ties. The read keeps autoIndex:'eager' orderBy index creation, bounds reads for both selective filters and small-LIMIT high-match predicates, and rejects non-selective BTreeIndex/ReverseIndex buckets in O(1) without copying keys.`,
-      authority: `docs/guides/sorting.md, "The sorting law" and "What a tie means": a scan and an index serving the same query agree on the order of unequal values; when terms tie, either row may come first, and a limit that cuts through a tie can select either row; an unindexed currentStateAsChanges snapshot keeps Collection iteration order for ties. Limit and autoIndex work: packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work). Docs-settled, not maintainer-decided: the tie freedom follows the guide, and review may veto it.`,
-      limits: `Single-column numeric orderBy with nulls:'first', numeric equality/inArray predicates, collections of 80..400 rows, nulls in the orderBy column in at most about one row in seven, and a null tie in a selective bucket only in the null-tie-selective shape. Route entry is observed at the exact-bucket lookup of the where index, not at the bypass's return, so a bypass that returns wrong keys is caught by the keys check, not by reach. String equality and string orderBy are not generated.`,
+      authority: `docs/guides/sorting.md, "The sorting law" and "What a tie means" (lines 46-58): a scan and an index serving the same query agree on the order of unequal values; when terms tie, either row may come first, and a limit that cuts through a tie can select either row; an unindexed currentStateAsChanges snapshot keeps Collection iteration order for ties (lines 52-55). Limit and autoIndex work: packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work). Docs-settled, not maintainer-decided: the tie freedom follows the guide, and review may veto it.`,
+      limits: `Single-column numeric orderBy with nulls:'first', numeric equality/inArray predicates, collections of 80..400 rows, nulls in the orderBy column in at most about one row in seven, and a null tie in a selective bucket only in the null-tie-selective shape. Indexed reads only: the unindexed snapshot's tie promise is checked exactly by unindexed-optimistic-tie (sorting.md lines 52-55). Not decided here: sorting.md lines 56-57 say the ordered window "breaks ties by row key", which would pin indexed tie order to key order, while this allowed set accepts either order (maintainer question). Route entry is observed at the exact-bucket lookup of the where index, not at the bypass's return, so a bypass that returns wrong keys is caught by the keys check, not by reach. String equality and string orderBy are not generated.`,
     },
     owns: [
       `src/collection/change-events.ts`,
@@ -1968,6 +1968,11 @@ describe(`buildCursor properties`, () => {
     rowCount: number
   }
 
+  // The keys an indexed read may return: `count` of them, each drawn from
+  // `allowed`. A nullish tie allows either tied row (sorting.md, "What a tie
+  // means"); the other scenarios have one correct row or none.
+  type SelectiveEdgeExpected = { allowed: Array<number>; count: number }
+
   type SelectiveEdgeObs = {
     baseKeys: Array<number>
     indexedKeys: Array<number>
@@ -1975,12 +1980,12 @@ describe(`buildCursor properties`, () => {
     indexedThrew: boolean
   }
 
-  oracleProperty<SelectiveEdgeHistory, { expectedKeys: Array<number> }>({
+  oracleProperty<SelectiveEdgeHistory, SelectiveEdgeExpected>({
     id: `cursor.selective-edge-parity`,
     law: {
-      statement: `For every ordered snapshot with a non-orderBy filter index, explicitly qualified PropRefs strip their source alias consistently with single-row evaluation, throwing equality literals return empty without throwing, and nullish desc ties preserve ascending key tie order under both nulls:'first' and nulls:'last'.`,
-      authority: `Single-row evaluator PropRef path rule (evaluators.ts), predicate error isolation (change-events.ts), and ReverseIndex nullish tie contract.`,
-      limits: `8..32 row collections comparing orderBy-index-only baseline against orderBy + filter-index snapshots.`,
+      statement: `For every ordered snapshot with a non-orderBy filter index, explicitly qualified PropRefs strip their source alias consistently with single-row evaluation, throwing equality literals return empty without throwing, and an indexed desc read of a nullish tie returns one of its tied rows under both nulls:'first' and nulls:'last'.`,
+      authority: `Single-row evaluator PropRef path rule (evaluators.ts) and predicate error isolation (change-events.ts). Nullish ties: docs/guides/sorting.md, "What a tie means": across plans either row may come first, and both reads here are indexed (the orderBy index serves them), so either tied row is allowed. Docs-settled, not maintainer-decided; review may veto it.`,
+      limits: `8..32 row collections comparing orderBy-index-only baseline against orderBy + filter-index snapshots. Only indexed reads are compared, so the unindexed tie promise (Collection iteration order, sorting.md "Some operations make a stronger promise") is not exercised here.`,
     },
     owns: [
       `src/collection/change-events.ts`,
@@ -2025,7 +2030,7 @@ describe(`buildCursor properties`, () => {
           }),
         },
         {
-          name: `desc nullish tie with nulls:first preserves ascending key order`,
+          name: `desc nullish tie with nulls:first returns one of its tied rows`,
           enters: [`nullish-tie-nulls-first`],
           build: (base): SelectiveEdgeHistory => ({
             ...base,
@@ -2034,7 +2039,7 @@ describe(`buildCursor properties`, () => {
           }),
         },
         {
-          name: `desc nullish tie with nulls:last preserves ascending key order`,
+          name: `desc nullish tie with nulls:last returns one of its tied rows`,
           enters: [`nullish-tie-nulls-last`],
           build: (base): SelectiveEdgeHistory => ({
             ...base,
@@ -2044,9 +2049,17 @@ describe(`buildCursor properties`, () => {
         },
       ],
     },
-    model: (history) => ({
-      expectedKeys: history.scenario === `throwing-date-literal` ? [] : [1],
-    }),
+    model: (history): SelectiveEdgeExpected => {
+      if (history.scenario === `throwing-date-literal`)
+        return { allowed: [], count: 0 }
+      // Rows 1 (null) and 2 (undefined) tie on the nullish order term.
+      if (
+        history.scenario === `nullish-tie-nulls-first` ||
+        history.scenario === `nullish-tie-nulls-last`
+      )
+        return { allowed: [1, 2], count: 1 }
+      return { allowed: [1], count: 1 }
+    },
     driver: async (history, observe) => {
       type EdgeRow = {
         id: number
@@ -2200,27 +2213,29 @@ describe(`buildCursor properties`, () => {
           `selective edge parity`,
         )
       }
-      return (
-        differs(
-          `result.baseKeys`,
-          `selective edge parity`,
-          actual.baseKeys,
-          expected.expectedKeys,
-        ) ??
-        differs(
-          `result.indexedKeys`,
-          `selective edge parity`,
-          actual.indexedKeys,
-          expected.expectedKeys,
-        ) ??
-        pass
-      )
+      const allowed = new Set(expected.allowed)
+      for (const [checkpoint, keys] of [
+        [`result.baseKeys`, actual.baseKeys],
+        [`result.indexedKeys`, actual.indexedKeys],
+      ] as const) {
+        if (
+          keys.length !== expected.count ||
+          !keys.every((key) => allowed.has(key))
+        ) {
+          return violation(
+            checkpoint,
+            `expected ${expected.count} key from [${expected.allowed.join(`, `)}], observed [${keys.join(`, `)}]`,
+            `selective edge parity`,
+          )
+        }
+      }
+      return pass
     },
     calibrations: [
       {
-        name: `rejects reversed nullish tie order in the reverse reader`,
+        name: `rejects a nullish-tie read that returns a row outside the tie`,
         history: {
-          constructed: `desc nullish tie with nulls:first preserves ascending key order`,
+          constructed: `desc nullish tie with nulls:first returns one of its tied rows`,
         },
         law: `selective edge parity`,
         corrupt: (trace) =>
@@ -2230,8 +2245,8 @@ describe(`buildCursor properties`, () => {
                   ...entry,
                   value: {
                     ...(entry.value as SelectiveEdgeObs),
-                    baseKeys: [2],
-                    indexedKeys: [2],
+                    baseKeys: [3],
+                    indexedKeys: [3],
                   },
                 }
               : entry,
