@@ -859,6 +859,7 @@ describe(`buildCursor properties`, () => {
     | `high-match-small-limit`
     | `tied-limit-one`
     | `unindexed-optimistic-tie`
+    | `null-tie-selective`
 
   type SelectiveSnapshotPlan = {
     rowCount: number
@@ -883,15 +884,20 @@ describe(`buildCursor properties`, () => {
 
   type SelectiveObservation = {
     keys: SelectiveRead
-    baselineKeys: SelectiveRead | null
     getReads: number
     bucketKeysCalls: number
+    /** Exact-bucket lookups the read made on any index of the collection. */
+    bucketLookups: number
     hasOrderByIndex: boolean
   }
 
+  // Either the exact key sequence (an unindexed read keeps Collection
+  // iteration order on ties), or the allowed set of sorting.md: the sort
+  // terms of the returned rows in order, and the rows they may be drawn from.
   type SelectiveExpectation = {
-    keys: Array<number | string>
-    requireBaselineParity: boolean
+    exactKeys: Array<number | string> | null
+    terms: Array<number | null>
+    pool: Array<number>
     maxGetReads: number
     maxBucketKeysCalls: number
     expectOrderByIndex: boolean
@@ -920,6 +926,7 @@ describe(`buildCursor properties`, () => {
       `high-match-small-limit`,
       `tied-limit-one`,
       `unindexed-optimistic-tie`,
+      `null-tie-selective`,
     ),
     reversedEqIndex: fc.boolean(),
     autoEager: fc.boolean(),
@@ -959,32 +966,45 @@ describe(`buildCursor properties`, () => {
         }
       })
     }
+    if (plan.predicateKind === `null-tie-selective`) {
+      // A small selected bucket (about rowCount / 25 rows, under the bypass cap
+      // of size / 8) whose rows include several null createdAt values, so the
+      // selected rows tie on null. The other rows keep the generic shape.
+      return Array.from({ length: plan.rowCount }, (_, i) => {
+        const selected = i % 25 === 0
+        return {
+          id: i + 1,
+          status: (i + 1) % 3 === 0 ? `closed` : `open`,
+          authorId: selected
+            ? plan.targetAuthors[0]!
+            : (i % Math.floor(plan.rowCount / 2)) + 1,
+          createdAt:
+            selected && i % 2 === 0 ? null : ((i * 37) % plan.rowCount) + 1,
+        }
+      })
+    }
     return Array.from({ length: plan.rowCount }, (_, i) => ({
       id: i + 1,
       status: (i + 1) % 3 === 0 ? `closed` : `open`,
-      // Include null authorIds, null createdAt, and multi-row author buckets.
+      // Include null authorIds, null createdAt (every seventh row), and
+      // multi-row author buckets.
       authorId: i < 2 ? null : (i % Math.floor(plan.rowCount / 2)) + 1,
-      createdAt: i === 2 ? null : ((i * 37) % plan.rowCount) + 1,
+      createdAt: i % 7 === 2 ? null : ((i * 37) % plan.rowCount) + 1,
     }))
   }
 
-  function compareSelectiveRowsIndexed(
-    a: SelectiveRow,
-    b: SelectiveRow,
+  // Nulls come first in both directions; values compare by the direction.
+  // Only the terms matter to the allowed set, so equal terms are one tie group.
+  function compareSelectiveTerms(
+    a: number | null,
+    b: number | null,
     direction: `asc` | `desc`,
-    reversedIndex: boolean,
   ): number {
-    // nulls: 'first' (DEFAULT_COMPARE_OPTIONS) for both asc and desc
-    if (a.createdAt === null && b.createdAt === null) return a.id - b.id
-    if (a.createdAt === null) return -1
-    if (b.createdAt === null) return 1
-    if (a.createdAt !== b.createdAt) {
-      return direction === `desc`
-        ? b.createdAt - a.createdAt
-        : a.createdAt - b.createdAt
+    if (a === null || b === null) {
+      if (a === b) return 0
+      return a === null ? -1 : 1
     }
-    // Native BTreeIndex breaks ties ascending; ReverseIndex breaks non-null ties descending.
-    return reversedIndex ? b.id - a.id : a.id - b.id
+    return direction === `asc` ? a - b : b - a
   }
 
   function modelSelectiveOrderedSnapshot(
@@ -994,8 +1014,9 @@ describe(`buildCursor properties`, () => {
       // Synced rows 'm', 'z' plus optimistic insert 'a', all tied on v=1.
       // Public iteration order is ['m', 'z', 'a']; LIMIT 2 must return ['m', 'z'].
       return {
-        keys: [`m`, `z`],
-        requireBaselineParity: false,
+        exactKeys: [`m`, `z`],
+        terms: [],
+        pool: [],
         maxGetReads: Number.POSITIVE_INFINITY,
         maxBucketKeysCalls: Number.POSITIVE_INFINITY,
         expectOrderByIndex: false,
@@ -1020,6 +1041,7 @@ describe(`buildCursor properties`, () => {
           return item.authorId !== null && authorSet.has(item.authorId)
         case `selective-eq`:
         case `reversed-eq`:
+        case `null-tie-selective`:
           return item.authorId === firstTarget
         case `and-mixed`:
         case `and-selective-first`:
@@ -1040,18 +1062,16 @@ describe(`buildCursor properties`, () => {
       }
     })
 
-    const reversedIndex = plan.direction === `desc` && !plan.autoEager
-    const sorted = [...filtered]
-      .sort((a, b) =>
-        compareSelectiveRowsIndexed(a, b, plan.direction, reversedIndex),
-      )
+    const terms = filtered
+      .map((r) => r.createdAt)
+      .sort((a, b) => compareSelectiveTerms(a, b, plan.direction))
       .slice(0, effectiveLimit)
-      .map((r) => r.id)
 
     const isSelectiveWorkChecked =
       (plan.predicateKind === `selective-in` ||
         plan.predicateKind === `selective-eq` ||
         plan.predicateKind === `reversed-eq` ||
+        plan.predicateKind === `null-tie-selective` ||
         plan.predicateKind === `and-mixed` ||
         plan.predicateKind === `and-selective-first` ||
         plan.predicateKind === `and-value-first` ||
@@ -1065,8 +1085,9 @@ describe(`buildCursor properties`, () => {
           : Number.POSITIVE_INFINITY
 
     return {
-      keys: sorted,
-      requireBaselineParity: plan.predicateKind === `tied-limit-one`,
+      exactKeys: null,
+      terms,
+      pool: filtered.map((r) => r.id),
       maxGetReads,
       maxBucketKeysCalls:
         plan.predicateKind === `non-selective-eq` && !plan.autoEager
@@ -1161,9 +1182,9 @@ describe(`buildCursor properties`, () => {
         observe(`reach`, `unindexed optimistic tie order`)
         observe(`snapshot`, {
           keys: actual,
-          baselineKeys: null,
           getReads: 0,
           bucketKeysCalls: 0,
+          bucketLookups: 0,
           hasOrderByIndex: false,
         } satisfies SelectiveObservation)
       } finally {
@@ -1241,6 +1262,11 @@ describe(`buildCursor properties`, () => {
           return new Func(`eq`, [new PropRef([`authorId`]), new Value(1)])
         case `tied-limit-one`:
           return new Func(`eq`, [new PropRef([`authorId`]), new Value(7)])
+        case `null-tie-selective`:
+          return new Func(`eq`, [
+            new PropRef([`authorId`]),
+            new Value(firstTarget),
+          ])
       }
     })()
 
@@ -1260,14 +1286,6 @@ describe(`buildCursor properties`, () => {
       (r) => r.id,
       plan.autoEager ? `eager` : `off`,
     )
-    const baselineCol =
-      plan.predicateKind === `tied-limit-one`
-        ? makeSelectiveCollection<SelectiveRow, number>(
-            `sel-base-${plan.predicateKind}`,
-            (r) => r.id,
-            plan.autoEager ? `eager` : `off`,
-          )
-        : undefined
 
     try {
       if (!plan.autoEager) {
@@ -1284,15 +1302,6 @@ describe(`buildCursor properties`, () => {
             : undefined,
         })
       }
-      if (baselineCol) {
-        if (!plan.autoEager) baselineCol.createIndex((r) => r.createdAt)
-        baselineCol.utils.begin()
-        for (const r of rows)
-          baselineCol.utils.write({ type: `insert`, value: r })
-        baselineCol.utils.commit()
-        baselineCol.utils.markReady()
-      }
-
       col.utils.begin()
       for (const r of rows) col.utils.write({ type: `insert`, value: r })
       col.utils.commit()
@@ -1318,6 +1327,23 @@ describe(`buildCursor properties`, () => {
         }
       }
 
+      // Every exact-bucket lookup a read makes goes through an index's
+      // readExactBucket. A selective ordered read makes one for its equality
+      // conjunct before it decides whether to bypass the order index, so a
+      // lookup is the route's entry: the bypass ran.
+      let bucketLookups = 0
+      for (const idx of col.indexes.values()) {
+        const counted = idx as unknown as {
+          [readExactBucket]?: (value: unknown) => unknown
+        }
+        const lookup = counted[readExactBucket]
+        if (!lookup) continue
+        counted[readExactBucket] = (value: unknown) => {
+          bucketLookups++
+          return lookup.call(idx, value)
+        }
+      }
+
       let getReads = 0
       const origGet = col.get.bind(col)
       col.get = (key) => {
@@ -1325,10 +1351,10 @@ describe(`buildCursor properties`, () => {
         return origGet(key)
       }
 
-      const readKeys = (target: typeof col): SelectiveRead => {
+      const read = (): SelectiveRead => {
         try {
           return (
-            target
+            col
               .currentStateAsChanges({
                 where,
                 orderBy: orderSpec,
@@ -1340,9 +1366,7 @@ describe(`buildCursor properties`, () => {
           return { threw: error instanceof Error ? error.name : String(error) }
         }
       }
-      const actual = readKeys(col)
-
-      const baselineKeys = baselineCol ? readKeys(baselineCol) : null
+      const actual = read()
 
       const hasOrderByIndex = [...col.indexes.values()].some(
         (idx) =>
@@ -1350,16 +1374,21 @@ describe(`buildCursor properties`, () => {
           idx.expression.path[0] === `createdAt`,
       )
 
-      if (plan.predicateKind === `selective-in`) {
+      // Reach is route-level: a selective state counts only when the read
+      // made the selective lookup, not merely because its plan has that shape.
+      const routed = bucketLookups > 0
+      if (routed && plan.predicateKind === `selective-in`) {
         observe(`reach`, `selective inArray ordered snapshot`)
-      } else if (plan.predicateKind === `and-mixed`) {
+      } else if (routed && plan.predicateKind === `and-mixed`) {
         observe(`reach`, `and-conjunct selective snapshot`)
-      } else if (plan.predicateKind === `and-selective-first`) {
+      } else if (routed && plan.predicateKind === `and-selective-first`) {
         observe(`reach`, `and-selective-first snapshot`)
-      } else if (plan.predicateKind === `and-value-first`) {
+      } else if (routed && plan.predicateKind === `and-value-first`) {
         observe(`reach`, `and-value-first snapshot`)
-      } else if (plan.predicateKind === `and-literal-eq-first`) {
+      } else if (routed && plan.predicateKind === `and-literal-eq-first`) {
         observe(`reach`, `and-literal-eq-first snapshot`)
+      } else if (routed && plan.predicateKind === `null-tie-selective`) {
+        observe(`reach`, `null tie in selective bucket`)
       } else if (
         plan.predicateKind === `null-eq-3vl` ||
         plan.predicateKind === `null-in-3vl`
@@ -1377,7 +1406,7 @@ describe(`buildCursor properties`, () => {
         plan.predicateKind === `tied-limit-one` &&
         plan.direction === `desc`
       ) {
-        observe(`reach`, `desc tied LIMIT 1 filter-index parity`)
+        observe(`reach`, `desc tied LIMIT 1 allowed set`)
       }
       if (plan.autoEager && plan.predicateKind === `selective-eq`) {
         observe(`reach`, `autoIndex eager creates orderBy index`)
@@ -1385,18 +1414,18 @@ describe(`buildCursor properties`, () => {
 
       observe(`snapshot`, {
         keys: actual,
-        baselineKeys,
         getReads,
         bucketKeysCalls,
+        bucketLookups,
         hasOrderByIndex,
       } satisfies SelectiveObservation)
     } finally {
-      await Promise.all([col.cleanup(), baselineCol?.cleanup()])
+      await col.cleanup()
     }
   }
 
   function checkSelectiveOrderedSnapshot(
-    _plan: SelectiveSnapshotPlan,
+    plan: SelectiveSnapshotPlan,
     trace: ReadonlyArray<Observation>,
     expected: SelectiveExpectation,
   ): Verdict {
@@ -1409,22 +1438,56 @@ describe(`buildCursor properties`, () => {
       )
     }
     const actual = entry.value as SelectiveObservation
-    const keyDiff = differs(
-      `snapshot.keys`,
-      `selective snapshot keys`,
-      actual.keys,
-      expected.keys,
-    )
-    if (keyDiff) return keyDiff
-
-    if (expected.requireBaselineParity) {
-      const parityDiff = differs(
-        `snapshot.baselineParity`,
-        `filter index tie parity`,
+    if (expected.exactKeys !== null) {
+      const keyDiff = differs(
+        `snapshot.keys`,
+        `selective snapshot keys`,
         actual.keys,
-        actual.baselineKeys,
+        expected.exactKeys,
       )
-      if (parityDiff) return parityDiff
+      if (keyDiff) return keyDiff
+    } else {
+      // The allowed set of sorting.md: the sort terms come in order, and each
+      // returned key is a distinct matching row whose term is the one owed at
+      // its position. Tied rows may come in any order, and a limit that cuts
+      // through a tie may return any of its rows.
+      if (!Array.isArray(actual.keys)) {
+        return violation(
+          `snapshot.keys`,
+          `expected ${expected.terms.length} keys in sort order, read threw ${JSON.stringify(actual.keys)}`,
+          `selective snapshot keys`,
+        )
+      }
+      if (actual.keys.length !== expected.terms.length) {
+        return violation(
+          `snapshot.keys`,
+          `expected ${expected.terms.length} keys, observed ${actual.keys.length}`,
+          `selective snapshot keys`,
+        )
+      }
+      const pool = new Set(expected.pool)
+      const termOf = new Map(
+        buildSelectiveRows(plan).map((item) => [item.id, item.createdAt]),
+      )
+      const seen = new Set<number | string>()
+      for (let i = 0; i < actual.keys.length; i++) {
+        const key = actual.keys[i]!
+        if (typeof key !== `number` || !pool.has(key) || seen.has(key)) {
+          return violation(
+            `snapshot.keys`,
+            `position ${i} returned ${JSON.stringify(key)}, not a distinct matching row`,
+            `selective snapshot keys`,
+          )
+        }
+        seen.add(key)
+        if (termOf.get(key) !== expected.terms[i]) {
+          return violation(
+            `snapshot.keys`,
+            `position ${i} returned row ${key} with sort term ${JSON.stringify(termOf.get(key))}, expected ${JSON.stringify(expected.terms[i])}`,
+            `selective snapshot keys`,
+          )
+        }
+      }
     }
 
     if (expected.expectOrderByIndex && !actual.hasOrderByIndex) {
@@ -1460,9 +1523,9 @@ describe(`buildCursor properties`, () => {
   >({
     id: `cursor.selective-ordered-snapshot`,
     law: {
-      statement: `For every ordered currentStateAsChanges read, adding a non-orderBy equality/inArray index preserves SQL-3VL results and exact tie-breaking parity (ReverseIndex desc / BTree asc when indexed; public iteration order when unindexed), keeps autoIndex:'eager' orderBy index creation, bounds reads for both selective filters and small-LIMIT high-match predicates, and rejects non-selective BTreeIndex/ReverseIndex buckets in O(1) without copying keys.`,
-      authority: `packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work), cursor.local-order iteration-order tie contract, and SQL 3VL semantics in index-optimization.ts; approved by maintainer (2026-12-14).`,
-      limits: `Single-column numeric orderBy with nulls:'first', numeric/string equality/inArray predicates, collections of 80..400 rows.`,
+      statement: `For every ordered currentStateAsChanges read, adding a non-orderBy equality/inArray index returns the rows that the read would return without it, in sort order: the sort terms of the returned rows are the terms of the first LIMIT matching rows, nulls first and then values in the requested direction, and each tied row may come in any order, a limit that cuts through a tie may return any of its rows. An unindexed read keeps Collection iteration order on ties. The read keeps autoIndex:'eager' orderBy index creation, bounds reads for both selective filters and small-LIMIT high-match predicates, and rejects non-selective BTreeIndex/ReverseIndex buckets in O(1) without copying keys.`,
+      authority: `docs/guides/sorting.md, "The sorting law" and "What a tie means": a scan and an index serving the same query agree on the order of unequal values; when terms tie, either row may come first, and a limit that cuts through a tie can select either row; an unindexed currentStateAsChanges snapshot keeps Collection iteration order for ties. Limit and autoIndex work: packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work). Docs-settled, not maintainer-decided: the tie freedom follows the guide, and review may veto it.`,
+      limits: `Single-column numeric orderBy with nulls:'first', numeric equality/inArray predicates, collections of 80..400 rows, nulls in the orderBy column in at most about one row in seven, and a null tie in a selective bucket only in the null-tie-selective shape. Route entry is observed at the exact-bucket lookup of the where index, not at the bypass's return, so a bypass that returns wrong keys is caught by the keys check, not by reach. String equality and string orderBy are not generated.`,
     },
     owns: [
       `src/collection/change-events.ts`,
@@ -1479,10 +1542,11 @@ describe(`buildCursor properties`, () => {
         `and-selective-first snapshot`,
         `and-value-first snapshot`,
         `and-literal-eq-first snapshot`,
+        `null tie in selective bucket`,
         `nullish 3VL ordered snapshot`,
         `reversed BTree non-selective zero-copy`,
         `high-match small-limit order index wins`,
-        `desc tied LIMIT 1 filter-index parity`,
+        `desc tied LIMIT 1 allowed set`,
         `unindexed optimistic tie order`,
         `autoIndex eager creates orderBy index`,
       ],
@@ -1569,12 +1633,22 @@ describe(`buildCursor properties`, () => {
           }),
         },
         {
-          name: `desc tied LIMIT 1 matches orderBy-index-only baseline`,
-          enters: [`desc tied LIMIT 1 filter-index parity`],
+          name: `desc tied LIMIT 1 is one of its allowed rows`,
+          enters: [`desc tied LIMIT 1 allowed set`],
           build: (base): SelectiveSnapshotPlan => ({
             ...base,
             predicateKind: `tied-limit-one`,
             direction: `desc`,
+            limit: 1,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `two null sort terms tie in a selective bucket and LIMIT 1 cuts them`,
+          enters: [`null tie in selective bucket`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `null-tie-selective`,
             limit: 1,
             autoEager: false,
           }),
@@ -1617,6 +1691,45 @@ describe(`buildCursor properties`, () => {
                   value: {
                     ...(entry.value as SelectiveObservation),
                     keys: [-999],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a key order outside the allowed set`,
+        history: { constructed: `selective inArray ordered snapshot` },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: [
+                      ...((entry.value as SelectiveObservation)
+                        .keys as Array<number>),
+                    ].reverse(),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a returned key that is not a matching row`,
+        history: {
+          constructed: `two null sort terms tie in a selective bucket and LIMIT 1 cuts them`,
+        },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: [1000, 2000],
                   },
                 }
               : entry,
