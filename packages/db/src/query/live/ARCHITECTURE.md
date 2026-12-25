@@ -797,6 +797,14 @@ ActiveBucket(bucket, demand parameters)
     -> source deltas return to D2 inputs
 ```
 
+Lazy join demand promises demanded values, not instances. When several live
+rows supply equal values, such as equal Dates, the demand keeps the object of
+the row that first supplied it while that row stays live. When that row leaves
+and an equal row remains, the demand switches to a remaining row's object. A
+deleted row's object is never demanded. (Decision by Kyle Mathews, GitHub
+KyleAMathews, 2026-12-24. This rule is separate from the grouping
+representative in Identity, which takes the smallest row key.)
+
 The adapter groups demand into shared source work, not one request per bucket:
 
 ```ts
