@@ -1651,6 +1651,8 @@ describe(`compiled lazy demand oracle`, () => {
   type LiveInstanceOp =
     | { op: `insert`; id: number; slot: 1 | 2; tag: `a` | `b` | null }
     | { op: `delete`; id: number }
+    // Retract and re-add the same Date object within one batch.
+    | { op: `reinsert`; id: number }
   type LiveInstanceHistory = {
     dateOffset: number
     joinType: `left` | `right`
@@ -1671,6 +1673,10 @@ describe(`compiled lazy demand oracle`, () => {
     }),
     fc.record({
       op: fc.constant(`delete` as const),
+      id: fc.integer({ min: 1, max: 4 }),
+    }),
+    fc.record({
+      op: fc.constant(`reinsert` as const),
       id: fc.integer({ min: 1, max: 4 }),
     }),
   )
@@ -1723,6 +1729,7 @@ describe(`compiled lazy demand oracle`, () => {
             states.add(`nullish secondary contributes no demand`)
           continue
         }
+        if (op.op === `reinsert`) continue
         const gone = live.get(op.id)
         if (gone === undefined) continue
         live.delete(op.id)
@@ -1748,6 +1755,73 @@ describe(`compiled lazy demand oracle`, () => {
     return { demanded, states: [...states] }
   }
 
+  type PinnedInstanceTrace = {
+    // Per batch: each Date time with the instance numbers of the live objects.
+    live: Array<Array<[number, Array<number>]>>
+    states: Array<string>
+  }
+
+  // Independent model of which rows hold a value after each batch. A row's
+  // arrival order decides which one is pinned: the first live row of a value.
+  const predictPinnedInstances = (
+    history: LiveInstanceHistory,
+  ): PinnedInstanceTrace => {
+    // Each insert makes one Date object; a later insert on a live id retracts
+    // the object that id held. The object's number is its arrival order.
+    const rows = new Map<number, { time: number; instance: number }>()
+    const states = new Set<string>()
+    const live: Array<Array<[number, Array<number>]>> = []
+    let instances = 0
+    for (const batch of history.batches) {
+      for (const op of batch) {
+        if (op.op === `insert`) {
+          const time = liveInstanceTime(history, op.slot)
+          if ([...rows].some(([id, row]) => id !== op.id && row.time === time))
+            states.add(`equal row arriving does not replace the pinned row`)
+          rows.delete(op.id)
+          rows.set(op.id, { time, instance: ++instances })
+          continue
+        }
+        if (op.op === `reinsert`) {
+          const same = rows.get(op.id)
+          if (
+            same !== undefined &&
+            [...rows]
+              .filter(([id, row]) => id !== op.id && row.time === same.time)
+              .every(([, row]) => row.instance > same.instance) &&
+            [...rows].some(
+              ([id, row]) => id !== op.id && row.time === same.time,
+            )
+          )
+            states.add(`pinned row reinserted in one batch`)
+          continue
+        }
+        const gone = rows.get(op.id)
+        if (gone === undefined) continue
+        rows.delete(op.id)
+        const sameValue = [...rows.values()].filter(
+          (row) => row.time === gone.time,
+        )
+        if (
+          sameValue.length > 0 &&
+          sameValue.every((row) => row.instance > gone.instance)
+        )
+          states.add(`pinned row deleted with an equal row remaining`)
+      }
+      const byTime = new Map<number, Array<number>>()
+      for (const row of rows.values()) {
+        byTime.set(row.time, [...(byTime.get(row.time) ?? []), row.instance])
+      }
+      live.push(
+        [...byTime].map(([time, numbers]) => [
+          time,
+          numbers.sort((a, b) => a - b),
+        ]),
+      )
+    }
+    return { live, states: [...states] }
+  }
+
   async function runLiveInstanceHistory(
     history: LiveInstanceHistory,
     observe: (checkpoint: string, value: unknown) => void,
@@ -1771,6 +1845,10 @@ describe(`compiled lazy demand oracle`, () => {
       const lazySources = new Set<string>()
       // The demand the callback last delivered, as sorted distinct Date times.
       let delivered: Array<number> = []
+      // The Date objects the last callback delivered, and the row each one is.
+      let deliveredKeys: Array<unknown> = []
+      const owners = new Map<unknown, number>()
+      let instanceNo = 0
       const onExpr =
         history.joinShape === `single`
           ? new Func(`eq`, [
@@ -1811,6 +1889,7 @@ describe(`compiled lazy demand oracle`, () => {
           delivered = [
             ...new Set([...keys].map((key) => (key as Date).getTime())),
           ].sort((a, b) => a - b)
+          deliveredKeys = [...keys]
         }
       }
       pipeline.pipe(output(() => {}))
@@ -1820,6 +1899,8 @@ describe(`compiled lazy demand oracle`, () => {
       const input = history.joinType === `right` ? rightInput : leftInput
       const model = new Map<number, LiveRow>()
       const observed: Array<Array<number>> = []
+      // Per batch: each delivered object as [Date time, owning row id].
+      const carried: Array<Array<[number, number]>> = []
       for (const ops of history.batches) {
         const batch: Array<[[number, LiveRow], number]> = []
         for (const op of ops) {
@@ -1832,7 +1913,12 @@ describe(`compiled lazy demand oracle`, () => {
               tag: liveInstanceTag(history.joinShape, op.tag),
             }
             model.set(op.id, row)
+            owners.set(row.day, ++instanceNo)
             batch.push([[op.id, row], 1])
+          } else if (op.op === `reinsert`) {
+            if (existing) {
+              batch.push([[op.id, existing], -1], [[op.id, existing], 1])
+            }
           } else if (existing) {
             model.delete(op.id)
             batch.push([[op.id, existing], -1])
@@ -1853,8 +1939,16 @@ describe(`compiled lazy demand oracle`, () => {
           }
         }
         observed.push(delivered)
+        carried.push(
+          deliveredKeys
+            .map((key): [number, number] => [
+              (key as Date).getTime(),
+              owners.get(key) ?? -1,
+            ])
+            .sort((a, b) => a[0] - b[0] || a[1] - b[1]),
+        )
       }
-      observe(`result`, { demanded: observed })
+      observe(`result`, { demanded: observed, carried })
     } finally {
       await left.cleanup()
       await right.cleanup()
@@ -2058,6 +2152,194 @@ describe(`compiled lazy demand oracle`, () => {
               value: {
                 demanded: value.demanded.map((times, index, all) =>
                   index === all.length - 1 ? times.slice(1) : times,
+                ),
+              },
+            }
+          }),
+      },
+    ],
+  })
+
+  const pinnedInstanceArb: fc.Arbitrary<LiveInstanceHistory> = fc.record({
+    dateOffset: fc.integer({ min: 1, max: 100 }),
+    joinType: fc.constantFrom<`left` | `right`>(`left`, `right`),
+    joinShape: fc.constantFrom<LiveInstanceShape>(
+      `single`,
+      `compound-same-secondary`,
+    ),
+    batches: fc.array(
+      fc.array(liveInstanceOpArb, { minLength: 1, maxLength: 3 }),
+      { minLength: 1, maxLength: 6 },
+    ),
+  })
+
+  oracleProperty<LiveInstanceHistory, PinnedInstanceTrace>({
+    id: `lazy-demand.pinned-instance`,
+    law: {
+      statement: `Public compileQuery setDemand callbacks keep the Date object of a live contributor while that contributor stays alive, and after its deletion carry the object of a remaining contributor with an equal value.`,
+      authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts, and ARCHITECTURE "a deleted contributor's instance is never projected". Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-24: "While the row whose Date object is pinned stays alive, the demand keeps that object; when that row is deleted and another row with an equal value remains, the demand switches to a remaining row's object."`,
+      limits: `Single-column and same-secondary compound left and right joins over two Date timestamps, so each value has one demand tuple. Distinct-secondary and nullable-secondary tuples that share a value demand several objects for one value; which of them is carried is outside this law. Value-only demand is checked by the other lazy-demand properties.`,
+    },
+    owns: [`src/query/compiler/joins.ts`],
+    histories: {
+      arbitrary: pinnedInstanceArb,
+      runs: 25,
+      fixedSeeds: [20261214],
+      states: [
+        `pinned row deleted with an equal row remaining`,
+        `equal row arriving does not replace the pinned row`,
+        `pinned row reinserted in one batch`,
+      ],
+      constructed: [
+        {
+          name: `pinned row reinserted in one batch`,
+          enters: [`pinned row reinserted in one batch`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `single`,
+            joinType: `left`,
+            batches: [
+              [{ op: `insert`, id: 1, slot: 1, tag: `a` }],
+              [{ op: `insert`, id: 2, slot: 1, tag: `a` }],
+              [{ op: `reinsert`, id: 1 }],
+            ],
+          }),
+        },
+        {
+          name: `pinned row deleted with an equal row remaining`,
+          enters: [`pinned row deleted with an equal row remaining`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `single`,
+            joinType: `left`,
+            batches: [
+              [{ op: `insert`, id: 1, slot: 1, tag: `a` }],
+              [{ op: `insert`, id: 2, slot: 1, tag: `a` }],
+              [{ op: `delete`, id: 1 }],
+            ],
+          }),
+        },
+        {
+          name: `equal row arriving does not replace the pinned row`,
+          enters: [`equal row arriving does not replace the pinned row`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `single`,
+            joinType: `left`,
+            batches: [
+              [{ op: `insert`, id: 1, slot: 1, tag: `a` }],
+              [{ op: `insert`, id: 2, slot: 1, tag: `a` }],
+            ],
+          }),
+        },
+      ],
+    },
+    resolve: (history) => history,
+    model: predictPinnedInstances,
+    driver: async (history, observe) => {
+      for (const state of predictPinnedInstances(history).states)
+        observe(`reach`, state)
+      await runLiveInstanceHistory(history, observe)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result`,
+          `pinned instance follows its contributor`,
+        )
+      }
+      const actual = entry.value as {
+        carried: Array<Array<[number, number]>>
+      }
+      // Per time: the row the demand carried after the previous batch.
+      let previous = new Map<number, number>()
+      for (let batch = 0; batch < expected.live.length; batch++) {
+        const live = new Map(expected.live[batch])
+        const carried = new Map<number, Array<number>>()
+        for (const [time, id] of actual.carried[batch] ?? []) {
+          carried.set(time, [...(carried.get(time) ?? []), id])
+        }
+        for (const [time, ids] of carried) {
+          const holders = live.get(time) ?? []
+          for (const id of ids) {
+            if (!holders.includes(id)) {
+              return violation(
+                `result.carried`,
+                `batch ${batch}: value ${time} carries object ${id}, which is not a live contributor of that value`,
+                `pinned instance follows its contributor`,
+              )
+            }
+          }
+          const pinned = previous.get(time)
+          if (
+            pinned !== undefined &&
+            holders.includes(pinned) &&
+            ids.some((id) => id !== pinned)
+          ) {
+            return violation(
+              `result.carried`,
+              `batch ${batch}: value ${time} switched from live object ${pinned} to object ${ids.join(`,`)} while it stayed alive`,
+              `pinned instance follows its contributor`,
+            )
+          }
+        }
+        previous = new Map(
+          [...carried]
+            .filter(([, ids]) => ids.length === 1)
+            .map(([time, ids]) => [time, ids[0]!]),
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects a demand still holding a deleted row's object`,
+        history: {
+          constructed: `pinned row deleted with an equal row remaining`,
+        },
+        law: `pinned instance follows its contributor`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const value = entry.value as {
+              carried: Array<Array<[number, number]>>
+            }
+            const last = value.carried.length - 1
+            return {
+              ...entry,
+              value: {
+                ...value,
+                carried: value.carried.map((pairs, index) =>
+                  index === last
+                    ? pairs.map(([time]): [number, number] => [time, 1])
+                    : pairs,
+                ),
+              },
+            }
+          }),
+      },
+      {
+        name: `rejects a switch while the pinned row is alive`,
+        history: {
+          constructed: `equal row arriving does not replace the pinned row`,
+        },
+        law: `pinned instance follows its contributor`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const value = entry.value as {
+              carried: Array<Array<[number, number]>>
+            }
+            return {
+              ...entry,
+              value: {
+                ...value,
+                carried: value.carried.map((pairs, index) =>
+                  index === 1
+                    ? pairs.map(([time]): [number, number] => [time, 2])
+                    : pairs,
                 ),
               },
             }

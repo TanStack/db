@@ -400,13 +400,19 @@ export function processJoins(
           }
         }
 
-        // Track active demand per join tuple (`joinKey`) for stable public
-        // single-tuple representatives (lazy-demand.test.ts), alongside live
-        // raw-instance counts (so compound distinct-secondary tuples drop
-        // retired Date instances) and canonical ref-counts for O(|delta|) work.
+        // Track active demand per join tuple (`joinKey`) for its public
+        // representative: the pinned instance, which is kept while its row
+        // lives and moves to a remaining row of the value when it leaves.
+        // Live raw-instance counts (so compound distinct-secondary tuples drop
+        // retired Date instances) and canonical ref-counts keep O(|delta|) work.
         const demandWeights = new Map<
           string,
-          { key: unknown; weight: number; demandKey: unknown }
+          {
+            key: unknown
+            weight: number
+            demandKey: unknown
+            instances: Map<unknown, number>
+          }
         >()
         const activeKeyRefCounts = new Map<
           string,
@@ -418,7 +424,9 @@ export function processJoins(
         > = activePipeline.pipe(
           tap((data) => {
             // Per touched tuple: the demanded key before the batch, and the one
-            // after its last entry. A positive tuple demands its first arrival.
+            // after the batch's net effect. A positive tuple demands its pinned
+            // instance; once the net instances no longer hold it, the first
+            // remaining instance of the value takes over.
             const touched = new Map<
               string,
               { wasKey: unknown; nowKey: unknown }
@@ -429,24 +437,36 @@ export function processJoins(
             ] of data.getInner()) {
               if (joinValue == null) continue
               const previous = demandWeights.get(joinKey)
-              const key = previous?.key ?? joinValue
-              const nextWeight = (previous?.weight ?? 0) + weight
-              const nowKey = nextWeight > 0 ? key : undefined
-              const seen = touched.get(joinKey)
-              if (seen) {
-                seen.nowKey = nowKey
-              } else {
-                touched.set(joinKey, { wasKey: previous?.demandKey, nowKey })
+              if (!touched.has(joinKey)) {
+                touched.set(joinKey, {
+                  wasKey: previous?.demandKey,
+                  nowKey: undefined,
+                })
               }
+              const instances =
+                previous?.instances ?? new Map<unknown, number>()
+              const count = (instances.get(joinValue) ?? 0) + weight
+              if (count === 0) instances.delete(joinValue)
+              else instances.set(joinValue, count)
+              const nextWeight = (previous?.weight ?? 0) + weight
               if (nextWeight === 0) {
                 demandWeights.delete(joinKey)
               } else {
                 demandWeights.set(joinKey, {
-                  key,
+                  key: previous?.key ?? joinValue,
                   weight: nextWeight,
-                  demandKey: nowKey,
+                  demandKey: undefined,
+                  instances,
                 })
               }
+            }
+            for (const [joinKey, info] of touched) {
+              const entry = demandWeights.get(joinKey)
+              if (entry === undefined || entry.weight <= 0) continue
+              if (!entry.instances.has(entry.key))
+                entry.key = entry.instances.keys().next().value
+              entry.demandKey = entry.key
+              info.nowKey = entry.key
             }
 
             // Net ref-count transitions per canonical demand key before emitting
