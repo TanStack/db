@@ -38,15 +38,11 @@ for (const file of readdirSync(sourceDirectory, { recursive: true })) {
   const source = readFileSync(join(sourceDirectory, file), `utf8`)
   if (!directive.test(firstStatement(source))) continue
   const outputStem = join(dirname(file), parse(file).name)
-  for (const output of [
-    join(packageDirectory, `dist/esm`, `${outputStem}.js`),
-    join(packageDirectory, `dist/cjs`, `${outputStem}.cjs`),
-  ]) {
-    checked++
-    const built = readFileSync(output, `utf8`)
-    if (!directive.test(firstStatement(built))) {
-      failures.push(`${output} lost its 'use client' directive`)
-    }
+  const output = join(packageDirectory, `dist/esm`, `${outputStem}.js`)
+  checked++
+  const built = readFileSync(output, `utf8`)
+  if (!directive.test(firstStatement(built))) {
+    failures.push(`${output} lost its 'use client' directive`)
   }
 }
 

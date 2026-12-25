@@ -1,11 +1,12 @@
 const { contextBridge, ipcRenderer } = require(`electron`)
 const { deserialize } = require(`node:v8`)
-const rendererModulePath = `${__dirname}/../../../dist/cjs/renderer.cjs`
-const protocolModulePath = `${__dirname}/../../../dist/cjs/protocol.cjs`
-const { createElectronSQLitePersistence } = require(rendererModulePath)
-const { DEFAULT_ELECTRON_PERSISTENCE_CHANNEL } = require(protocolModulePath)
 
 async function runScenario(input) {
+  // Electron loads this preload as CommonJS; the package itself ships ESM.
+  const { createElectronSQLitePersistence } =
+    await import('../../../dist/esm/renderer.js')
+  const { DEFAULT_ELECTRON_PERSISTENCE_CHANNEL } =
+    await import('../../../dist/esm/protocol.js')
   const invokeBridge = (channel, request) =>
     ipcRenderer.invoke(channel, request)
   const persistence = createElectronSQLitePersistence({

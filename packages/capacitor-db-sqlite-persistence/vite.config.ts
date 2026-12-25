@@ -19,6 +19,7 @@ const config = defineConfig({
 export default mergeConfig(
   config,
   tanstackViteConfig({
+    cjs: false,
     entry: [`./src/index.ts`, `./src/capacitor.ts`],
     srcDir: `./src`,
   }),

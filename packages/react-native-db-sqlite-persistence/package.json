@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "build": "vite build",
-    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile esm-only",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
@@ -27,7 +27,7 @@
     "test:e2e:runtime": "pnpm --filter @tanstack/db-ivm build && pnpm --filter @tanstack/db build && pnpm --filter @tanstack/db-sqlite-persistence-core build && pnpm --filter @tanstack/react-native-db-sqlite-persistence build && TANSTACK_DB_MOBILE_REQUIRE_RUNTIME_FACTORY=1 vitest --config vitest.e2e.config.ts --run"
   },
   "type": "module",
-  "main": "dist/cjs/index.cjs",
+  "main": "dist/esm/index.js",
   "module": "dist/esm/index.js",
   "types": "dist/esm/index.d.ts",
   "exports": {
@@ -35,20 +35,12 @@
       "import": {
         "types": "./dist/esm/index.d.ts",
         "default": "./dist/esm/index.js"
-      },
-      "require": {
-        "types": "./dist/cjs/index.d.cts",
-        "default": "./dist/cjs/index.cjs"
       }
     },
     "./react-native": {
       "import": {
         "types": "./dist/esm/react-native.d.ts",
         "default": "./dist/esm/react-native.js"
-      },
-      "require": {
-        "types": "./dist/cjs/react-native.d.cts",
-        "default": "./dist/cjs/react-native.cjs"
       }
     },
     "./package.json": "./package.json"

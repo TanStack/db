@@ -64,7 +64,7 @@ export function packPackage(directory: string, archives: string) {
     {
       cwd: directory,
       stdio: 'pipe',
-      env: { ...process.env, pnpm_config_verify_deps_before_run: 'warn' },
+      env: { ...process.env, pnpm_config_verify_deps_before_run: 'false' },
     },
   )
 }
@@ -111,6 +111,9 @@ export function createPackedConsumer() {
           '--offline',
           '--ignore-scripts',
           '--config.auto-install-peers=false',
+          // Calibration edits must stay in this consumer, outside pnpm's
+          // hardlinked store and any other consumer running beside it.
+          '--config.package-import-method=copy',
         ],
         { cwd: root, stdio: 'pipe' },
       )

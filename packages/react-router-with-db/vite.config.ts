@@ -5,6 +5,7 @@ import packageJson from './package.json'
 
 export default defineConfig(async () => {
   const tanstack = await tanstackViteConfig({
+    cjs: false,
     entry: `./src/index.tsx`,
     srcDir: `./src`,
   })

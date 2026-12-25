@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "build": "vite build",
-    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile esm-only",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
@@ -28,7 +28,7 @@
     "test:e2e:ios": "pnpm exec tsx ./e2e/run-ios-e2e.ts"
   },
   "type": "module",
-  "main": "dist/cjs/index.cjs",
+  "main": "dist/esm/index.js",
   "module": "dist/esm/index.js",
   "types": "dist/esm/index.d.ts",
   "exports": {
@@ -36,20 +36,12 @@
       "import": {
         "types": "./dist/esm/index.d.ts",
         "default": "./dist/esm/index.js"
-      },
-      "require": {
-        "types": "./dist/cjs/index.d.cts",
-        "default": "./dist/cjs/index.cjs"
       }
     },
     "./capacitor": {
       "import": {
         "types": "./dist/esm/capacitor.d.ts",
         "default": "./dist/esm/capacitor.js"
-      },
-      "require": {
-        "types": "./dist/cjs/capacitor.d.cts",
-        "default": "./dist/cjs/capacitor.cjs"
       }
     },
     "./package.json": "./package.json"

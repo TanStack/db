@@ -571,18 +571,9 @@ if (command === `check`) {
     // The group build is complete. Verify published declarations after runtime
     // suites finish, without rebuilding a dependency they could still read.
     execFileSync(
-      `pnpm`,
-      [
-        `--filter`,
-        `@tanstack/db`,
-        `exec`,
-        `vitest`,
-        `run`,
-        `--config`,
-        `vitest.indexed-db.package.config.ts`,
-        `--maxWorkers=2`,
-      ],
-      { cwd: root, stdio: `inherit` },
+      process.execPath,
+      [join(root, `scripts/check-indexed-db-package.mjs`)],
+      { cwd: join(root, `packages/db`), stdio: `inherit` },
     )
   }
 } else {

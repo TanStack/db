@@ -18,14 +18,14 @@
   ],
   "scripts": {
     "build": "vite build",
-    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile esm-only",
     "dev": "vite build --watch",
     "lint": "eslint . --fix",
     "test": "vitest --run",
     "test:oracles": "vitest --run --coverage.enabled=false tests/persisted-options-oracle.test.ts"
   },
   "type": "module",
-  "main": "dist/cjs/index.cjs",
+  "main": "dist/esm/index.js",
   "module": "dist/esm/index.js",
   "types": "dist/esm/index.d.ts",
   "exports": {
@@ -33,20 +33,12 @@
       "import": {
         "types": "./dist/esm/index.d.ts",
         "default": "./dist/esm/index.js"
-      },
-      "require": {
-        "types": "./dist/cjs/index.d.cts",
-        "default": "./dist/cjs/index.cjs"
       }
     },
     "./broadcast-coordinator": {
       "import": {
         "types": "./dist/esm/broadcast-coordinator.d.ts",
         "default": "./dist/esm/broadcast-coordinator.js"
-      },
-      "require": {
-        "types": "./dist/cjs/broadcast-coordinator.d.cts",
-        "default": "./dist/cjs/broadcast-coordinator.cjs"
       }
     },
     "./package.json": "./package.json"

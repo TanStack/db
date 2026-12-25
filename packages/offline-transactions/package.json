@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "build": "vite build",
-    "test:build": "node ../../scripts/check-built-package.mjs --profile node16",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile esm-only",
     "dev": "vite build --watch",
     "test": "vitest",
     "test:watch": "vitest --watch",
@@ -28,7 +28,7 @@
     "lint": "eslint src"
   },
   "type": "module",
-  "main": "dist/cjs/index.cjs",
+  "main": "dist/esm/index.js",
   "module": "dist/esm/index.js",
   "types": "dist/esm/index.d.ts",
   "exports": {
@@ -36,20 +36,12 @@
       "import": {
         "types": "./dist/esm/index.d.ts",
         "default": "./dist/esm/index.js"
-      },
-      "require": {
-        "types": "./dist/cjs/index.d.cts",
-        "default": "./dist/cjs/index.cjs"
       }
     },
     "./react-native": {
       "import": {
         "types": "./dist/esm/react-native/index.d.ts",
         "default": "./dist/esm/react-native/index.js"
-      },
-      "require": {
-        "types": "./dist/cjs/react-native/index.d.cts",
-        "default": "./dist/cjs/react-native/index.cjs"
       }
     },
     "./package.json": "./package.json"

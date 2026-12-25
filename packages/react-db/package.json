@@ -19,13 +19,13 @@
   "scripts": {
     "build": "vite build && node scripts/check-use-client.mjs",
     "build:minified": "vite build --minify",
-    "test:build": "node ../../scripts/check-built-package.mjs",
+    "test:build": "node ../../scripts/check-built-package.mjs --profile esm-only",
     "dev": "vite build --watch",
     "test": "vitest --run",
     "lint": "eslint . --fix"
   },
   "type": "module",
-  "main": "dist/cjs/index.cjs",
+  "main": "dist/esm/index.js",
   "module": "dist/esm/index.js",
   "types": "dist/esm/index.d.ts",
   "exports": {
@@ -33,10 +33,6 @@
       "import": {
         "types": "./dist/esm/index.d.ts",
         "default": "./dist/esm/index.js"
-      },
-      "require": {
-        "types": "./dist/cjs/index.d.cts",
-        "default": "./dist/cjs/index.cjs"
       }
     },
     "./package.json": "./package.json"
