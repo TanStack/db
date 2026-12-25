@@ -7058,7 +7058,15 @@ policy's row, caller, admission, read-authority, accepted-work and error-status
 laws. `deletion-queue.test.ts` (fixed tests; no oracle owner (tracked in #2264)) holds administrative receipt authority across
 delete/recreate/delete. `packages/db/tests/truncate-readiness-oracle.test.ts`
 owns replacement publication with explicit readiness preservation, and a failed
-first load that stays at `error` under any replacement. Their models
+first load that stays at `error` under any replacement. Its two registrations
+now use `TruncateObservations.tla` directly through the experimental native
+adapter, preserving their complete histories, observations, and ownership.
+`TruncateValidation.tla` checks the model's state and action properties before
+its graph supplies predictions; independent TLC and formal-fault checks are
+recorded with the migration.
+The [native-model migration record](oracle-reviews/2026-12-23-native-tla-truncate.md)
+states the dependency prerequisite and mutation comparison; this remains an
+unreleased cross-repository prototype. Their models
 remain structurally independent of production connection listeners and caches.
 See the [loss audit](oracle-reviews/2026-10-06-indexeddb-tla-refinement.md) for every
 formal transition/invariant, recovered distinctions, fault calibration and bounds.

@@ -1,0 +1,836 @@
+{
+  "seed": 20261223,
+  "beforeRun": {
+    "id": "dc063fb0e139",
+    "inputs": "2 source files, 1 oracle files, 0 ordinary test files, 0 authored mutants, seed 20261223, pool threads"
+  },
+  "afterRun": {
+    "id": "8f6ac829091a",
+    "inputs": "2 source files, 1 oracle files, 0 ordinary test files, 0 authored mutants, seed 20261223, pool threads"
+  },
+  "beforeReportSha256": "e90ae09fca6708596191e7c39ed8b795f5bb16a2a1ff7e7a35c4655f5b6a4cd8",
+  "afterReportSha256": "bd17a55590fb867b90fc051a621daca98432d8195ad6eab19b4dadbbc8b37c15",
+  "beforeOutcomes": {
+    "survived": 141,
+    "unreached": 607,
+    "killed": 63,
+    "crashed": 65,
+    "uncovered": 416
+  },
+  "afterOutcomes": {
+    "survived": 141,
+    "unreached": 607,
+    "killed": 64,
+    "crashed": 65,
+    "uncovered": 415
+  },
+  "beforeBaseline": [
+    {
+      "file": "tests/truncate-readiness-oracle.test.ts",
+      "ordinary": false,
+      "replays": true,
+      "passed": 69,
+      "failed": 0,
+      "skipped": 0
+    }
+  ],
+  "afterBaseline": [
+    {
+      "file": "tests/truncate-readiness-oracle.test.ts",
+      "ordinary": false,
+      "replays": true,
+      "passed": 69,
+      "failed": 0,
+      "skipped": 0
+    }
+  ],
+  "beforeTypecheck": {
+    "config": "tsconfig.json",
+    "checked": [
+      "tests/truncate-readiness-oracle.test.ts"
+    ],
+    "uncovered": [],
+    "skipped": [],
+    "diagnostics": []
+  },
+  "afterTypecheck": {
+    "config": "tsconfig.json",
+    "checked": [
+      "tests/truncate-readiness-oracle.test.ts"
+    ],
+    "uncovered": [],
+    "skipped": [],
+    "diagnostics": []
+  },
+  "sameMutantKeys": true,
+  "baselineKills": 63,
+  "retainedKills": 63,
+  "lostKills": [],
+  "newKills": [
+    "src/collection/lifecycle.ts#CollectionLifecycleManager.validateStatusTransition:field-drop:const validTransitions : Record < CollectionStatus , Array < CollectionStatus > > = { idle : [ `loading` , `error` , `crashed` , `cleaned-up` ] , loading : [ `ready` , `error` , `crashed` , `cleaned-up` ] , ready : [ `cleaned-up` , `crashed` ] , error : [ `cleaned-up` , `idle` , `crashed` ] , crashed : [ `cleaned-up` ] , 'cleaned-up' : [ `loading` , `error` , `crashed` ] , }~2"
+  ],
+  "retained": [
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.applyReadyTransition:binary-swap:if ( this . status === `loading` || this . status === `error` ) { const readyRevision = this . statusRevision + 1 this . setStatus ( `ready` , true , beforeEffects ) if ( ( this . status as CollectionStatus ) !== `ready` || this . statusRevision !== readyRevision ) { return undefined } const readyEffects : Array < ( ) => void > = [ ] if ( ! this . hasBeenReady ) { this . hasBeenReady = true this . hasReceivedFirstCommit = true readyEffects . push ( ... this . onFirstReadyCallbacks ) this . onFirstReadyCallbacks = [ ] } readyEffects . push ( ( ) => this . changes . emitEmptyReadyEvent ( ) ) try { runAllCallbacks ( readyEffects ) } catch ( error ) { return { error } } }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.applyReadyTransition:binary-swap:if ( this . status === `loading` || this . status === `error` ) { const readyRevision = this . statusRevision + 1 this . setStatus ( `ready` , true , beforeEffects ) if ( ( this . status as CollectionStatus ) !== `ready` || this . statusRevision !== readyRevision ) { return undefined } const readyEffects : Array < ( ) => void > = [ ] if ( ! this . hasBeenReady ) { this . hasBeenReady = true this . hasReceivedFirstCommit = true readyEffects . push ( ... this . onFirstReadyCallbacks ) this . onFirstReadyCallbacks = [ ] } readyEffects . push ( ( ) => this . changes . emitEmptyReadyEvent ( ) ) try { runAllCallbacks ( readyEffects ) } catch ( error ) { return { error } } }~2",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.applyReadyTransition:bool-flip:this . setStatus ( `ready` , true , beforeEffects )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.applyReadyTransition:delete-call:this . setStatus ( `ready` , true , beforeEffects )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.applyReadyTransition:if-false:if ( this . status === `loading` || this . status === `error` ) { const readyRevision = this . statusRevision + 1 this . setStatus ( `ready` , true , beforeEffects ) if ( ( this . status as CollectionStatus ) !== `ready` || this . statusRevision !== readyRevision ) { return undefined } const readyEffects : Array < ( ) => void > = [ ] if ( ! this . hasBeenReady ) { this . hasBeenReady = true this . hasReceivedFirstCommit = true readyEffects . push ( ... this . onFirstReadyCallbacks ) this . onFirstReadyCallbacks = [ ] } readyEffects . push ( ( ) => this . changes . emitEmptyReadyEvent ( ) ) try { runAllCallbacks ( readyEffects ) } catch ( error ) { return { error } } }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.completeReload:drop-not:if ( ! run ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.completeReload:if-false:if ( ! run ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:binary-swap:if ( this . status === `crashed` || this . adapterStopped ) return~2",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:binary-swap:if ( this . status === `ready` ) { this . failureReason = null this . stoppedError = problemOf ( [ describeProblem ( error ) ] ) this . events . emitHealthChange ( ) } else if ( reload && this . status === `error` ) { this . statusError = problemOf ( [ describeProblem ( error ) ] ) this . events . emitHealthChange ( ) } else { this . validateStatusTransition ( this . status , `error` ) this . statusError = problemOf ( [ describeProblem ( error ) ] ) this . setStatus ( `error` ) }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:bool-flip:this . adapterStopped = true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:delete-call:this . setStatus ( `error` )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:if-true:if ( reload && this . status === `error` ) { this . statusError = problemOf ( [ describeProblem ( error ) ] ) this . events . emitHealthChange ( ) } else { this . validateStatusTransition ( this . status , `error` ) this . statusError = problemOf ( [ describeProblem ( error ) ] ) this . setStatus ( `error` ) }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:if-true:if ( this . status === `crashed` || this . adapterStopped ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.fail:if-true:if ( this . status === `ready` ) { this . failureReason = null this . stoppedError = problemOf ( [ describeProblem ( error ) ] ) this . events . emitHealthChange ( ) } else if ( reload && this . status === `error` ) { this . statusError = problemOf ( [ describeProblem ( error ) ] ) this . events . emitHealthChange ( ) } else { this . validateStatusTransition ( this . status , `error` ) this . statusError = problemOf ( [ describeProblem ( error ) ] ) this . setStatus ( `error` ) }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:binary-swap:if ( this . status === `crashed` || this . adapterStopped ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:binary-swap:if ( this . status === `crashed` || this . adapterStopped ) return~2",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:drop-not:if ( ! failure ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:if-false:if ( ! failure ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:if-false:if ( this . status === `crashed` || this . adapterStopped ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:if-true:if ( this . reloadRun ) { this . completeReload ( beforeEffects ) return }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:if-true:if ( this . status === `crashed` || this . adapterStopped ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.markReady:value-undefined:const failure = this . applyReadyTransition ( beforeEffects )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.setStatus:delete-call:this . events . emitStatusChange ( newStatus , previousStatus , isCurrent )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.reentrant-batches"
+      ],
+      "afterLaws": [
+        "truncate-readiness.reentrant-batches"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.setStatus:drop-not:if ( newStatus === `ready` && ! allowReady ) { throw new CollectionStateError ( devBuild ( ) && process . env . NODE_ENV !== `production` ? `You can't directly call \"setStatus('ready'). You must use markReady instead.` : codedMessage ( 208 ) , ) }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/lifecycle.ts#isCurrent:binary-swap:const isCurrent = ( ) => this . statusRevision === revision",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.reentrant-batches"
+      ],
+      "afterLaws": [
+        "truncate-readiness.reentrant-batches"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#<module>:bool-flip:private syncStartDeferred = false",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.reentrant-batches"
+      ],
+      "afterLaws": [
+        "truncate-readiness.reentrant-batches"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.cleanup:bool-flip:return true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "no progress"
+      ],
+      "afterLaws": [
+        "no progress"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.cleanup:if-true:if ( this . syncEntryActive ) { const completion = onSettled ? undefined : createDeferred < void > ( ) const pending = { tasks : [ ] as Array < Promise < void >> , failure : cleanupFailure , onSettled , completion , } if ( cleanupResult !== true ) { pending . tasks . push ( cleanupResult ) void cleanupResult . catch ( ( ) => undefined ) } this . pendingSyncEntryCleanup = pending return onSettled ? false : completion ! . promise }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "no progress"
+      ],
+      "afterLaws": [
+        "no progress"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.cleanup:return-undefined:return true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "no progress"
+      ],
+      "afterLaws": [
+        "no progress"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.enterSync:bool-flip:this . syncEntryActive = false",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "no progress"
+      ],
+      "afterLaws": [
+        "no progress"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.getWritableSyncTransaction:binary-swap:return pendingTransaction . invalidationError === undefined ? pendingTransaction : undefined",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.getWritableSyncTransaction:return-undefined:return pendingTransaction . invalidationError === undefined ? pendingTransaction : undefined",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#CollectionSyncManager.startSync:delete-call:this . lifecycle . setStatus ( `loading` )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:binary-swap:if ( signal ?. aborted || pendingTransaction . invalidationError !== undefined ) { this . state . cancelPendingSyncedTransaction ( pendingTransaction , signal ?. aborted ? undefined : pendingTransaction . invalidationError , ) return pendingTransaction . applied . promise }~2",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:bool-flip:pendingTransaction . committed = true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "no progress"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:delete-call:this . state . acceptSyncTransaction ( pendingTransaction )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "no progress"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:drop-not:if ( ! isCurrentSync ( ) ) return true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:if-true:if ( ! isCurrentSync ( ) ) return true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:if-true:if ( signal ?. aborted || pendingTransaction . invalidationError !== undefined ) { this . state . cancelPendingSyncedTransaction ( pendingTransaction , signal ?. aborted ? undefined : pendingTransaction . invalidationError , ) return pendingTransaction . applied . promise }",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#commit:value-undefined:if ( ! isCurrentSync ( ) ) return true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#fail:delete-call:this . lifecycle . fail ( error )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#fail:if-false:if ( isCurrentSync ( ) ) this . lifecycle . fail ( error )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#fail:value-undefined:if ( isCurrentSync ( ) ) this . lifecycle . fail ( error )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#isCurrentSync:binary-swap:const isCurrentSync = ( ) => syncCallbackEpoch === this . syncCallbackEpoch",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#markReady:delete-call:this . lifecycle . markReady ( )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#markReady:if-false:if ( isCurrentSync ( ) ) this . lifecycle . markReady ( )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#markReady:value-undefined:if ( isCurrentSync ( ) ) this . lifecycle . markReady ( )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:bool-flip:pendingTransaction . truncate = true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:bool-flip:pendingTransaction . truncateMarkReady = options ?. markReady ?? true",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:drop-not:if ( ! isCurrentSync ( ) ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:drop-not:if ( ! pendingTransaction ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:if-true:if ( ! isCurrentSync ( ) ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:if-true:if ( ! pendingTransaction ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:value-undefined:const pendingTransaction = this . getWritableSyncTransaction ( )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#truncate:value-undefined:if ( ! isCurrentSync ( ) ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:delete-call:pendingTransaction . operations . push ( message )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:drop-not:if ( ! isCurrentSync ( ) ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:drop-not:if ( ! pendingTransaction ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:field-drop:const message = { ... messageWithOptionalKey , type : messageType , key , originalSyncType : messageWithOptionalKey . type === `insert` ? ( `insert` as const ) : ( messageWithOptionalKey as { [ syncWriteNamesWholeRow ] ? : true } ) [ syncWriteNamesWholeRow ] ? ( `update` as const ) : undefined , } as OptimisticChangeMessage < TOutput , TKey > & { originalSyncType ? : `insert` | `update` }~2",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.reentrant-batches"
+      ],
+      "afterLaws": [
+        "truncate-readiness.reentrant-batches"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:if-true:if ( ! isCurrentSync ( ) ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:if-true:if ( ! pendingTransaction ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:value-undefined:const pendingTransaction = this . getWritableSyncTransaction ( )",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    },
+    {
+      "key": "src/collection/sync.ts#write:value-undefined:if ( ! isCurrentSync ( ) ) return",
+      "before": "killed",
+      "after": "killed",
+      "beforeLaws": [
+        "(unnamed)",
+        "truncate-readiness.replacement-intent"
+      ],
+      "afterLaws": [
+        "truncate-readiness.replacement-intent"
+      ]
+    }
+  ],
+  "changedOutcomes": [
+    {
+      "key": "src/collection/lifecycle.ts#CollectionLifecycleManager.validateStatusTransition:field-drop:const validTransitions : Record < CollectionStatus , Array < CollectionStatus > > = { idle : [ `loading` , `error` , `crashed` , `cleaned-up` ] , loading : [ `ready` , `error` , `crashed` , `cleaned-up` ] , ready : [ `cleaned-up` , `crashed` ] , error : [ `cleaned-up` , `idle` , `crashed` ] , crashed : [ `cleaned-up` ] , 'cleaned-up' : [ `loading` , `error` , `crashed` ] , }~2",
+      "before": "uncovered",
+      "after": "killed"
+    }
+  ],
+  "dbBaseCommit": "ff10ca7f170f676d0df5440db5b8cf8036912be4",
+  "testedCandidateArchiveSha256": "13687da03c287237d060f3cd7dc1c794f41cf0d8e3d2a30f11f288d7bfc45a45",
+  "testedCandidateFiles": {
+    "packages/db/tests/truncate-readiness-oracle.test.ts": "b4c87b5825dd6d8bec20322d9213fd9b24adae322cee896f6acbfc09348afbea",
+    "packages/db/tests/truncate-readiness-tla-model.ts": "57af46735391adb3dda8962f417313881348bac3f1af808e20d9a621eb33f4c4",
+    "review-evidence/cache-receipt-tla/TruncateObservations.tla": "4b61ac71135734e2ae41820f1922bb21301d8467f92dbaaa2a2f171012776ea4",
+    "review-evidence/cache-receipt-tla/TruncateValidation.tla": "b21d42a3aa3d61da77dac4f6eca6eebfa570b658b28f29acb97e382ac543ff5b"
+  },
+  "productionSourceSha256": {
+    "packages/db/src/collection/sync.ts": "783a40cf5041ba268944b9de758197d4d33df70ba4548af0e5f23b788826ade1",
+    "packages/db/src/collection/lifecycle.ts": "e7ba460a4408504ec64a40f24175fc62e651fc7e410ca56cc8c98fe92e02bc77"
+  },
+  "change": "Adds model properties to preparation. No production implementation, law, ownership or history changes."
+}
