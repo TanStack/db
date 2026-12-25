@@ -1148,6 +1148,13 @@ Historical instrument acceptance remains in
 [chunk 17](oracle-reviews/2026-10-28-pr-2171-oracle-chunks.md).
 The separate static receiving-type failures in the
 [deferred record](oracle-reviews/2026-10-29-pr-2171-deferred-oracles.md) remain open.
+
+The same file's `ordered-work.logical-index-work` law bounds the index work of
+`and` and `or`. Its histories put an equality beside a range: before it, after
+it, one `and` deeper, at one row in eight, with two bounds on one field, and in
+a small collection. The check also reads the public snapshot, so an inexact
+result must still give the matching rows only. It sets no bound for a larger
+equality beside a broad range, or for ranges on two fields.
 This extension does not establish arbitrary descriptors/prototypes, greater
 recursive depth, same-source overlapping transactions, other dynamic
 join kinds, truncate, provider scheduling, framework receivers or construction

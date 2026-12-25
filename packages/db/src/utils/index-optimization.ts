@@ -180,11 +180,7 @@ function intersectSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
  */
 function unionSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
   const result = new Set<T>()
-  for (const set of sets) {
-    for (const item of set.keys()) {
-      result.add(item)
-    }
-  }
+  for (const set of sets) for (const item of set.keys()) result.add(item)
   return result
 }
 
@@ -316,8 +312,7 @@ function isRangeComparison(expression: BasicExpression): boolean {
 
 function comparisonOperands(expression: BasicExpression) {
   if (expression.type !== `func` || expression.args.length !== 2) return
-  const left = expression.args[0]!
-  const right = expression.args[1]!
+  const [left, right] = expression.args as [BasicExpression, BasicExpression]
   if (left.type === `ref` && right.type === `val`) {
     return { field: left, literal: right, reversed: false }
   }
@@ -356,8 +351,7 @@ function optimizeCompoundRangeQuery<
     Array<{ operation: RangeOperation; value: unknown; argIndex: number }>
   >()
   for (const [argIndex, arg] of conjuncts.entries()) {
-    if (!isRangeComparison(arg)) continue
-    const operands = comparisonOperands(arg)
+    const operands = isRangeComparison(arg) && comparisonOperands(arg)
     if (!operands) continue
     const name = (arg as Func).name as RangeOperation
     // Preserve segment boundaries: [`a.b`] and [`a`, `b`] are distinct.
