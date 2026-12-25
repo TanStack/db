@@ -563,6 +563,22 @@ export class DbClient {
   }
 
   collection<
+    T extends object,
+    TKey extends string | number = string | number,
+    TUtils extends UtilsRecord = UtilsRecord,
+  >(
+    options: CollectionOptions<T, TKey, never, TUtils> & NonSingleResult,
+    materializeOptions?: CollectionMaterializeOptions<T>,
+  ): Collection<T, TKey, TUtils, never, T> & NonSingleResult
+  collection<
+    T extends object,
+    TKey extends string | number = string | number,
+    TUtils extends UtilsRecord = UtilsRecord,
+  >(
+    options: CollectionOptions<T, TKey, never, TUtils> & SingleResult,
+    materializeOptions?: CollectionMaterializeOptions<T>,
+  ): Collection<T, TKey, TUtils, never, T> & SingleResult
+  collection<
     T extends StandardSchemaV1,
     TKey extends string | number,
     TUtils extends UtilsRecord,
@@ -582,22 +598,6 @@ export class DbClient {
     materializeOptions?: CollectionMaterializeOptions<InferSchemaInput<T>>,
   ): Collection<InferSchemaOutput<T>, TKey, TUtils, T, InferSchemaInput<T>> &
     SingleResult
-  collection<
-    T extends object,
-    TKey extends string | number = string | number,
-    TUtils extends UtilsRecord = UtilsRecord,
-  >(
-    options: CollectionOptions<T, TKey, never, TUtils> & NonSingleResult,
-    materializeOptions?: CollectionMaterializeOptions<T>,
-  ): Collection<T, TKey, TUtils, never, T> & NonSingleResult
-  collection<
-    T extends object,
-    TKey extends string | number = string | number,
-    TUtils extends UtilsRecord = UtilsRecord,
-  >(
-    options: CollectionOptions<T, TKey, never, TUtils> & SingleResult,
-    materializeOptions?: CollectionMaterializeOptions<T>,
-  ): Collection<T, TKey, TUtils, never, T> & SingleResult
   collection(
     options: AnyCollectionOptions,
     materializeOptions?: CollectionMaterializeOptions<any>,
