@@ -6,6 +6,12 @@
  * recorded in CONTRIBUTING.md). Versioning consumes each changeset once.
  * Exit promotes candidates to 1.0.0 and applies only still-pending work.
  *
+ * A maintainer can move one candidate to a later major line during the RC by
+ * setting its manifest to M.0.0-rc.0 beside a changeset (maintainer decision
+ * 2026-12-16, recorded in CONTRIBUTING.md: Solid 1 stays on solid-db 1.x and
+ * Solid 2 ships as 2.x). The candidate rules then apply within line M, and
+ * exit promotes that package to M.0.0. Its version never returns to line 1.
+ *
  * This independent model uses numeric tuples and an authored changeset ledger.
  * It imports no Changesets planner, production version helper, manifest parser,
  * or registry classifier. The bounded dependency law uses workspace:* edges:
@@ -31,6 +37,7 @@ export const packageNames = {
 // Removing boundary loses numeric 9->10; removing dependency loses stable
 // dependent exit; removing strongest loses major-vs-minor precedence. Reversing
 // pending insertion order must not change the maximum requested release type.
+// Removing majorLine loses a candidate that moved to line 2 during the RC.
 export const releaseHistories = [
   'first',
   'candidate-nine',
@@ -39,28 +46,36 @@ export const releaseHistories = [
   [false, true].flatMap((stableDependency) =>
     ['minor', 'major'].flatMap((strongest) =>
       [false, true].flatMap((reverse) =>
-        ['none', 'stable-only', 'candidate-and-stable'].map((exitWork) => ({
-          boundary,
-          stableDependency,
-          strongest,
-          reverse,
-          exitWork,
-        })),
+        ['none', 'stable-only', 'candidate-and-stable'].flatMap((exitWork) =>
+          [1, 2].map((majorLine) => ({
+            boundary,
+            stableDependency,
+            strongest,
+            reverse,
+            exitWork,
+            majorLine,
+          })),
+        ),
       ),
     ),
   ),
 )
 
+// A react candidate on major line 2 beside a line-1 db candidate is a candidate
+// too: it publishes to latest, and line 1's pattern must not classify it.
 export const publishHistories = [
-  '1.0.0-rc.1.9',
-  '1.0.0-rc.1.10',
-  '1.0.0-rc.9',
-  '1.0.0-rc.10',
-].flatMap((candidate) =>
+  ['1.0.0-rc.1.9'],
+  ['1.0.0-rc.1.10'],
+  ['1.0.0-rc.9'],
+  ['1.0.0-rc.10'],
+  ['1.0.0-rc.1.10', '2.0.0-rc.1'],
+  ['1.0.0-rc.1.10', '2.0.0-rc.1.1'],
+].flatMap(([candidate, reactCandidate]) =>
   ['stable-history', 'only-rc', 'never', 'current'].flatMap((registry) =>
     (registry === 'current' ? ['none'] : ['none', 'stable', 'candidate']).map(
       (failure) => ({
         candidate,
+        ...(reactCandidate === undefined ? {} : { reactCandidate }),
         registry,
         failure,
       }),
@@ -76,7 +91,10 @@ export const publishHistories = [
 // it makes no seeded/random-schedule or arbitrary-semver coverage claim.
 export const httpPublishHistories = [
   ...publishHistories
-    .filter(({ candidate }) => candidate === '1.0.0-rc.1.10')
+    .filter(
+      ({ candidate, reactCandidate }) =>
+        candidate === '1.0.0-rc.1.10' && reactCandidate === undefined,
+    )
     .flatMap((history) =>
       ['only-rc', 'current'].includes(history.registry)
         ? ['rc-only', 'latest-alias'].map((tagShape) => ({
@@ -121,6 +139,21 @@ export const httpPublishHistories = [
       failure,
     })),
   ),
+  // A line-2 candidate crosses the packed HTTP upload with a line-1 candidate,
+  // missing or current, and with a failure after a successful candidate.
+  ...[
+    { currentCandidate: undefined, failure: 'none' },
+    { currentCandidate: undefined, failure: 'candidate-after-success' },
+    { currentCandidate: 'db', failure: 'none' },
+    { currentCandidate: 'react', failure: 'none' },
+  ].map(({ currentCandidate, failure }) => ({
+    candidate: '1.0.0-rc.1.10',
+    reactCandidate: '2.0.0-rc.1',
+    registry: currentCandidate === undefined ? 'stable-history' : 'only-rc',
+    tagShape: currentCandidate === undefined ? 'ordinary' : 'latest-alias',
+    ...(currentCandidate === undefined ? {} : { currentCandidate }),
+    failure,
+  })),
   // The same publication ledger applies when private versioning is disabled
   // by either config spelling, enabled explicitly, or left at its default.
   // Runtime workspace edges and compatible peers both survive packing; none
@@ -179,8 +212,8 @@ export function createReleaseModel(stableDependency) {
   return {
     mode: 'before',
     versions: {
-      db: { candidate: 0, patch: 0 },
-      react: { candidate: 0, patch: 0 },
+      db: { line: 1, candidate: 0, patch: 0 },
+      react: { line: 1, candidate: 0, patch: 0 },
       query: [1, 4, 8],
       offline: [1, 1, 4],
     },
@@ -204,6 +237,15 @@ export function queueRelease(model, id, releases) {
     assert(type in strength && type !== 'none', 'a release requires a bump')
   }
   model.pending.push({ id, releases: { ...releases } })
+}
+
+// The maintainer's manifest edit, not a changeset type, moves a candidate to a
+// later line. A major changeset on a candidate still starts its next candidate.
+export function startMajorLine(model, key, line) {
+  const old = model.versions[key]
+  assert('candidate' in old, 'only a candidate moves to a later major line')
+  assert(line > old.line, 'a major line only moves forward')
+  model.versions[key] = { line, candidate: 0, patch: 0 }
 }
 
 // Pending IDs and consumed IDs differ even when public versions match: a later
@@ -232,10 +274,10 @@ export function applyReleaseVersion(model, { exit = false } = {}) {
     const old = next.versions[key]
     if ('candidate' in old) {
       next.versions[key] = exit
-        ? [1, 0, 0]
+        ? [old.line, 0, 0]
         : type === 'patch'
-          ? { candidate: old.candidate, patch: old.patch + 1 }
-          : { candidate: old.candidate + 1, patch: 0 }
+          ? { ...old, patch: old.patch + 1 }
+          : { line: old.line, candidate: old.candidate + 1, patch: 0 }
     } else {
       const [major, minor, patch] = old
       next.versions[key] =
@@ -262,7 +304,7 @@ export function modelVersions(model) {
       key,
       Array.isArray(value)
         ? value.join('.')
-        : `1.0.0-rc.${value.candidate}${value.patch ? `.${value.patch}` : ''}`,
+        : `${value.line}.0.0-rc.${value.candidate}${value.patch ? `.${value.patch}` : ''}`,
     ]),
   )
 }

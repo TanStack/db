@@ -271,11 +271,13 @@ export function preparePublishReceiver(root, history) {
   const manifests = Object.keys(packageNames).map((key) => {
     const manifest = readJson(manifestPath(root, key))
     manifest.version =
-      key === 'db' || key === 'react'
+      key === 'db'
         ? history.candidate
-        : key === 'query'
-          ? '1.5.0'
-          : '1.2.0'
+        : key === 'react'
+          ? (history.reactCandidate ?? history.candidate)
+          : key === 'query'
+            ? '1.5.0'
+            : '1.2.0'
     writeJson(manifestPath(root, key), manifest)
     return manifest
   })

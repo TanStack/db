@@ -106,6 +106,7 @@ async function receiveHttp(history, observe) {
       ...(history.reactCandidate === undefined
         ? []
         : ['different-candidate-versions']),
+      ...(history.reactCandidate?.startsWith('2.') ? ['later-major-line'] : []),
       ...(history.currentCandidate === undefined
         ? []
         : ['mixed-current-and-missing']),
@@ -291,6 +292,8 @@ async function receiveHttp(history, observe) {
                 ),
               )
               reach.enter('different-candidate-versions')
+              if (history.reactCandidate.startsWith('2.'))
+                reach.enter('later-major-line')
             }
             const candidateExpected = expected.filter(({ name }) =>
               [packageNames.db, packageNames.react].includes(name),

@@ -23,6 +23,9 @@
  * a real registry. Successful partial publishes persist across one retry;
  * manifest/pre-state restoration is compared after each attempt.
  *
+ * A react candidate on major line 2 beside a line-1 db candidate (maintainer
+ * decision 2026-12-16) crosses the same registry and failure histories.
+ *
  * This finite grammar crosses numeric candidate boundaries, stable/only-RC/
  * empty/already-current registry histories and failure in either publish phase.
  * An already-current workspace cannot have an attempted publish failure, so
@@ -61,6 +64,7 @@ async function receiveCommand(history, observe) {
       ...(history.registry === 'current'
         ? ['already-current']
         : ['new-version']),
+      ...(history.reactCandidate === undefined ? [] : ['later-major-line']),
     ],
     observe,
   )
@@ -135,6 +139,7 @@ async function receiveCommand(history, observe) {
       ),
     )
     reach.enter('registry-read')
+    if (history.reactCandidate !== undefined) reach.enter('later-major-line')
     const failures = requests.filter(
       (entry) => entry.type === 'publish' && !entry.success,
     )
