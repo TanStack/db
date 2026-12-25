@@ -1,7 +1,10 @@
 import { map, reduce, serializeValue } from '@tanstack/db-ivm'
 import { deepEquals } from '../../utils.js'
 import { getParentContextIdentity } from '../equality-value-identity.js'
-import { INCLUDES_ROUTING } from '../compiler/route-metadata.js'
+import {
+  INCLUDES_ROUTING,
+  stripInternalCallbackMetadata,
+} from '../compiler/route-metadata.js'
 import { codedMessage, devBuild } from '../../error-message.js'
 import type { ValueIdentity } from '../equality-value-identity.js'
 import type { CompilationResult } from '../compiler/index.js'
@@ -39,16 +42,35 @@ export function exposeRouting(pipeline: ResultStream): ResultStream {
   return pipeline.pipe(
     map(([key, rawTuple]) => {
       const tuple = rawTuple as ResultTuple
+      const rawValue: unknown = tuple[0]
+      let routing: IncludesRouting | undefined
+      let cleanValue: Record<PropertyKey, any> = tuple[0]
+      if (
+        rawValue != null &&
+        typeof rawValue === `object` &&
+        Object.hasOwn(rawValue, INCLUDES_ROUTING)
+      ) {
+        const record = rawValue as Record<PropertyKey, any>
+        routing = record[INCLUDES_ROUTING]
+        // tagSelectedRouting and fnSelect attach INCLUDES_ROUTING onto a
+        // freshly copied plain object; destructuring strips it once before
+        // downstream bucket reductions and keeps V8 fast properties.
+        if (
+          !Array.isArray(rawValue) &&
+          Object.getPrototypeOf(rawValue) === Object.prototype
+        ) {
+          const { [INCLUDES_ROUTING]: _routing, ...rest } = record
+          cleanValue = rest
+        } else {
+          cleanValue = stripInternalCallbackMetadata(rawValue) as Record<
+            PropertyKey,
+            any
+          >
+        }
+      }
       return [
         key,
-        [
-          tuple[0],
-          tuple[1],
-          tuple[2],
-          tuple[3],
-          tuple[0][INCLUDES_ROUTING],
-          tuple[4],
-        ],
+        [cleanValue, tuple[1], tuple[2], tuple[3], routing, tuple[4]],
       ]
     }),
   ) as unknown as ResultStream
