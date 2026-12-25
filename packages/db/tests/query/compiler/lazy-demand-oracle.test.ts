@@ -39,7 +39,7 @@
  * compares them with the complete input Map after every batch. It freezes
  * expected values before graph execution and makes no output-order promise.
  */
-import { D2, MultiSet, output } from '@tanstack/db-ivm'
+import { D2, output } from '@tanstack/db-ivm'
 import { describe, expect } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { createCollection } from '../../../src/collection/index.js'
@@ -1647,8 +1647,9 @@ describe(`compiled lazy demand oracle`, () => {
     | `single`
     | `compound-same-secondary`
     | `compound-distinct-secondary`
+    | `compound-nullable-secondary`
   type LiveInstanceOp =
-    | { op: `insert`; id: number; slot: 1 | 2; tag: `a` | `b` }
+    | { op: `insert`; id: number; slot: 1 | 2; tag: `a` | `b` | null }
     | { op: `delete`; id: number }
   type LiveInstanceHistory = {
     dateOffset: number
@@ -1666,7 +1667,7 @@ describe(`compiled lazy demand oracle`, () => {
       op: fc.constant(`insert` as const),
       id: fc.integer({ min: 1, max: 4 }),
       slot: fc.constantFrom<1 | 2>(1, 2),
-      tag: fc.constantFrom<`a` | `b`>(`a`, `b`),
+      tag: fc.constantFrom<`a` | `b` | null>(`a`, `b`, null),
     }),
     fc.record({
       op: fc.constant(`delete` as const),
@@ -1680,6 +1681,7 @@ describe(`compiled lazy demand oracle`, () => {
       `single`,
       `compound-same-secondary`,
       `compound-distinct-secondary`,
+      `compound-nullable-secondary`,
     ),
     batches: fc.array(
       fc.array(liveInstanceOpArb, { minLength: 1, maxLength: 3 }),
@@ -1689,35 +1691,44 @@ describe(`compiled lazy demand oracle`, () => {
 
   const liveInstanceTime = (history: LiveInstanceHistory, slot: 1 | 2) =>
     1_700_000_000_000 + history.dateOffset * 10_000 + slot * 1000
-  // The same-secondary shape pairs every row with one tag.
+  // The same-secondary shape pairs every row with one tag; the nullable shape
+  // keeps a null secondary, which the join cannot match.
   const liveInstanceTag = (
     shape: LiveInstanceShape,
-    tag: `a` | `b`,
-  ): `a` | `b` => (shape === `compound-same-secondary` ? `a` : tag)
+    tag: `a` | `b` | null,
+  ): `a` | `b` | null =>
+    shape === `compound-same-secondary`
+      ? `a`
+      : shape === `compound-nullable-secondary`
+        ? tag
+        : (tag ?? `b`)
 
   // Independent model: the Date times demand names after each batch, and the
   // states the history reaches. Reach is predicted from the plan's rows alone.
   const predictLiveInstances = (
     history: LiveInstanceHistory,
   ): LiveInstanceTrace => {
-    const live = new Map<number, { time: number; tag: `a` | `b` }>()
+    const live = new Map<number, { time: number; tag: `a` | `b` | null }>()
     const demanded: Array<Array<number>> = []
     const states = new Set<string>()
     if (history.joinType === `right`) states.add(`right join active side`)
+    // A row with a nullish component contributes no keyed demand.
+    const keyed = (row: { tag: `a` | `b` | null }) => row.tag !== null
     for (const batch of history.batches) {
       for (const op of batch) {
         if (op.op === `insert`) {
-          live.set(op.id, {
-            time: liveInstanceTime(history, op.slot),
-            tag: liveInstanceTag(history.joinShape, op.tag),
-          })
+          const tag = liveInstanceTag(history.joinShape, op.tag)
+          live.set(op.id, { time: liveInstanceTime(history, op.slot), tag })
+          if (tag === null)
+            states.add(`nullish secondary contributes no demand`)
           continue
         }
         const gone = live.get(op.id)
         if (gone === undefined) continue
         live.delete(op.id)
+        if (!keyed(gone)) continue
         const partners = [...live.values()].filter(
-          (row) => row.time === gone.time,
+          (row) => keyed(row) && row.time === gone.time,
         )
         if (partners.length === 0) continue
         if (history.joinShape === `single`) states.add(`single-date-retire`)
@@ -1728,9 +1739,11 @@ describe(`compiled lazy demand oracle`, () => {
       }
       if (batch.length >= 2 && live.size >= 2)
         states.add(`multi-row multi-delta batch`)
-      demanded.push([...new Set([...live.values()].map((row) => row.time))].sort(
-        (a, b) => a - b,
-      ))
+      demanded.push(
+        [
+          ...new Set([...live.values()].filter(keyed).map((row) => row.time)),
+        ].sort((a, b) => a - b),
+      )
     }
     return { demanded, states: [...states] }
   }
@@ -1739,21 +1752,21 @@ describe(`compiled lazy demand oracle`, () => {
     history: LiveInstanceHistory,
     observe: (checkpoint: string, value: unknown) => void,
   ): Promise<void> {
-    type Row = { id: number; day: Date; tag: `a` | `b` }
-    const left = createCollection<Row>({
+    type LiveRow = { id: number; day: Date; tag: `a` | `b` | null }
+    const left = createCollection<LiveRow>({
       id: `live-inst-l-${history.joinShape}-${history.dateOffset}`,
       getKey: (r) => r.id,
       sync: { sync: () => {} },
     })
-    const right = createCollection<Row>({
+    const right = createCollection<LiveRow>({
       id: `live-inst-r-${history.joinShape}-${history.dateOffset}`,
       getKey: (r) => r.id,
       sync: { sync: () => {} },
     })
     try {
       const graph = new D2()
-      const leftInput = graph.newInput<[number, Row]>()
-      const rightInput = graph.newInput<[number, Row]>()
+      const leftInput = graph.newInput<[number, LiveRow]>()
+      const rightInput = graph.newInput<[number, LiveRow]>()
       const callbacks: Record<string, LazyCollectionCallbacks> = {}
       const lazySources = new Set<string>()
       // The demand the callback last delivered, as sorted distinct Date times.
@@ -1805,15 +1818,15 @@ describe(`compiled lazy demand oracle`, () => {
 
       // The rows enter the active side: the right input for a right join.
       const input = history.joinType === `right` ? rightInput : leftInput
-      const model = new Map<number, Row>()
+      const model = new Map<number, LiveRow>()
       const observed: Array<Array<number>> = []
       for (const ops of history.batches) {
-        const batch: Array<[[number, Row], number]> = []
+        const batch: Array<[[number, LiveRow], number]> = []
         for (const op of ops) {
           const existing = model.get(op.id)
           if (op.op === `insert`) {
             if (existing) batch.push([[op.id, existing], -1])
-            const row: Row = {
+            const row: LiveRow = {
               id: op.id,
               day: new Date(liveInstanceTime(history, op.slot)),
               tag: liveInstanceTag(history.joinShape, op.tag),
@@ -1853,7 +1866,7 @@ describe(`compiled lazy demand oracle`, () => {
     law: {
       statement: `Public compileQuery setDemand callbacks receive Date keys equal by value to a live contributor's key after one of two equal-timestamp rows is deleted across single-column and compound joins (whether secondary keys match or differ); which of the equal Date instances is passed is unspecified.`,
       authority: `compileQuery public LazyCollectionCallbacks.setDemand contract in packages/db/src/query/compiler/joins.ts. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-22: demand promises the Date value only, since loadSubset sends values to a backend and object identity is not observable there.`,
-      limits: `Single-column, same-secondary compound, and distinct-secondary compound left and right joins over two Date timestamps, up to four row ids in up to six batches of one to three inserts or deletes. Instance identity is outside the law: if app code mutates a deleted row's Date object afterwards, the demand may carry the mutated value.`,
+      limits: `Single-column, same-secondary compound, distinct-secondary compound, and nullable-secondary compound left and right joins over two Date timestamps, up to four row ids in up to six batches of one to three inserts or deletes. Instance identity is outside the law: if app code mutates a deleted row's Date object afterwards, the demand may carry the mutated value.`,
     },
     owns: [`src/query/compiler/joins.ts`],
     histories: {
@@ -1866,6 +1879,7 @@ describe(`compiled lazy demand oracle`, () => {
         `distinct tuples sharing one value, then one deleted`,
         `multi-row multi-delta batch`,
         `right join active side`,
+        `nullish secondary contributes no demand`,
       ],
       constructed: [
         {
@@ -1937,6 +1951,20 @@ describe(`compiled lazy demand oracle`, () => {
           }),
         },
         {
+          name: `nullish secondary contributes no demand`,
+          enters: [`nullish secondary contributes no demand`],
+          build: (base): LiveInstanceHistory => ({
+            ...base,
+            joinShape: `compound-nullable-secondary`,
+            joinType: `left`,
+            batches: [
+              [{ op: `insert`, id: 1, slot: 1, tag: null }],
+              [{ op: `insert`, id: 2, slot: 1, tag: `a` }],
+              [{ op: `delete`, id: 2 }],
+            ],
+          }),
+        },
+        {
           name: `right join keeps the live Date value of its active side`,
           enters: [`right join active side`],
           build: (base): LiveInstanceHistory => ({
@@ -1998,8 +2026,28 @@ describe(`compiled lazy demand oracle`, () => {
           }),
       },
       {
+        name: `rejects demand for a tuple with a nullish component`,
+        history: { constructed: `nullish secondary contributes no demand` },
+        law: `live key demand value`,
+        corrupt: (trace) =>
+          trace.map((entry) => {
+            if (entry.checkpoint !== `result`) return entry
+            const value = entry.value as { demanded: Array<Array<number>> }
+            return {
+              ...entry,
+              value: {
+                demanded: value.demanded.map((times, index) =>
+                  index === 0 ? [0] : times,
+                ),
+              },
+            }
+          }),
+      },
+      {
         name: `rejects a multi-row batch that drops one live Date value`,
-        history: { constructed: `multi-row multi-delta batch keeps every live Date value` },
+        history: {
+          constructed: `multi-row multi-delta batch keeps every live Date value`,
+        },
         law: `live key demand value`,
         corrupt: (trace) =>
           trace.map((entry) => {
