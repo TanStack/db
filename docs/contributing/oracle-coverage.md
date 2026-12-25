@@ -2673,7 +2673,21 @@ anything, and leave nothing reading the source (maintainer decision, Kyle
 Mathews, 2026-12-21). The readers are read after the driver's scheduler is
 flushed and one task turn has passed, so a reader that the hook defers to a
 microtask or a 0 ms timer is seen; Angular's lazy signals throw at the first
-read of the hook's Collection, which the mount stage includes. Only the law's
+read of the hook's Collection, which the mount stage includes. Solid 2 (PR
+#1728, 2026-12-22) caught a bad first input in its Collection memo, where a
+throw would be wrapped by the runtime, and threw it only at the first data
+read: 8 of its 2379 conformance tests failed at the stage check, read
+instead of mount. Its hook now evaluates that memo once and throws a bad first
+input from the hook call, before it builds an observer or a live query; a
+later bad input keeps the last result and throws from the accessor. The gap
+check (`@tanstack/oracles` 0.0.8, seed 2541) judged that check's `if (false)`
+mutant, the original defect, `timeout`: the copy spent its 10 s work budget
+before its first reaching test ended. With TanStack/oracles#492 (not yet
+released), which runs a forced condition's affected tests first, the indexing
+oracle kills it in 1.4 s (`output-indexing-eager/none`). An explicit read of
+the memo before the check was dead, because Solid 2 runs a memo when it is
+created; its deletion passed all 33 indexing tests, and it was removed. Only
+the law's
 comparisons are marked as violations; the downstream rows and the result
 surface are premises. Fifteen calibrations, each naming the comparison that
 rejects it, reject a hook that drops both options, only the constructor or
@@ -5799,9 +5813,10 @@ window settled keeps it loading, a swap keeps it covered, and with an index a
 page move settles offline only when session 1 loaded that page with a cursor.
 The Electric witness adds on-demand must-refetch and checks that Electric
 writes nothing from a snapshot that answers after release. React
-(`useLiveSuspenseQuery-persisted-on-demand.test.tsx`) and Solid
-(`useLiveQuery-persisted-on-demand.test.tsx`) Suspense render a covered demand
-from a real persisted on-demand Collection on `node:sqlite`. Vue
+(`useLiveSuspenseQuery-persisted-on-demand.test.tsx`) Suspense renders a covered demand
+from a real persisted on-demand Collection on `node:sqlite`, and Solid's
+`<Loading>` does in the registered
+[`framework.solid.persisted-demand-coverage`](../../packages/solid-db/tests/persisted-demand-coverage-oracle.test.tsx). Vue
 (`useLiveQuery-persisted-on-demand.test.ts`), Svelte
 (`useLiveQuery-persisted-on-demand.svelte.test.ts`), and Angular
 (`injectLiveQuery-persisted-on-demand.test.ts`) witnesses observe `isReady`,
@@ -5905,7 +5920,9 @@ restarted over one persist directory, in the cloud-mobile job), React Native
 (an op-sqlite-shaped driver, in the cloud-mobile job), Expo (an expo-sqlite
 shim), and Tauri and Capacitor (their unit-suite SQLite stand-ins). The React,
 Solid, Vue, Svelte, and Angular witnesses run the covered, never-loaded, and
-failure histories through their own hook or primitive. With the contract's
+failure histories through their own hook or primitive; Solid's three are an
+`oracleProperty`, `framework.solid.persisted-demand-coverage`, whose limits
+the oracle file's header states. With the contract's
 session-2 source forced to a 60 s wait and an upstream that never answers,
 every host and framework reports violations on its covered histories. The
 OPFS witness also checks the guide's statement that a multi-tab coordinator
@@ -8388,6 +8405,40 @@ original 32-per-distinct-container work budget and preceding limits remain.
 The [compatibility record](oracle-reviews/2026-11-09-dependency-compatibility.md)
 separates original-code RED, repaired GREEN, hostile controls, and host limits.
 
+The Solid 2.0 migration (2026-11-24) moves this owner off the store. A result
+row is the Collection's own row behind one stable view, as the React, Vue and
+Svelte adapters serve their rows: nothing is copied, and a signal is made for
+a field by the first read of it in a tracking scope. The eight properties keep
+their laws, statements, histories and budgets; only the driver's host calls
+changed, and the shared-graph checker's calibration, once a property of its
+own that judged no production, is a `calibrations` entry of
+`solid.shared-graphs`: a mutant driver with one interior path of the
+expectation corrupted between intact extreme paths. Core evaluates a row's own accessors before it admits it, so an own
+accessor is refused where a signal would hold its value and is served live to
+every other read. The fixed-seed reach reports of the five
+`framework.solid.*` properties were identical to `main`'s under the oracle
+build of 2026-11-24; under `b3dbde0` ten of the thirteen lines are identical
+and three differ in counts only. The
+[Solid 2 record](oracle-reviews/2026-11-24-solid-2-row-view.md) holds source
+fingerprints, RED, GREEN, mutants, the gap report, size and cost.
+`solid.descriptor-visibility` declares a work bound of 1.03, the cost law the
+gap report's `extra-work` directives ask for (maintainer decision,
+2026-11-12): the key-list comparison, the field read and the descriptor lookup
+keep shortcuts that change no observation, and a mutant that makes a test of
+the property do more work fails under `work bound`. The gap report baselines
+`solid.shared-graphs` since its first wait asserts the length of the result
+array, never the array: the capture renders every value a matcher receives
+and forgets shared nodes on the way back up, so a shared graph rendered as a
+tree has 2^(depth + 1) - 1 nodes against a budget of 32 per distinct container
+(508 of 288 at shared depth 8, where a plain Vitest run passes). Two items
+stay open for a maintainer decision. First, no law of this owner tells a
+nested copy from a nested reference: both designs pass every law. A law is
+needed for one of the two designs, or an allowance for the other. Second, the
+gap report credits a kill to a law only, and three sites are reached by
+ordinary examples alone: an Array as the row itself, `in` on a root row view,
+and the read-only view. Those examples reject the mutants aimed there; laws
+for the sites, or an allowance, are a maintainer decision.
+
 **Compiled projection fields.** The [output shape owner](../../packages/db/tests/query/identity-output-shape-oracle.test.ts)
 compares original and shallow-copied conditional nodes in explicit joins at
 initial graph output and after a label change. A live query checks own data
@@ -8395,6 +8446,29 @@ descriptors and setter calls after preload and a synced update. It crosses flat
 and nested fields with writable data, getters and setters installed on
 `Object.prototype` after compilation. The [review](oracle-reviews/2026-12-12-joined-result-keys.md#compiler-fast-paths)
 bounds this to Core and to copies of the conditional node with constructed operands.
+
+**Persisted demand coverage, Solid (2026-12-16):**
+[`framework.solid.persisted-demand-coverage`](../../packages/solid-db/tests/persisted-demand-coverage-oracle.test.tsx)
+is Solid's registration of the shared [persisted demand coverage
+law](oracle-reviews/2026-10-20-on-demand-network-first-law.md), once three
+ordinary examples and now an `oracleProperty` that owns
+`src/useLiveQuery.ts#useLiveQuery`. The receiving contract's three filter
+histories, checkpoint records and judge (`coverageViolations`) are the shared
+ones; the file adds the Solid render path alone, `<Loading>` over
+`useLiveQuery` on a real `node:sqlite` database, and states no expected
+result. Its declared states are read from the plan and the driver's clock,
+never from the boundary's output: `covered load waits for the deadline`,
+`uncovered demand`, `upstream fails at once`; a run too slow for the first
+fails its reach instead of passing untested. Its calibration shows a demand
+settled that no session loaded, and the judge rejects it. Limits: one filter
+and one render path; the host judges query readiness, which the persisted
+wrapper's settlement feeds, not the wrapper's own timing; a wait that ends
+between the two checkpoints is not told from one that had ended before the
+first; an uncovered demand is judged while its upstream load is pending; a
+window history would need `recordData` to copy a cursor whole. Nothing here
+is skipped, narrowed or relaxed, so no decision is asked. Eight examples were removed from `useLiveQuery.test.tsx` that day, each observed by a named scenario or law at the same cut, and a ninth restored because nothing else observes its form of the switch (the record's ratchet section names them).
+On 2026-12-17 the ninth and the ratchet's remaining registrations were removed
+(see "Solid 2 unit tests removed").
 
 **Core source-field and destination preservation:** the maintainer authorized
 fixing the sibling Core boundary in this PR. The existing context-transport
@@ -9086,6 +9160,55 @@ Mathews (GitHub KyleAMathews), 2026-12-15: Solid's `data` throws to its
 boundary only while its live query was never ready, and a sync adapter's
 writes after its own `fail()` still apply.
 
+Solid 2 (PR #1728, decision by Kyle Mathews, GitHub KyleAMathews,
+2026-12-17): Solid 2 holds every signal write until it flushes, so no read
+within a tick sees a change before then. Its reads are judged after its
+flush, where its state changes, as a render-based hook's are after its
+render: the Solid driver declares no `synchronousReads`, and its
+`observeNow` reads after the `flush()` that applies an input change. Its
+`batch` is the synchronous run before that flush. A rejected input's report
+is also taken from a data read that throws, as Solid's `<Errored>` boundary
+sees it; the rows of that read are not judged. Evidence (2026-12-17, on
+`@tanstack/oracles` 0.0.7): on the Solid 2 hook as merged, the status laws
+failed 169 tests (no `isEnabled`; disabled `[]`, a Map and `null`; a throw
+after readiness; a cleaned-up supplied Collection read `ready`, because the
+eager `loaded()` gate preloaded it again; a rejected input read `disabled`
+and an `undefined` rejection went unreported). After the fixes Solid passes
+502, and React, Preact, Vue, Svelte and Angular still pass with the data-read
+report. Six mutants each fail it: a crash that throws after readiness (22),
+readiness counted only at the flush (4), a gate that preloads a cleaned-up
+Collection (34), a rejected input that drops its Collection (16), an
+`undefined` rejection left unreported (8), and disabled rows as `[]` (32).
+
+Solid 2 unit tests removed (PR #1728, decision by Kyle Mathews, GitHub
+KyleAMathews, 2026-12-17). The 55 Solid unit tests that the PR added or
+changed are removed rather than ported; they are in the history at commit
+`0a2e93bfa`. A port analysis that compared each test with the registered
+oracles, three hostile reviews of it, and a gap run of 355 mutants (209 killed
+by a law, 146 not) found this coverage that no oracle holds. Each item is
+open, with the oracle that owns it:
+
+- `solid.row-materialization`: the result array's readers (index, `length`,
+  keys) follow rows that join, leave and move, and not value changes, with
+  and without a window; `key in row` at each stage; a getter that publishes
+  to another row during a read (the re-entrant update bug class); `state`
+  equals the rows after any history; a row's own accessor refused before
+  publication; the result array refuses writes; publishing reads nothing
+  from an untouched row; the keyed view's identity, and its drop when the
+  source changes.
+- The status oracle: the value that `<Errored>` receives, for an Error, a
+  non-Error and an `undefined` cause.
+- A Solid gate owner, which does not exist yet: `loaded()` pending until the
+  first settle; `isPending(() => loaded())` while a changed input loads, with
+  the previous rows kept; a Loading owner that is disposed, a ready sibling,
+  and a superseded preload rejection. Such an owner needs the Solid driver to
+  fail on a reactive error that it now swallows.
+- No owner yet: a supplied Collection switched in the same turn to an
+  already-ready empty one shows no rows and an empty keyed state after the
+  flush. The PR's author restored this example on 2026-12-16 because no
+  shared scenario observes that form at that cut; it is removed with the
+  rest.
+
 Evidence (2026-12-14, local runs on `@tanstack/oracles` 0.0.6): React and
 Preact pass on unchanged production; Vue, Solid, Svelte and Angular fail it
 (no `isEnabled`; disabled `[]` and an empty Map; Angular reads `idle` with no
@@ -9214,6 +9337,11 @@ query (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-17). Dropping
 `deps.forEach(toValue)` in Vue, or Svelte's dependency reads, fails it
 (15 units each); that closes #2590's dependency-list row.
 
+Solid 2 (PR #1728, 2026-12-17): the Solid 2 hook passes the query identity
+laws on the merged branch (531 tests) with no change to its driver. A mutant
+whose rejected input stops throwing and serves the previous query's rows
+fails 34 tests across all five laws.
+
 Histories mount a controllable binding and change its input up to three
 times, or mount one callback or config input, over A and C under their own
 IDs and B under A's ID; steps filter structurally or with `fn.where`, join A
@@ -9255,6 +9383,13 @@ scenarios (`live-insert`, `live-update`, `live-delete`, `orderby`,
 people and issues and apply up to four writes; eight constructed histories
 enter its fifteen states. Dropping Vue's keyed-map updates fails 7 units,
 dropping its deletes 14.
+
+Solid 2 (PR #1728, 2026-12-18): the Solid 2 hook passes all 32 binding rows
+tests on the merged branch with no change to its driver. A mutant whose
+result array relays its slots only when the row count changes, so a move,
+a swap or a replaced row under the same count goes unseen, fails 16 of them,
+among them the order-only move, the join and include issue moves, the
+groupBy team change and the optimistic insert.
 
 The rows a query computes are core's: the `nested-aggregates` scenario's
 engine claim (a left join to a grouped subquery leaves a missing group's

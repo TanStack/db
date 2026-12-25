@@ -307,7 +307,7 @@ export interface LiveQueryHandle {
   flush: () => Promise<void>
   /**
    * Run a state-mutating callback inside the framework's update scope, then
-   * settle (React `act`, Vue `nextTick`, Svelte `flushSync`, Solid `batch`).
+   * settle (React `act`, Vue `nextTick`, Svelte `flushSync`, Solid `flush`).
    * Needed when a mutation notifies synchronously, e.g. optimistic actions.
    */
   apply: (fn: () => void) => Promise<void>
@@ -336,7 +336,7 @@ export interface ControllableHandle<P> extends LiveQueryHandle {
    * The `data` value the binding left published at the end of each
    * synchronous turn since mount, in order. Drivers record at their
    * framework's publication points (React and Preact commits, Vue pre-flushes,
-   * Svelte pre-effects, Solid render effects, Angular effects) through
+   * Svelte pre-effects, Solid effects at its flush, Angular effects) through
    * `publication-log.ts`, which keeps the last value of each turn: a value
    * replaced within one turn is never painted. A law about what a swap may
    * show reads these, not only the value after `setParam` settles.
@@ -375,15 +375,18 @@ export interface LiveQueryDriver {
    * Native cut where setParam invokes its optional synchronous observation.
    * The callback reads the real handle; it runs before setParam's final settle.
    * Angular exposes synchronous Signal reads before effects, Vue nextTick,
-   * Solid synchronous propagation, Svelte flushSync, and React/Preact a
+   * Solid's flush, Svelte flushSync, and React/Preact a
    * committed synchronous rerender. These cuts are not interchangeable.
    */
   parameterObservationCut: string
   /**
    * Whether the hook's result can be read at any moment and shows the
-   * binding's state then (signals, computed values and getters: Vue, Solid,
+   * binding's state then (signals, computed values and getters: Vue,
    * Svelte, Angular). A render-based hook (React, Preact) shows its last
-   * render, so only its renders are reads.
+   * render, so only its renders are reads. Solid 2 holds every signal write
+   * until it flushes, so a read within one tick shows the last flush's state
+   * and only reads after a flush are judged (decision by Kyle Mathews,
+   * 2026-12-17).
    */
   synchronousReads: boolean
   /** Public disabled data/state policy, not inferred from observed output. */
@@ -481,8 +484,8 @@ export interface LiveQueryDriver {
    */
   /**
    * Run `update` inside one synchronous framework update, so the framework
-   * reacts once to everything it changes (Solid's `batch`). A driver whose
-   * framework has no such scope leaves this out.
+   * reacts once to everything it changes (a synchronous run before Solid's
+   * flush). A driver whose framework has no such scope leaves this out.
    */
   batch?: (update: () => void) => void
   /**
@@ -530,7 +533,7 @@ export interface LiveQueryDriver {
    * How the adapter surfaces a query error (the status oracle's rows law):
    * - `flag` (default): a readable `isLoadingError`/`status === 'error'` on the result.
    * - `throw`: reading the errored result throws, for a framework error boundary
-   *   to catch (e.g. Solid's `createResource`/`<ErrorBoundary>` model).
+   *   to catch (e.g. Solid's `<Errored>` boundary).
    */
   errorSurface?: `flag` | `throw`
   features?: {

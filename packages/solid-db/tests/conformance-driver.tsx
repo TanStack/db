@@ -23,8 +23,13 @@ import {
   localOnlyCollectionOptions,
   sum,
 } from '@tanstack/db'
-import { batch, createRenderEffect, createRoot, createSignal } from 'solid-js'
-import { createStore } from 'solid-js/store'
+import {
+  createEffect,
+  createRoot,
+  createSignal,
+  createStore,
+  flush,
+} from 'solid-js'
 import { useLiveQuery } from '../src/useLiveQuery'
 import { createPublicationLog } from '../../db/tests/conformance/publication-log'
 import { conformanceSources } from '../../db/tests/conformance/source-handles'
@@ -73,9 +78,9 @@ export function makeHandle(
         health: result?.health,
       })
     },
-    // The hook's flags, `state` and `collection` are getters that do not
-    // read the resource, so they stay readable when reading `data` throws for
-    // an <ErrorBoundary>. They are read first, and a throw from `data` is
+    // The hook's flags, `state` and `collection` are their own reactive
+    // values, so they stay readable when reading `data` throws for an
+    // <Errored> boundary. They are read first, and a throw from `data` is
     // returned as `dataError` beside them.
     rows() {
       const result = getResult()
@@ -178,7 +183,9 @@ function mountControllable<P>(
   initial: P,
   opts?: { pool?: PooledLiveQueries; gcTime?: number },
 ): ControllableHandle<P> {
-  const [param, setParam] = createSignal<P>(initial)
+  // A parameter is data. Solid 2 reads a function value as the writable
+  // derived form, so the signal holds `unknown` and narrows at its reads.
+  const [param, setParam] = createSignal<unknown>(initial)
   const published = createPublicationLog()
   const record = !unrecorded
   unrecorded = false
@@ -187,17 +194,22 @@ function mountControllable<P>(
       opts !== undefined && Object.keys(opts).length > 0
         ? // Reading param() in the config accessor makes Solid recompute on change.
           useLiveQuery(() => {
-            const value = param()
+            const value = param() as P
             return { ...opts, query: (q: any) => build(q, value) }
           })
         : // Reading param() inside the query fn makes Solid recompute on change.
-          useLiveQuery((q: any) => build(q, param()))
-    // Solid renders the value each render effect reads. At `error` or
-    // `crashed` the read throws for an <ErrorBoundary> (`errorSurface`), which
-    // renders no rows.
+          useLiveQuery((q: any) => build(q, param() as P))
+    // Each value the binding publishes is recorded. The copy reads the rows
+    // and the keyed map's values, so it belongs to the tracked phase; Solid 2
+    // runs the effect at the flush after a change. At `error` or `crashed`
+    // before readiness the read throws for an <Errored> boundary
+    // (`errorSurface`), which renders no rows. An error the effect does not
+    // catch must not escape: Solid 2 answers it by halting the reactive
+    // system.
     if (record)
-      createRenderEffect(() =>
-        published.record(paintedData(query), query.state, query.status),
+      createEffect(
+        () => published.record(paintedData(query), query.state, query.status),
+        { effect: () => {}, error: () => {} },
       )
     return query
   })
@@ -209,16 +221,17 @@ function mountControllable<P>(
     statusPublications: published.statusValues,
     async setParam(next: P, observe?: () => void, observeNow?: () => void) {
       const unchanged = Object.is(next, param())
-      // Inside one batch, as an event handler's updates run: a read here
-      // comes before Solid runs the binding's effects.
-      batch(() => {
-        setParam(() => next)
-        observeNow?.()
-      })
+      setParam(() => next)
+      // Solid 2 holds every write until it flushes, and no read sees the
+      // change before then. Its flush is the commit point: the first read
+      // after the change follows it, as a render-based hook's reads follow
+      // its committed rerender.
+      flush()
+      observeNow?.()
       observe?.()
-      // Only the render effect records a change's publications. An
-      // unchanged input publishes nothing new: the binding keeps showing
-      // its last value, which the log repeats for that step.
+      // Only the effect records a change's publications. An unchanged input
+      // publishes nothing new: the binding keeps showing its last value,
+      // which the log repeats for that step.
       if (unchanged)
         published.record(
           paintedData(getResult()),
@@ -242,15 +255,18 @@ function paintedData(query: () => unknown): unknown {
 export const solidDriver: LiveQueryDriver = {
   name: `solid`,
   publishesLiveRows: true,
-  parameterObservationCut: `synchronous reactive propagation`,
-  synchronousReads: true,
-  batch,
+  parameterObservationCut: `the flush after the input change`,
+  // Solid 2 holds a signal write until it flushes, so every read within one
+  // tick shows the state the last flush committed; the flush is where the
+  // binding's state changes. Reads are judged there, not right after a
+  // synchronous step (decision by Kyle Mathews, 2026-12-17).
+  synchronousReads: false,
+  // Solid 2 holds every write of a synchronous run until it flushes, so the
+  // run is one framework update.
+  batch: (update) => update(),
   rejectedInputReads: `last snapshot`,
-  // Solid's runtime wraps a thrown value that is not an Error before any
-  // computation or error boundary sees it (decision 19's Solid amendment).
-  rejectionReport: `the value or an Error caused by it`,
-  // A root runs its effects before `createRoot` returns, so a read after
-  // mount would follow them; a component body reads before them.
+  // A component body reads the hook before Solid runs the binding's first
+  // effects; the setup read takes that cut.
   mountWithSetupRead(run, atSetup) {
     setupRead = atSetup
     try {
@@ -265,7 +281,8 @@ export const solidDriver: LiveQueryDriver = {
   ops: { eq, gt, count, sum, coalesce, groupKeys, createOptimisticAction },
   indexTypes: { basic: BasicIndex, btree: BTreeIndex },
   ...sources,
-  wrapSnapshotValue: <T extends object>(value: T) => createStore(value)[0],
+  wrapSnapshotValue: <T extends object>(value: T) =>
+    createStore(value as Record<PropertyKey, unknown>)[0] as T,
   mount,
   mountControllable,
   mountControllableUnread(build, initial, opts) {
@@ -275,10 +292,10 @@ export const solidDriver: LiveQueryDriver = {
   mountCollection,
   mountConfig,
   mountDisabled,
-  // solid-db routes errors through its createResource/Suspense path: reading an
-  // errored query throws (CollectionStateError) for an <ErrorBoundary> to catch,
-  // rather than exposing a readable isLoadingError flag. That's a framework idiom, not a
-  // gap: the status oracle accepts a throw from a data read at `error` or `crashed`.
+  // Reading the accessor of a query whose first load failed, or whose
+  // Collection crashed before it was ever ready, throws an Error for an
+  // <Errored> boundary to catch. That is Solid's error idiom, not a gap: the
+  // status oracle accepts a throw from a data read at `error` or `crashed`.
   errorSurface: `throw`,
   limits: [],
   features: { serverSnapshot: false, suspense: true, pooledEqFilters: true },
