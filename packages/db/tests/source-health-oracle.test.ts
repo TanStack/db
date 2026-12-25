@@ -7646,6 +7646,18 @@ async function runLazyHistory(
             `${label}: keys the truncate replay did not request`,
           ).toEqual([]),
         )
+      // The reverse: a truncate replay asks again only for retained demand
+      // (ARCHITECTURE, "Request data is immutable": "A truncate replay asks again
+      // for each retained demand"), so a key the query released is not requested.
+      if (truncates && (model.gate === `ready` || model.gate === `loading`))
+        oracleAssertion(`runLazyHistory:replayRetained`, () =>
+          expect(
+            [
+              ...new Set(stepRequests.flatMap((request) => [...request.keys])),
+            ].filter((key) => !model.demand.held.has(key)),
+            `${label}: the truncate replay requested a released key`,
+          ).toEqual([]),
+        )
       deriveDemandGate(model)
       observeStep?.(index, {
         status: query.status,
@@ -9057,6 +9069,21 @@ describe(`lazy join demand grammar`, () => {
   // keys and a parent leaves it with no key added: parent 2 and a churn that
   // retires 1 for 3 make one segment {2, 3}; unparent 3 narrows it to {2}, and
   // the truncate replays that narrowed request data.
+  // Replacing a narrowed child-filtered acquisition: after the narrowing above,
+  // churn to parent 1 replaces the narrowed segment, and the truncate replays
+  // what the query retains. A demand whose narrowed where is not linked to its
+  // segment is still replayed for the released key 2.
+  const childFilterReplacePrefix: { steps: ReadonlyArray<LazyStep> } = {
+    steps: [
+      { kind: `parent`, key: 2 },
+      { kind: `churn`, retire: 1, key: 3 },
+      { kind: `unparent`, key: 3 },
+      // The first replay asks for the narrowed request data.
+      { kind: `truncate` },
+      { kind: `churn`, retire: 2, key: 1 },
+      { kind: `truncate` },
+    ],
+  }
   const childFilterNarrowPrefix: { steps: ReadonlyArray<LazyStep> } = {
     steps: [
       { kind: `parent`, key: 2 },
@@ -9186,6 +9213,7 @@ describe(`lazy join demand grammar`, () => {
     },
     unparentInErrorPrefix,
     childFilterNarrowPrefix,
+    childFilterReplacePrefix,
   ]
   // The driver options a lazy history runs under, by name.
   type LazyOptions = {
@@ -9368,6 +9396,14 @@ describe(`lazy join demand grammar`, () => {
           build: ([steps, options]: LazyHistory): LazyHistory => [
             { prefix: unparentInErrorPrefix, rest: steps.rest },
             options,
+          ],
+        },
+        {
+          name: `replacing a narrowed child-filtered acquisition`,
+          enters: [childFilterNarrowState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: childFilterReplacePrefix, rest: steps.rest },
+            { ...options, childFilter: true },
           ],
         },
         {
