@@ -57,9 +57,6 @@ export interface OptimizationResult<TKey> {
   isExact: boolean
 }
 
-// Rechecking this many rows costs less than one read of a broad range.
-const MAX_RECHECKED_KEYS = 64
-
 type IndexedMatch<TKey> = {
   matchingKeys: KeyBucket<TKey>
   isExact: boolean
@@ -525,13 +522,13 @@ function optimizeLogicalExpression<
 ): IndexedMatch<TKey> | undefined {
   const matchingSets: Array<KeyBucket<TKey>> = []
   const conjunction = expression.name === `and`
-  // When an equality leaves few rows, the caller rechecks those. Gathering a
-  // range's keys first could visit every row and exclude no more.
-  const selectiveKeys =
-    conjunction &&
-    lookupSelectiveKeys(expression, collection, undefined, MAX_RECHECKED_KEYS)
-  if (selectiveKeys)
-    return { matchingKeys: new Set(selectiveKeys), isExact: false }
+  // When an equality leaves few of the rows, the caller rechecks those.
+  // Gathering a range's keys first could visit every row and exclude no more.
+  const maxKeys = Math.min((collection as { size?: number }).size! / 8, 64)
+  if (conjunction && maxKeys >= 1) {
+    const keys = lookupSelectiveKeys(expression, collection, undefined, maxKeys)
+    if (keys) return { matchingKeys: new Set(keys), isExact: false }
+  }
 
   let coveredArgIndices: Set<number> | undefined
   let isExact = true
