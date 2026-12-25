@@ -3,8 +3,8 @@ import {
   distinct,
   filter,
   join,
+  keyedReduce,
   map,
-  reduce,
   serializeValue,
 } from '@tanstack/db-ivm'
 import {
@@ -203,23 +203,38 @@ function attachInlineInclude(
   valueIdentity: ValueIdentity,
 ): ResultStream {
   const bucketValues = bucketRows.pipe(
-    reduce((values: Array<[BucketRow, number]>) => {
-      const rows: Array<BucketRow> = []
-      for (const [row, multiplicity] of values) {
-        if (multiplicity < 0) {
-          throw new Error(
-            devBuild() && process.env.NODE_ENV !== `production`
-              ? `Materialization bucket row has negative multiplicity`
-              : codedMessage(157),
-          )
-        }
-        for (let index = 0; index < multiplicity; index++) rows.push(row)
-      }
-      if (rows.length === 0) return []
-
-      rows.sort(compareBucketRows)
-      return [[{ value: materializeRows(rows, include) }, 1]]
+    map(([bucketKey, row]) => {
+      const pk = row[0]
+      const slotKey =
+        typeof pk === `number` ||
+        typeof pk === `bigint` ||
+        (typeof pk === `string` && pk.charCodeAt(0) !== 0)
+          ? pk
+          : `\0${serializeValue(pk)}`
+      return [bucketKey, [slotKey, row]] as [
+        string,
+        [string | number | bigint, BucketRow],
+      ]
     }),
+    keyedReduce<string, string | number | bigint, BucketRow, { value: unknown }>(
+      (values) => {
+        const rows: Array<BucketRow> = []
+        for (const [row, multiplicity] of values) {
+          if (multiplicity < 0) {
+            throw new Error(
+              devBuild() && process.env.NODE_ENV !== `production`
+                ? `Materialization bucket row has negative multiplicity`
+                : codedMessage(157),
+            )
+          }
+          for (let index = 0; index < multiplicity; index++) rows.push(row)
+        }
+        if (rows.length === 0) return undefined
+
+        rows.sort(compareBucketRows)
+        return { value: materializeRows(rows, include) }
+      },
+    ),
   )
   const routedParents = parentPipeline.pipe(
     map(([parentKey, rawTuple]) => {

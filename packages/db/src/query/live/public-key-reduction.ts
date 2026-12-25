@@ -1,4 +1,4 @@
-import { map, reduce, serializeValue } from '@tanstack/db-ivm'
+import { keyedReduce, map, serializeValue } from '@tanstack/db-ivm'
 import { deepEquals } from '../../utils.js'
 import { getParentContextIdentity } from '../equality-value-identity.js'
 import { INCLUDES_ROUTING } from '../compiler/route-metadata.js'
@@ -64,21 +64,51 @@ export function canonicalizeByPublicKey(
     map(([internalKey, rawTuple]) => {
       const tuple = rawTuple as ResultTuple
       const publicKey = getKey ? getKey(tuple[0]) : (tuple[5] ?? internalKey)
+      // Use primitive root keys directly as Map keys (SameValueZero matches
+      // serializeValue's -0/NaN semantics without string serialization).
+      // Strings starting with '[' fall back to serializeValue so they can
+      // never collide with serialized non-primitive keys.
       const relationKey =
         scope === `root`
-          ? serializeValue([`root`, publicKey])
+          ? typeof publicKey === `number` ||
+            (typeof publicKey === `string` && publicKey.charCodeAt(0) !== 91)
+            ? publicKey
+            : serializeValue([`root`, publicKey])
           : serializeValue([
               routeKey(tuple[2], tuple[3], valueIdentity),
               publicKey,
             ])
-      return [relationKey, { publicKey, tuple }] as [string, CanonicalResult]
+      const slotKey =
+        typeof internalKey === `number` ||
+        typeof internalKey === `bigint` ||
+        (typeof internalKey === `string` && internalKey.charCodeAt(0) !== 0)
+          ? internalKey
+          : `\0${serializeValue(internalKey)}`
+      return [relationKey, [slotKey, { publicKey, tuple }]] as [
+        unknown,
+        [string | number | bigint, CanonicalResult],
+      ]
     }),
-    reduce((values: Array<[CanonicalResult, number]>) => {
-      const totalMultiplicity = values.reduce(
-        (total, [, multiplicity]) => total + multiplicity,
-        0,
-      )
-      if (totalMultiplicity === 0) return []
+    keyedReduce<
+      unknown,
+      string | number | bigint,
+      CanonicalResult,
+      CanonicalResult
+    >((values) => {
+      if (values.length === 0) return undefined
+      if (values.length === 1) {
+        const [visible, multiplicity] = values[0]!
+        if (multiplicity > 0) return visible
+        if (multiplicity === 0) return undefined
+      }
+
+      let totalMultiplicity = 0
+      let visible: CanonicalResult | undefined
+      for (const [candidate, multiplicity] of values) {
+        totalMultiplicity += multiplicity
+        if (visible === undefined && multiplicity > 0) visible = candidate
+      }
+      if (totalMultiplicity === 0) return undefined
       if (totalMultiplicity < 0) {
         throw new Error(
           devBuild() && process.env.NODE_ENV !== `production`
@@ -86,8 +116,6 @@ export function canonicalizeByPublicKey(
             : codedMessage(154),
         )
       }
-
-      const visible = values.find(([, multiplicity]) => multiplicity > 0)?.[0]
       if (!visible) {
         throw new Error(
           devBuild() && process.env.NODE_ENV !== `production`
@@ -101,7 +129,7 @@ export function canonicalizeByPublicKey(
         assertCongruentContributors(visible, candidate)
       }
 
-      return [[visible, 1]]
+      return visible
     }),
     map(([relationKey, { publicKey, tuple }]) => [
       scope === `root` ? publicKey : relationKey,
@@ -114,6 +142,7 @@ function assertCongruentContributors(
   left: CanonicalResult,
   right: CanonicalResult,
 ): void {
+  if (left === right) return
   const [leftValue, leftOrder, leftCorrelation, leftContext, leftRouting] =
     left.tuple
   const [rightValue, rightOrder, rightCorrelation, rightContext, rightRouting] =
