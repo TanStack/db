@@ -119,6 +119,10 @@ export class BTreeIndex<
       this.add(key, newItem)
       return
     }
+    const wasIndexed = this.indexedKeys.has(key)
+    if (Object.is(oldValue, newValue) && wasIndexed) {
+      return
+    }
     const oldExact = normalizeValue(oldValue)
     const newExact = normalizeValue(newValue)
     const group = this.valueMap.get(newExact)
@@ -132,8 +136,10 @@ export class BTreeIndex<
       this.addRangeValue(newValue)
       return
     }
-    this.removeFromBucket(key, oldExact)
-    this.removeRangeValue(oldValue)
+    if (wasIndexed) {
+      this.removeFromBucket(key, oldExact)
+      this.removeRangeValue(oldValue)
+    }
     this.addToBucket(key, newValue, newExact)
     this.addRangeValue(newValue)
     this.indexedKeys.add(key)
