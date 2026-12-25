@@ -724,11 +724,18 @@ oracleProperty({
             serverRows.set(step.key, value)
           }
           const receipt = sync.commit()
+          // A held receipt is pending until its write is visible. Judge it
+          // after a fixed number of turns, while the hold is still active: a
+          // receipt that settles earlier is a violation, whatever its value.
+          const pendingReceipt =
+            index === 0 && receipt !== true
+              ? !(await withinTurns(receipt, 10))
+              : receipt !== true
           capture(
             `source commit ${index}`,
             index === 0
               ? {
-                  pendingReceipt: receipt !== true,
+                  pendingReceipt,
                   retainedRow: collection.has(step.key),
                 }
               : undefined,
@@ -797,7 +804,7 @@ oracleProperty({
       ],
     },
     {
-      name: `rejects a deletion without the controlled publication hold`,
+      name: `rejects an early-fulfilled receipt while the publication hold is active`,
       law: `accepted source baseline`,
       history: {
         constructed: `a source deletion stays ahead of its publication`,

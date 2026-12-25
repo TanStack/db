@@ -95,6 +95,8 @@ export type CollectionSubscriptionOptions = {
   deferAcquisition?: boolean
   /** Start sync, then return the ownership notification for a live resumption. */
   onResumeAcquisition?: () => () => void
+  /** Notify the changes manager when truncate/cleanup stale rows require broadcast. */
+  onNeedsBroadcast?: () => void
   /** The live query or Effect this subscription reads for. */
   owner?: CollectionDependent
   /** The subscriber drops its rows when the Collection is cleaned up. */
@@ -369,6 +371,11 @@ export class CollectionSubscription
     if (replays) this.handleTruncate(true)
   }
 
+  /** Whether this subscription reads an eager (non-on-demand) source collection. */
+  get isEagerSync(): boolean {
+    return this.collection.config.syncMode !== `on-demand`
+  }
+
   /** Whether a truncate acquires this subscription's demand again. */
   private replaysDemand(): boolean {
     // Eager demand is satisfied by source readiness, even when the adapter
@@ -399,10 +406,16 @@ export class CollectionSubscription
         this.publishedRows = new Map()
         this.sentKeys = new Set()
         this.stalePublishedRows = new Map()
-      } else this.stalePublishedRows = new Map(this.publishedRows)
+      } else {
+        this.stalePublishedRows = new Map(this.publishedRows)
+        if (this.stalePublishedRows.size > 0) {
+          this.options.onNeedsBroadcast?.()
+        }
+      }
     }
     this.pendingLoadSubsetParticipants.clear()
 
+    let removedStarting: Set<SubsetDemand> | undefined
     for (const demand of [...this.subsetDemands]) {
       if (!reload || demand.acquisitionState === `starting`) {
         demand.initialResult?.reject(new LoadSubsetOperationAbortedError())
@@ -411,11 +424,23 @@ export class CollectionSubscription
       if (demand.acquisitionState === `starting`) {
         const index = this.subsetDemands.indexOf(demand)
         if (index !== -1) this.subsetDemands.splice(index, 1)
+        demand.replaces = undefined
+        ;(removedStarting ??= new Set()).add(demand)
       } else {
         demand.acquisitionState = `detached`
         demand.acquisition = {
           options: demand.requestOptions,
           syncRunGeneration: demand.acquisition.syncRunGeneration,
+        }
+      }
+    }
+    if (removedStarting) {
+      for (const active of this.subsetDemands) {
+        if (active.replaces) {
+          const remaining = active.replaces.filter(
+            (dep) => !removedStarting.has(dep),
+          )
+          active.replaces = remaining.length > 0 ? remaining : undefined
         }
       }
     }
@@ -452,10 +477,7 @@ export class CollectionSubscription
     }
     // Eager demand is satisfied by the complete ready snapshot, never by a
     // subset acquisition or the partial state of a loading sync run.
-    if (
-      this.collection.config.syncMode !== `on-demand` &&
-      this.collection.status !== `ready`
-    ) {
+    if (this.isEagerSync && this.collection.status !== `ready`) {
       return
     }
 
@@ -599,7 +621,16 @@ export class CollectionSubscription
     const hadPreviousAcquisition = demand.acquisitionState === `active`
     demand.acquisitionState = `detached`
     if (hadPreviousAcquisition) this.releaseAcquisition(previous)
-    if (!isCurrent() || demand.requestOptions.signal?.aborted) return
+    // A Collection whose sync run has no loader (cleaned up, or retired by a
+    // reload) acquires nothing: the demand stays detached for the next sync
+    // run. `loadSubset` answers `true` without a loader, which would read as
+    // an acquisition.
+    if (
+      !isCurrent() ||
+      demand.requestOptions.signal?.aborted ||
+      this.collection._sync.syncLoadSubsetFn === null
+    )
+      return
 
     const next = this.createSubsetAcquisitionRecord(demand.requestOptions)
     next.attempt = attempt
@@ -683,7 +714,11 @@ export class CollectionSubscription
     const settle = () => this.settleTruncateReplay(replayState, pending)
     // After the step that aborted it, as a settlement would be.
     onAbortBeforeSettled(signal, result, () => {
-      if (replayState.currentAttempt === attempt)
+      if (
+        this.truncateReplayState === replayState &&
+        replayState.currentAttempt === attempt &&
+        this.subsetDemands.includes(demand)
+      )
         replayState.unloaded.add(demand)
       queueMicrotask(settle)
     })
@@ -709,6 +744,7 @@ export class CollectionSubscription
     const replayState = this.truncateReplayState
     if (!replayState) return
     replayState.failures.delete(demand)
+    replayState.unloaded.delete(demand)
     for (const pending of replayState.pending) {
       if (pending.demand === demand) {
         replayState.pending.delete(pending)
@@ -938,10 +974,16 @@ export class CollectionSubscription
     this.loadedInitialState = false
   }
 
+  /** @internal True while cleanup/truncate reconciliation requires seeing every source batch. */
+  public get requiresBroadcastEvents(): boolean {
+    return this.isBufferingForTruncate || this.stalePublishedRows.size > 0
+  }
+
   /** One replay state; only direct subscribers buffer a private replacement. */
   private createTruncateReplayState(
     privateRows: () => Map<string | number, object>,
   ): TruncateReplayState {
+    this.options.onNeedsBroadcast?.()
     return {
       syncRunGeneration: this.collection._sync.getSyncRunGeneration(),
       publicationState: {
@@ -1136,7 +1178,7 @@ export class CollectionSubscription
   ): SubsetAcquisitionRecord {
     // Detached demand has no physical work. Eager sync never passes subset
     // options to an adapter. Neither needs an abortable acquisition yet.
-    if (detached || this.collection.config.syncMode !== `on-demand`) {
+    if (detached || this.isEagerSync) {
       return {
         options: requestOptions,
         syncRunGeneration: this.collection._sync.getSyncRunGeneration(),
@@ -1486,6 +1528,30 @@ export class CollectionSubscription
   }
 
   /**
+   * Logical demand for `where` now requests `next`: a replay or a reload loads
+   * only `next`'s keys. The active acquisition is unchanged until it is released,
+   * so a partial shrink keeps its coverage without a new request.
+   */
+  narrowSnapshot(
+    where: BasicExpression<boolean>,
+    next: BasicExpression<boolean>,
+  ): void {
+    // The controller narrows only a kept segment, and a kept segment's demand
+    // is always held here (cleanup detaches demand, never drops it while a
+    // segment keeps it), so the lookup cannot miss.
+    const demand = this.subsetDemands.find((candidate) =>
+      this.requestedWhere(candidate, where),
+    )!
+    // The request data combines the subscription's own filter as requestSnapshot does.
+    const subWhere = this.options.whereExpression
+    const requestOptions = {
+      ...demand.requestOptions,
+      where: subWhere ? and(subWhere, next) : next,
+    }
+    this.requestedSubsetWhere.set(requestOptions, next)
+    demand.requestOptions = requestOptions
+  }
+  /**
    * @internal The snapshot for `where` replaces those for `replaced` for
    * their owner, which releases them once it applies. Until then they keep
    * their older work in the replay.
@@ -1534,7 +1600,9 @@ export class CollectionSubscription
   private releaseDemands(demands: Array<SubsetDemand>): void {
     const replayState = this.truncateReplayState
     const releaseCallbacks: Array<() => void> = []
+    const released = new Set(demands)
     for (const demand of demands) {
+      demand.replaces = undefined
       const acquisition = demand.acquisition
       this.subsetDemands.splice(this.subsetDemands.indexOf(demand), 1)
       demand.initialResult?.reject(new LoadSubsetOperationAbortedError())
@@ -1543,6 +1611,14 @@ export class CollectionSubscription
       // from unload joins this replacement before completion.
       if (demand.acquisitionState === `active`)
         releaseCallbacks.push(() => this.releaseAcquisition(acquisition))
+    }
+    for (const active of this.subsetDemands) {
+      if (active.replaces) {
+        const remaining = active.replaces.filter(
+          (demand) => !released.has(demand),
+        )
+        active.replaces = remaining.length > 0 ? remaining : undefined
+      }
     }
     runAllCallbacks([
       ...releaseCallbacks,
@@ -1574,6 +1650,9 @@ export class CollectionSubscription
       return
     this.discardTruncateReplay()
     this.stalePublishedRows = new Map(this.publishedRows)
+    if (this.stalePublishedRows.size > 0) {
+      this.options.onNeedsBroadcast?.()
+    }
     this.restorePublishedSnapshotTracking()
     this.options.truncateReplayPublication?.succeed()
   }
@@ -1761,10 +1840,7 @@ export class CollectionSubscription
     }
     // Cleanup discards rows without publishing deletes. Eager sources publish
     // their installed state; subset sources must first finish reacquisition.
-    if (
-      this.collection.config.syncMode !== `on-demand` &&
-      !this.isBufferingForTruncate
-    ) {
+    if (this.isEagerSync && !this.isBufferingForTruncate) {
       for (const [key, value] of this.stalePublishedRows) {
         if (this.collection.has(key)) continue
         this.stalePublishedRows.delete(key)

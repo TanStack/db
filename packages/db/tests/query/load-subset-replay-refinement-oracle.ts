@@ -5071,7 +5071,10 @@ const registerOrderedWindowReplay = () => {
     // copied from production or a source-wide error order.
     oracleProperty({
       id: 'replay.subscription-error-order',
-      law: orderedReplayLaw,
+      law: {
+        ...orderedReplayLaw,
+        limits: `${orderedReplayLaw.limits} The error-order matrix also varies the window offset (0 and 1). It is a legal route to the sibling-replay reach state: removing a parent with a retained acquisition now narrows its logical request, so the earlier route, a replay of the removed key, is gone (ARCHITECTURE, lazy-demand contraction).`,
+      },
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
@@ -6032,37 +6035,39 @@ async function runErrorOrderMatrix(
   for (const direction of [`asc`, `desc`] as const) {
     for (const joined of [false, `some`, `none`, `inner`] as const) {
       for (const limit of [1, 2, 3] as const) {
-        for (const markers of [false, true]) {
-          for (const newest of [false, true]) {
-            const observed = await checkOrderedReplay(
-              [
-                { type: `hold` },
-                markers
-                  ? { type: `truncateMarkers` }
-                  : { type: `truncate`, armAfterStart: false },
-                { type: `window`, offset: 0, limit },
-                { type: `settle`, ok: false, newest },
+        for (const offset of [0, 1] as const) {
+          for (const markers of [false, true]) {
+            for (const newest of [false, true]) {
+              const observed = await checkOrderedReplay(
+                [
+                  { type: `hold` },
+                  markers
+                    ? { type: `truncateMarkers` }
+                    : { type: `truncate`, armAfterStart: false },
+                  { type: `window`, offset, limit },
+                  { type: `settle`, ok: false, newest },
+                  {
+                    type: `settle`,
+                    ok: false,
+                    newest: !newest,
+                    keepHolding: false,
+                  },
+                ],
                 {
-                  type: `settle`,
-                  ok: false,
-                  newest: !newest,
-                  keepHolding: false,
+                  ...ordinaryOrderedScenario,
+                  direction,
+                  joined,
+                  limit,
+                  markerMode: `on-demand`,
+                  includes: true,
                 },
-              ],
-              {
-                ...ordinaryOrderedScenario,
-                direction,
-                joined,
-                limit,
-                markerMode: `on-demand`,
-                includes: true,
-              },
-            )
-            for (const state of [
-              `ownReplayFailureComparisons`,
-              `siblingReplayFailureComparisons`,
-            ] as const) {
-              if (observed[state] > 0) record(state)
+              )
+              for (const state of [
+                `ownReplayFailureComparisons`,
+                `siblingReplayFailureComparisons`,
+              ] as const) {
+                if (observed[state] > 0) record(state)
+              }
             }
           }
         }

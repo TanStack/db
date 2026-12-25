@@ -182,8 +182,14 @@ export function requestLimitedSnapshot(
       ...index.rangeQuery({ from: minValueForIndex, to: minValueForIndex }),
     ].filter(filterFn)
 
-    // Then get items greater than minValue
-    keys.push(...index.take(limit - keys.length, minValueForIndex!, filterFn))
+    // Then get items greater than minValue, without spreading a large array
+    // onto the JS call stack.
+    for (const key of index.take(
+      limit - keys.length,
+      minValueForIndex!,
+      filterFn,
+    ))
+      keys.push(key)
   } else {
     // No min value provided, start from the beginning
     keys = index.takeFromStart(limit, filterFn)

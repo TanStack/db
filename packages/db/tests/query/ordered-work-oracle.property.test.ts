@@ -84,7 +84,9 @@ import { createEffect } from '../../src/query/effect.js'
 import { getLoadSubsetDemandKey } from '../../src/query/ir-stable-identity.js'
 import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
+import { include } from '../../src/query/index.js'
 import {
+  and,
   eq,
   gte,
   isNull,
@@ -94,6 +96,7 @@ import {
   or,
 } from '../../src/query/builder/functions.js'
 import { Func, PropRef, Value } from '../../src/query/ir.js'
+import { optimizeExpressionWithIndexes } from '../../src/utils/index-optimization.js'
 import { getQueryIR } from '../../src/query/builder/index.js'
 import {
   differs,
@@ -195,7 +198,7 @@ import type {
 } from './ordered-prefix-transition-oracle.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
 import type { IndexReader } from '../../src/indexes/base-index.js'
-import type { Observation } from '../oracle-config.js'
+import type { Observation, Verdict } from '../oracle-config.js'
 import type {
   JoinedReplayHistory,
   JoinedReplayTrace,
@@ -10205,6 +10208,916 @@ oracleProperty({
     })),
   ],
   timeout: 30_000,
+})
+
+// --- Eager intra-prefix leading-order update stability ---
+// On an eager indexed ordered live query (sourceHoldsAllRows), every row is
+// already local. Once a finite prefix boundary is settled, an authoritative
+// update whose old and new leading sort values stay strictly before that
+// boundary preserves prefix coverage without local repair reads (Law 12).
+// Boundary-crossing updates, boundary-row moves, and in-window deletes still
+// trigger local repair and match the independent array-sort reference model.
+type EagerOrdIssue = {
+  id: number
+  status: `open` | `closed`
+  createdAt: number
+  tie: number
+}
+type EagerOrdComment = {
+  id: number
+  issueId: number
+  createdAt: number
+}
+type EagerOrdStep =
+  | { kind: `intraPrefixUpward`; rank: number; delta: number }
+  | { kind: `intraPrefixDownward`; rank: number }
+  | { kind: `boundaryCrossing`; rank: number; lowCreatedAt: number }
+  | { kind: `inWindowDelete`; rank: number }
+  | { kind: `boundaryRowMove`; lowCreatedAt: number }
+
+type EagerOrdPlan = {
+  rowCount: number
+  multiColumn: boolean
+  steps: Array<EagerOrdStep>
+}
+
+type EagerOrdStepObs = {
+  stepIndex: number
+  kind: EagerOrdStep[`kind`]
+  snapshotCalls: number
+  window: Array<{ id: number; createdAt: number; comments: Array<number> }>
+}
+
+type EagerOrdStepExp = {
+  kind: EagerOrdStep[`kind`]
+  expectZeroSnapshots: boolean
+  expectRepairSnapshots: boolean
+  window: Array<{ id: number; createdAt: number; comments: Array<number> }>
+}
+
+const eagerOrdStepArb: fc.Arbitrary<EagerOrdStep> = fc.oneof(
+  fc.record({
+    kind: fc.constant(`intraPrefixUpward` as const),
+    rank: fc.integer({ min: 0, max: 4 }),
+    delta: fc.integer({ min: 1, max: 5 }),
+  }),
+  fc.record({
+    kind: fc.constant(`intraPrefixDownward` as const),
+    rank: fc.integer({ min: 0, max: 3 }),
+  }),
+  fc.record({
+    kind: fc.constant(`boundaryCrossing` as const),
+    rank: fc.integer({ min: 0, max: 4 }),
+    lowCreatedAt: fc.integer({ min: 1, max: 15 }),
+  }),
+  fc.record({
+    kind: fc.constant(`inWindowDelete` as const),
+    rank: fc.integer({ min: 0, max: 4 }),
+  }),
+  fc.record({
+    kind: fc.constant(`boundaryRowMove` as const),
+    lowCreatedAt: fc.integer({ min: 1, max: 15 }),
+  }),
+)
+
+const eagerOrdPlanArb: fc.Arbitrary<EagerOrdPlan> = fc.record({
+  rowCount: fc.integer({ min: 50, max: 90 }),
+  multiColumn: fc.boolean(),
+  steps: fc.array(eagerOrdStepArb, { minLength: 1, maxLength: 6 }),
+})
+
+const EAGER_ORD_WINDOW = 10
+
+function sortEagerOrd(
+  rows: Iterable<EagerOrdIssue>,
+  multiColumn: boolean,
+): Array<EagerOrdIssue> {
+  return [...rows]
+    .filter((r) => r.status === `open`)
+    .sort((a, b) => {
+      if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt
+      if (multiColumn && a.tie !== b.tie) return a.tie - b.tie
+      return a.id - b.id
+    })
+}
+
+function modelEagerOrderedUpdates(plan: EagerOrdPlan): Array<EagerOrdStepExp> {
+  const issues = new Map<number, EagerOrdIssue>()
+  for (let i = 1; i <= plan.rowCount; i++) {
+    issues.set(i, {
+      id: i,
+      status: i % 3 === 0 ? `closed` : `open`,
+      createdAt: i * 10,
+      tie: (i * 7) % 5,
+    })
+  }
+  const projectWindow = () =>
+    sortEagerOrd(issues.values(), plan.multiColumn)
+      .slice(0, EAGER_ORD_WINDOW)
+      .map((r) => ({ id: r.id, createdAt: r.createdAt, comments: [r.id] }))
+
+  const expected: Array<EagerOrdStepExp> = []
+  for (const step of plan.steps) {
+    const sortedOpen = sortEagerOrd(issues.values(), plan.multiColumn)
+    if (sortedOpen.length <= EAGER_ORD_WINDOW + 2) break
+    const boundaryRow = sortedOpen[EAGER_ORD_WINDOW - 1]!
+    const boundaryCreatedAt = boundaryRow.createdAt
+
+    if (step.kind === `intraPrefixUpward`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+      const strictlyInside = target.createdAt > boundaryCreatedAt
+      const nextCreatedAt = strictlyInside
+        ? target.createdAt + step.delta
+        : sortedOpen[0]!.createdAt + step.delta
+      issues.set(target.id, { ...target, createdAt: nextCreatedAt })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: strictlyInside,
+        expectRepairSnapshots: false,
+        window: projectWindow(),
+      })
+    } else if (step.kind === `intraPrefixDownward`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 3)]!
+      const strictlyInside = target.createdAt > boundaryCreatedAt + 1
+      const nextCreatedAt = strictlyInside
+        ? boundaryCreatedAt + 1
+        : target.createdAt + 1
+      issues.set(target.id, { ...target, createdAt: nextCreatedAt })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: strictlyInside,
+        expectRepairSnapshots: false,
+        window: projectWindow(),
+      })
+    } else if (step.kind === `boundaryCrossing`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+      issues.set(target.id, { ...target, createdAt: step.lowCreatedAt })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: false,
+        expectRepairSnapshots: true,
+        window: projectWindow(),
+      })
+    } else if (step.kind === `inWindowDelete`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+      issues.delete(target.id)
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: false,
+        expectRepairSnapshots: true,
+        window: projectWindow(),
+      })
+    } else {
+      issues.set(boundaryRow.id, {
+        ...boundaryRow,
+        createdAt: step.lowCreatedAt,
+      })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: false,
+        expectRepairSnapshots: true,
+        window: projectWindow(),
+      })
+    }
+  }
+  return expected
+}
+
+async function driveEagerOrderedUpdates(
+  plan: EagerOrdPlan,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  function makeManual<T extends object>(id: string, getKey: (r: T) => number) {
+    let begin!: () => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
+    let commit!: () => void
+    let markReady!: () => void
+    const utils = {
+      begin: () => begin(),
+      write: (msg: { type: `insert` | `update` | `delete`; value: T }) =>
+        write(msg),
+      commit: () => commit(),
+      markReady: () => markReady(),
+    }
+    return createCollection<T, number, typeof utils>({
+      id,
+      getKey,
+      utils,
+      startSync: true,
+      autoIndex: `off`,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        rowUpdateMode: `full`,
+        sync: (methods) => {
+          begin = methods.begin
+          write = methods.write
+          commit = methods.commit
+          markReady = methods.markReady
+          return () => {}
+        },
+      },
+    })
+  }
+
+  const issues = makeManual<EagerOrdIssue>(
+    `ow-eager-issues-${plan.rowCount}`,
+    (r) => r.id,
+  )
+  const comments = makeManual<EagerOrdComment>(
+    `ow-eager-comments-${plan.rowCount}`,
+    (r) => r.id,
+  )
+  issues.createIndex((r) => r.status)
+  issues.createIndex((r) => r.createdAt)
+  comments.createIndex((r) => r.issueId)
+  comments.createIndex((r) => r.createdAt)
+
+  const liveIssues = new Map<number, EagerOrdIssue>()
+  issues.utils.begin()
+  comments.utils.begin()
+  for (let i = 1; i <= plan.rowCount; i++) {
+    const row: EagerOrdIssue = {
+      id: i,
+      status: i % 3 === 0 ? `closed` : `open`,
+      createdAt: i * 10,
+      tie: (i * 7) % 5,
+    }
+    liveIssues.set(i, row)
+    issues.utils.write({ type: `insert`, value: row })
+    comments.utils.write({
+      type: `insert`,
+      value: { id: i, issueId: i, createdAt: i },
+    })
+  }
+  issues.utils.commit()
+  issues.utils.markReady()
+  comments.utils.commit()
+  comments.utils.markReady()
+
+  const query = createLiveQueryCollection((q) => {
+    const base = q
+      .from({ issue: issues })
+      .where(({ issue }) => eq(issue.status, `open`))
+      .orderBy(({ issue }) => issue.createdAt, `desc`)
+    const ordered = plan.multiColumn
+      ? base.orderBy(({ issue }) => issue.tie, `asc`)
+      : base
+    return ordered.limit(EAGER_ORD_WINDOW).select(({ issue }) => ({
+      id: issue.id,
+      createdAt: issue.createdAt,
+      recentComments: include(
+        q
+          .from({ comment: comments })
+          .where(({ comment }) => eq(comment.issueId, issue.id))
+          .orderBy(({ comment }) => comment.createdAt, `desc`)
+          .limit(2)
+          .select(({ comment }) => ({ id: comment.id })),
+      ),
+    }))
+  })
+
+  try {
+    await query.preload()
+    await flushPromises()
+
+    let snapshotCalls = 0
+    const origSnap = issues.currentStateAsChanges.bind(issues)
+    issues.currentStateAsChanges = (opts) => {
+      snapshotCalls++
+      return origSnap(opts)
+    }
+
+    for (let stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
+      const step = plan.steps[stepIndex]!
+      const sortedOpen = sortEagerOrd(liveIssues.values(), plan.multiColumn)
+      if (sortedOpen.length <= EAGER_ORD_WINDOW + 2) break
+      const boundaryRow = sortedOpen[EAGER_ORD_WINDOW - 1]!
+      const boundaryCreatedAt = boundaryRow.createdAt
+      snapshotCalls = 0
+
+      if (step.kind === `intraPrefixUpward`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+        const strictlyInside = target.createdAt > boundaryCreatedAt
+        const nextCreatedAt = strictlyInside
+          ? target.createdAt + step.delta
+          : sortedOpen[0]!.createdAt + step.delta
+        const next: EagerOrdIssue = { ...target, createdAt: nextCreatedAt }
+        liveIssues.set(target.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        if (strictlyInside) observe(`reach`, `eager intra-prefix upward update`)
+        if (strictlyInside && plan.multiColumn) {
+          observe(`reach`, `eager multi-column intra-prefix update`)
+        }
+      } else if (step.kind === `intraPrefixDownward`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 3)]!
+        const strictlyInside = target.createdAt > boundaryCreatedAt + 1
+        const nextCreatedAt = strictlyInside
+          ? boundaryCreatedAt + 1
+          : target.createdAt + 1
+        const next: EagerOrdIssue = { ...target, createdAt: nextCreatedAt }
+        liveIssues.set(target.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        if (strictlyInside)
+          observe(`reach`, `eager intra-prefix downward update`)
+      } else if (step.kind === `boundaryCrossing`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+        const next: EagerOrdIssue = { ...target, createdAt: step.lowCreatedAt }
+        liveIssues.set(target.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        observe(`reach`, `eager boundary-crossing update`)
+      } else if (step.kind === `inWindowDelete`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+        liveIssues.delete(target.id)
+        issues.utils.begin()
+        issues.utils.write({ type: `delete`, value: target })
+        issues.utils.commit()
+        await flushPromises()
+        observe(`reach`, `eager in-window delete`)
+      } else {
+        const next: EagerOrdIssue = {
+          ...boundaryRow,
+          createdAt: step.lowCreatedAt,
+        }
+        liveIssues.set(boundaryRow.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        observe(`reach`, `eager boundary-row move`)
+      }
+
+      observe(`step`, {
+        stepIndex,
+        kind: step.kind,
+        snapshotCalls,
+        window: query.toArray.map((r) => ({
+          id: r.id,
+          createdAt: r.createdAt,
+          comments: r.recentComments.toArray.map((c) => c.id),
+        })),
+      } satisfies EagerOrdStepObs)
+    }
+  } finally {
+    await Promise.all([query.cleanup(), issues.cleanup(), comments.cleanup()])
+  }
+}
+
+function checkEagerOrderedUpdates(
+  _plan: EagerOrdPlan,
+  trace: ReadonlyArray<Observation>,
+  expected: Array<EagerOrdStepExp>,
+): Verdict {
+  const stepObs = trace
+    .filter((entry) => entry.checkpoint === `step`)
+    .map((entry) => entry.value as EagerOrdStepObs)
+  const lenDiff = differs(
+    `steps`,
+    `eager ordered step count`,
+    stepObs.length,
+    expected.length,
+  )
+  if (lenDiff) return lenDiff
+  for (let i = 0; i < expected.length; i++) {
+    const actual = stepObs[i]!
+    const exp = expected[i]!
+    const winDiff = differs(
+      `step[${i}].window`,
+      `eager ordered window`,
+      actual.window,
+      exp.window,
+    )
+    if (winDiff) return winDiff
+    if (exp.expectZeroSnapshots && actual.snapshotCalls !== 0) {
+      return violation(
+        `step[${i}].snapshotCalls`,
+        `expected 0 source snapshot calls on ${exp.kind}, observed ${actual.snapshotCalls}`,
+        `eager intra-prefix zero-repair work`,
+      )
+    }
+    if (exp.expectRepairSnapshots && actual.snapshotCalls === 0) {
+      return violation(
+        `step[${i}].snapshotCalls`,
+        `expected repair snapshot call(s) on ${exp.kind}, observed 0`,
+        `eager ordered repair work`,
+      )
+    }
+  }
+  return pass
+}
+
+oracleProperty<EagerOrdPlan, Array<EagerOrdStepExp>, EagerOrdPlan>({
+  id: `ordered-work.eager-intra-prefix-update`,
+  law: {
+    statement: `On an eager indexed ordered live query (including with correlated include() children and single- or multi-column order), authoritative updates whose old and new leading sort values stay strictly before the settled prefix boundary trigger zero source snapshot repair reads while preserving exact top-K output; boundary-crossing updates, boundary-row moves, and in-window deletes still repair and match the independent array-sort reference model.`,
+    authority: `packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work) and docs/contributing/oracle-reviews/2026-11-25-ordered-sort-invalidation.md, approved by maintainer (2026-12-14).`,
+    limits: `Eager indexed BTreeIndex collections of 50..90 rows with desc createdAt orderBy, optional secondary tie column, limit(10), and correlated include(); on-demand sources intentionally retain bounded repair.`,
+  },
+  owns: [`src/query/live/ordered-source-loader.ts`],
+  histories: {
+    arbitrary: eagerOrdPlanArb,
+    runs: 30,
+    fixedSeeds: [20261214],
+    states: [
+      `eager intra-prefix upward update`,
+      `eager intra-prefix downward update`,
+      `eager multi-column intra-prefix update`,
+      `eager boundary-crossing update`,
+      `eager in-window delete`,
+      `eager boundary-row move`,
+    ],
+    constructed: [
+      {
+        name: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+        enters: [
+          `eager intra-prefix upward update`,
+          `eager intra-prefix downward update`,
+          `eager boundary-crossing update`,
+          `eager boundary-row move`,
+          `eager in-window delete`,
+        ],
+        build: (base): EagerOrdPlan => ({
+          ...base,
+          multiColumn: false,
+          steps: [
+            { kind: `intraPrefixUpward`, rank: 0, delta: 2 },
+            { kind: `intraPrefixDownward`, rank: 1 },
+            { kind: `boundaryCrossing`, rank: 0, lowCreatedAt: 5 },
+            { kind: `boundaryRowMove`, lowCreatedAt: 4 },
+            { kind: `inWindowDelete`, rank: 0 },
+          ],
+        }),
+      },
+      {
+        name: `multi-column intra-prefix update`,
+        enters: [`eager multi-column intra-prefix update`],
+        build: (base): EagerOrdPlan => ({
+          ...base,
+          multiColumn: true,
+          steps: [
+            { kind: `intraPrefixUpward`, rank: 0, delta: 3 },
+            { kind: `boundaryCrossing`, rank: 1, lowCreatedAt: 5 },
+          ],
+        }),
+      },
+    ],
+  },
+  resolve: (plan) => plan,
+  model: modelEagerOrderedUpdates,
+  driver: driveEagerOrderedUpdates,
+  check: checkEagerOrderedUpdates,
+  calibrations: [
+    {
+      name: `rejects wrong top-K window output`,
+      history: {
+        constructed: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+      },
+      law: `eager ordered window`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step` &&
+          (entry.value as EagerOrdStepObs).stepIndex === 0
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EagerOrdStepObs),
+                  window: (entry.value as EagerOrdStepObs).window.slice(1),
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects unnecessary repair snapshots on eager intra-prefix update`,
+      history: {
+        constructed: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+      },
+      law: `eager intra-prefix zero-repair work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step` &&
+          (entry.value as EagerOrdStepObs).stepIndex === 0
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EagerOrdStepObs),
+                  snapshotCalls: 3,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects missing repair snapshots on boundary-crossing update`,
+      history: {
+        constructed: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+      },
+      law: `eager ordered repair work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step` &&
+          (entry.value as EagerOrdStepObs).stepIndex === 2
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EagerOrdStepObs),
+                  snapshotCalls: 0,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * Logical index combination (`and` / `or` in `src/utils/index-optimization.ts`)
+ * must stay independent of conjunct order and avoid intermediate bucket copies:
+ * intersecting a broad indexed conjunct (N rows) with a selective conjunct (S
+ * rows) visits O(min(N, S)) keys regardless of order, and unioning K indexed
+ * `eq` arms borrows each exact bucket directly instead of copying K sets.
+ */
+type LogicalIndexWorkHistory = {
+  kind: `and-broad-first` | `and-selective-first` | `or-eq-arms`
+  broadCount: number
+  selectiveCount: number
+  orArms: number
+}
+
+type LogicalIndexWorkObs = {
+  keys: Array<number>
+  setHasOps: number
+  setAddOps: number
+}
+
+const logicalIndexWorkStates = [
+  `and-broad-first`,
+  `and-selective-first`,
+  `or-eq-arms`,
+] as const
+
+const logicalIndexWorkArb: fc.Arbitrary<LogicalIndexWorkHistory> = fc.record({
+  kind: fc.constantFrom(`and-broad-first`, `and-selective-first`, `or-eq-arms`),
+  broadCount: fc.integer({ min: 150, max: 350 }),
+  selectiveCount: fc.integer({ min: 2, max: 8 }),
+  orArms: fc.integer({ min: 2, max: 5 }),
+})
+
+/**
+ * Counts the Set and Map operations that an index-optimizer call performs.
+ * A bucket borrowed from an index is a Map, so every way of reading one counts:
+ * `has`, `add`, the iterator protocol (`for...of`, spread, `Array.from`),
+ * `keys`, `values`, `entries`, and `forEach` callbacks. A copy of a borrowed
+ * bucket therefore costs one yield per entry, whichever read it uses.
+ */
+function countSetOps<T>(fn: () => T): {
+  result: T
+  hasOps: number
+  addOps: number
+  yieldOps: number
+} {
+  let hasOps = 0
+  let addOps = 0
+  let yieldOps = 0
+  const restore: Array<() => void> = []
+  const patch = (
+    target: object,
+    name: PropertyKey,
+    make: (original: (...args: Array<never>) => unknown) => unknown,
+  ) => {
+    const original = Object.getOwnPropertyDescriptor(target, name)!
+    Object.defineProperty(target, name, {
+      ...original,
+      value: make(original.value as (...args: Array<never>) => unknown),
+    })
+    restore.push(() => Object.defineProperty(target, name, original))
+  }
+  const wrapIter = <U>(iter: IterableIterator<U>): IterableIterator<U> => {
+    const next = iter.next.bind(iter)
+    iter.next = () => {
+      const res = next()
+      if (!res.done) yieldOps++
+      return res
+    }
+    return iter
+  }
+  for (const proto of [Map.prototype, Set.prototype]) {
+    patch(
+      proto,
+      `has`,
+      (original) =>
+        function (this: unknown, ...args: Array<unknown>) {
+          hasOps++
+          return Reflect.apply(original, this, args)
+        },
+    )
+    patch(
+      proto,
+      `forEach`,
+      (original) =>
+        function (this: unknown, cb: unknown, ...rest: Array<unknown>) {
+          const counted = (...args: Array<unknown>) => {
+            yieldOps++
+            return Reflect.apply(
+              cb as (...a: Array<unknown>) => unknown,
+              rest[0],
+              args,
+            )
+          }
+          return Reflect.apply(original, this, [counted, ...rest])
+        },
+    )
+  }
+  patch(
+    Set.prototype,
+    `add`,
+    (original) =>
+      function (this: unknown, ...args: Array<unknown>) {
+        addOps++
+        return Reflect.apply(original, this, args)
+      },
+  )
+  for (const proto of [Map.prototype, Set.prototype]) {
+    for (const name of [Symbol.iterator, `keys`, `values`, `entries`]) {
+      patch(
+        proto,
+        name,
+        (original) =>
+          function (this: object) {
+            return wrapIter(
+              Reflect.apply(original, this, []) as IterableIterator<unknown>,
+            )
+          },
+      )
+    }
+  }
+  try {
+    return { result: fn(), hasOps, addOps, yieldOps }
+  } finally {
+    for (const undo of restore.reverse()) undo()
+  }
+}
+
+/**
+ * Runs one logical-index history and observes its matched keys and Set work.
+ * With `copyBroadBucket`, the mutant driver copies the borrowed broad bucket
+ * inside the counted call, as a `Array.from(bucket)` before the intersection
+ * would. The calibration uses it to show the counter sees that copy.
+ */
+async function driveLogicalIndexWork(
+  history: LogicalIndexWorkHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  copyBroadBucket: boolean,
+): Promise<void> {
+  observe(`reach`, history.kind)
+  const col = createCollection(
+    localOnlyCollectionOptions<
+      {
+        id: number
+        broad: number
+        sel: number
+        arm: number
+      },
+      number
+    >({
+      id: `logical-idx-${history.kind}-${history.broadCount}-${history.selectiveCount}`,
+      getKey: (row) => row.id,
+      defaultIndexType: BTreeIndex,
+      autoIndex: `off`,
+    }),
+  )
+  try {
+    col.createIndex((r) => r.broad)
+    col.createIndex((r) => r.sel)
+    col.createIndex((r) => r.arm)
+    const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+    const rows = Array.from({ length: history.broadCount }, (_, i) => {
+      const id = i + 1
+      const arm = Math.floor(i / perArm)
+      return {
+        id,
+        broad: 1,
+        sel: id <= history.selectiveCount ? 1 : id + 100,
+        arm,
+      }
+    })
+    col.insert(rows)
+
+    const broadEq = eq(new PropRef([`broad`]), new Value(1))
+    const selEq = eq(new PropRef([`sel`]), new Value(1))
+    const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
+      eq(new PropRef([`arm`]), new Value(arm)),
+    )
+    const [firstOrArm, secondOrArm, ...restOrArms] = orArmExprs
+    const expr =
+      history.kind === `and-broad-first`
+        ? and(broadEq, selEq)
+        : history.kind === `and-selective-first`
+          ? and(selEq, broadEq)
+          : or(firstOrArm!, secondOrArm!, ...restOrArms)
+
+    const {
+      result,
+      hasOps: setHasOps,
+      addOps: setAddOps,
+      yieldOps,
+    } = countSetOps(() => {
+      if (copyBroadBucket) {
+        const broad = [...col.indexes.values()][0]!.lookup(`eq`, 1)
+        Array.from(broad)
+      }
+      return optimizeExpressionWithIndexes(expr, col)
+    })
+
+    const keys = [...result.matchingKeys].sort((a, b) => a - b)
+    // Mutate returned result Set and repeat lookup to verify zero internal bucket aliasing.
+    result.matchingKeys.add(-999)
+    result.matchingKeys.clear()
+    const repeatKeys = [
+      ...optimizeExpressionWithIndexes(expr, col).matchingKeys,
+    ].sort((a, b) => a - b)
+    observe(`result`, {
+      keys: JSON.stringify(keys) === JSON.stringify(repeatKeys) ? keys : [-999],
+      setHasOps: Math.max(setHasOps, yieldOps),
+      setAddOps,
+    } satisfies LogicalIndexWorkObs)
+  } finally {
+    await col.cleanup()
+  }
+}
+
+oracleProperty<
+  LogicalIndexWorkHistory,
+  {
+    keys: Array<number>
+    maxSetHasOps: number
+    maxSetAddOps: number
+  }
+>({
+  id: `ordered-work.logical-index-work`,
+  law: {
+    statement: `For every indexed AND intersection regardless of conjunct order, optimizeExpressionWithIndexes visits O(min bucket size) keys, and for every indexed OR of eq arms, unioning borrows exact buckets without copying intermediate Sets.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and src/utils/index-optimization.ts.`,
+    limits: `Single-collection BTreeIndex lookups with 150..350 broad rows, 2..8 selective rows, and 2..5 OR equality arms.`,
+  },
+  owns: [`src/utils/index-optimization.ts`],
+  histories: {
+    arbitrary: logicalIndexWorkArb,
+    runs: 40,
+    fixedSeeds: [20261214],
+    states: logicalIndexWorkStates,
+    constructed: [
+      {
+        name: `AND with broad conjunct first`,
+        enters: [`and-broad-first`],
+        build: (base) => ({
+          ...base,
+          kind: `and-broad-first`,
+          broadCount: 300,
+          selectiveCount: 3,
+        }),
+      },
+      {
+        name: `AND with selective conjunct first`,
+        enters: [`and-selective-first`],
+        build: (base) => ({
+          ...base,
+          kind: `and-selective-first`,
+          broadCount: 300,
+          selectiveCount: 3,
+        }),
+      },
+      {
+        name: `OR of equality arms`,
+        enters: [`or-eq-arms`],
+        build: (base) => ({
+          ...base,
+          kind: `or-eq-arms`,
+          broadCount: 250,
+          orArms: 4,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    if (history.kind === `or-eq-arms`) {
+      const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+      const totalMatched = perArm * history.orArms
+      const keys = Array.from({ length: totalMatched }, (_, i) => i + 1)
+      return {
+        keys,
+        maxSetHasOps: totalMatched + 20,
+        // Without borrowing, each arm copies its bucket into a Set before
+        // unionSets adds every key again (~2 * totalMatched adds).
+        maxSetAddOps: totalMatched + 12,
+      }
+    }
+    const keys = Array.from({ length: history.selectiveCount }, (_, i) => i + 1)
+    return {
+      keys,
+      // Smallest-bucket-first checks only `selectiveCount` keys, never `broadCount`.
+      maxSetHasOps: history.selectiveCount * 4 + 12,
+      maxSetAddOps: history.selectiveCount * 2 + 12,
+    }
+  },
+  driver: (history, observe) => driveLogicalIndexWork(history, observe, false),
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing result`, `logical index keys`)
+    }
+    const actual = entry.value as LogicalIndexWorkObs
+    const keyDiff = differs(
+      `result.keys`,
+      `logical index keys`,
+      actual.keys,
+      expected.keys,
+    )
+    if (keyDiff) return keyDiff
+    if (actual.setHasOps > expected.maxSetHasOps) {
+      return violation(
+        `result.setHasOps`,
+        `expected at most ${expected.maxSetHasOps} Set.has ops, observed ${actual.setHasOps}`,
+        `logical index intersection work`,
+      )
+    }
+    if (actual.setAddOps > expected.maxSetAddOps) {
+      return violation(
+        `result.setAddOps`,
+        `expected at most ${expected.maxSetAddOps} Set.add ops, observed ${actual.setAddOps}`,
+        `logical index union work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects wrong matched keys`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index keys`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: { ...(entry.value as LogicalIndexWorkObs), keys: [-1] },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects copying the borrowed broad bucket inside the AND work`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index intersection work`,
+      driver: (history, observe) =>
+        driveLogicalIndexWork(history, observe, true),
+    },
+    {
+      name: `rejects iterating broad bucket first in AND`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index intersection work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as LogicalIndexWorkObs),
+                  setHasOps: 1000,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects copying intermediate buckets in OR`,
+      history: { constructed: `OR of equality arms` },
+      law: `logical index union work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as LogicalIndexWorkObs),
+                  setAddOps: 1000,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
 })
 
 /**

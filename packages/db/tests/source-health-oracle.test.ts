@@ -280,6 +280,7 @@ import {
   liveQueryCollectionOptions,
 } from '../src/query/live-query-collection.js'
 import { createEffect } from '../src/query/effect.js'
+import { createFilterFunctionFromExpression } from '../src/collection/change-events.js'
 import { createPooledLiveQuery } from '../src/query/pooled-live-query.js'
 import { Query } from '../src/query/builder/index.js'
 import { eq } from '../src/query/builder/functions.js'
@@ -351,6 +352,7 @@ import type {
   SyncParams,
 } from './source-health-support.js'
 import type { Collection } from '../src/collection/index.js'
+import type { BasicExpression } from '../src/query/ir.js'
 import type {
   ExtractContext,
   QueryBuilder,
@@ -6294,6 +6296,11 @@ describe(`on-demand demand grammar`, () => {
 // ---------------------------------------------------------------------------
 
 /**
+ * Authority for demand while the query is in error after a failed first load:
+ * ARCHITECTURE, "Demand grouping and ownership" (maintainer decision, 2026-12-23):
+ * a parent added then creates its child demand, which a restart acquires, and a
+ * parent removed releases its demand at once.
+ *
  * A live query that left-joins an eager parent Collection to an on-demand
  * child Collection loads the children of the parents it shows: it holds one
  * demand key per parent. The shared demand model above judges every load,
@@ -6368,6 +6375,34 @@ type LazyStep =
     }
 
 // Keys a subset request asks for, read from its predicate's literal values.
+// The child rows a provider holds for parents 1 to 3: each parent has an active
+// child and an inactive one. A request's where selects from these rows the ones
+// its keys name, and a child filter also requires `active`. The expected
+// selection reads the row fields directly; the received selection evaluates the
+// request's own where over the same rows (the production compiler's filter).
+type ChildSelection = { received: Array<number>; expected: Array<number> }
+function childSelection(
+  where: BasicExpression<boolean>,
+  keys: ReadonlySet<number>,
+  childFilter: boolean,
+): ChildSelection {
+  const rows = [1, 2, 3].flatMap((parentId) => [
+    { id: parentId * 10, parentId, active: true },
+    { id: parentId * 10 + 1, parentId, active: false },
+  ])
+  const select =
+    createFilterFunctionFromExpression<(typeof rows)[number]>(where)
+  const ids = (selected: ReadonlyArray<{ id: number }>) =>
+    selected.map((row) => row.id).sort((left, right) => left - right)
+  return {
+    received: ids(rows.filter(select)),
+    expected: ids(
+      rows.filter(
+        (row) => keys.has(row.parentId) && (!childFilter || row.active),
+      ),
+    ),
+  }
+}
 function requestedKeys(options: LoadSubsetOptions): Set<number> {
   const keys = new Set<number>()
   const visit = (node: unknown): void => {
@@ -6562,19 +6597,34 @@ const lazyRecoveryReachStates = coveredDemandPreparations.flatMap(
     ),
 )
 type LazyRetryReachState = (typeof lazyRetryReachStates)[number]
+// A parent removed while the query is in error releases its demand at once
+// (maintainer decision, 2026-12-23). Only a constructed history reaches it: a
+// failed first load, a parent added, then the parent removed.
+const unparentInErrorState = `unparent while the query is in error` as const
+// A child-filtered request that narrows to a subset of the previous request's keys.
+const childFilterNarrowState =
+  `child-filtered request narrows to current keys` as const
 type LazyReachState =
   | (typeof lazyReachStates)[number]
   | LazyRetryReachState
   | LazyCoveredReachState
   | LazyRecoveryReachState
+  | typeof unparentInErrorState
+  | typeof childFilterNarrowState
 type LazyReach = { reach: (state: LazyReachState) => void }
 const isLazyAdditionalReach = (
   state: LazyReachState,
 ): state is
-  LazyRetryReachState | LazyCoveredReachState | LazyRecoveryReachState =>
+  | LazyRetryReachState
+  | LazyCoveredReachState
+  | LazyRecoveryReachState
+  | typeof unparentInErrorState
+  | typeof childFilterNarrowState =>
   lazyRetryReachStates.includes(state as LazyRetryReachState) ||
   lazyCoveredReachStates.includes(state as LazyCoveredReachState) ||
-  lazyRecoveryReachStates.includes(state as LazyRecoveryReachState)
+  lazyRecoveryReachStates.includes(state as LazyRecoveryReachState) ||
+  state === unparentInErrorState ||
+  state === childFilterNarrowState
 
 // `asyncChildReady`: the child Collection's reload calls markReady() after
 // sync() returns, so its loads in flight settle before the replay exists.
@@ -6609,6 +6659,7 @@ async function runLazyHistory(
     withEffect = false,
     window,
     reach,
+    childFilter = false,
     requests: expectedRequests,
     deferredStart,
     ending,
@@ -6634,6 +6685,7 @@ async function runLazyHistory(
     holdChildReady?: boolean
     directSubscriber?: boolean
     withEffect?: boolean
+    childFilter?: boolean
     reach?: LazyReach
   } = {},
 ) {
@@ -6654,6 +6706,9 @@ async function runLazyHistory(
     thrown: boolean
     sync?: boolean
   }> = []
+  // Each query request's selection over the provider's child rows, judged after its step.
+  const whereChecks: Array<ChildSelection> = []
+  let previousKeys: ReadonlySet<number> | undefined
   const aborted = new Set<number>()
   // Adapter loads not yet settled or aborted: what the adapter still serves.
   const live = new Map<number, Set<number>>()
@@ -6661,13 +6716,14 @@ async function runLazyHistory(
   // commits nothing.
   const loadKeys = new Map<number, Set<number>>()
   const loadRuns = new Map<number, number>()
+  // Loads the provider answered synchronously, before loadSubset returned.
+  const syncAnswered = new Set<number>()
   const acquisitionEvents: Array<DemandAcquisitionEvent> = []
   const acquisitionTokens = new WeakMap<AbortSignal, number>()
   let run = 0
   let serials = 0
   let throwNext = false
   let syncNext = false
-  const suppliedRowsByRun = new Map<number, Set<number>>()
   // The next load the query requests calls children.reload() from inside
   // the adapter's loadSubset, and the driver keeps what it returned.
   let reloadInLoad = false
@@ -6743,6 +6799,16 @@ async function runLazyHistory(
             )
               return true
             const keys = requestedKeys(options)
+            if (options.where)
+              whereChecks.push(childSelection(options.where, keys, childFilter))
+            if (
+              childFilter &&
+              previousKeys &&
+              keys.size < previousKeys.size &&
+              [...keys].every((key) => previousKeys!.has(key))
+            )
+              reach?.reach(childFilterNarrowState)
+            previousKeys = keys
             const serial = ++serials
             if (options.signal) acquisitionTokens.set(options.signal, serial)
             acquisitionEvents.push({
@@ -6794,18 +6860,20 @@ async function runLazyHistory(
                 // reload's replay updates a kept child with a changed value.
                 params.write({
                   type: held.has(key * 10) ? `update` : `insert`,
-                  value: { id: key * 10, parentId: key, tag: thisRun },
+                  value: {
+                    id: key * 10,
+                    parentId: key,
+                    tag: thisRun,
+                    ...(childFilter ? { active: true } : {}),
+                  },
                 })
                 writtenRows.push(key * 10)
               }
               params.commit()
-              const supplied =
-                suppliedRowsByRun.get(thisRun) ?? new Set<number>()
-              for (const key of writtenRows) supplied.add(key)
-              suppliedRowsByRun.set(thisRun, supplied)
               return writtenRows
             }
             if (sync) {
+              syncAnswered.add(serial)
               writeServedRows()
               return true
             }
@@ -6843,11 +6911,18 @@ async function runLazyHistory(
     },
   })
   const query = liveQueryCollection(construction, new DbClient(), (q) => {
-    const joined = q
-      .from({ parent: parents })
-      .leftJoin({ child: children }, ({ parent, child }) =>
-        eq(parent.id, child.parentId),
-      )
+    const joined = childFilter
+      ? q.from({ parent: parents }).leftJoin(
+          {
+            child: q.from({ c: children }).where(({ c }) => eq(c.active, true)),
+          },
+          ({ parent, child }) => eq(parent.id, child.parentId),
+        )
+      : q
+          .from({ parent: parents })
+          .leftJoin({ child: children }, ({ parent, child }) =>
+            eq(parent.id, child.parentId),
+          )
     return window === undefined
       ? joined
       : joined.orderBy(({ parent }) => parent.id).limit(window)
@@ -6932,9 +7007,8 @@ async function runLazyHistory(
   let effect: ReturnType<typeof createEffect> | undefined
   const endWithCleanupDuringReload = async ({ at, dependents }: LazyEnding) => {
     const label = `ending ${JSON.stringify({ at, dependents })}`
-    // A surviving subscription can reacquire during fresh startup. Expected
-    // source rows come from this run's controlled provider writes, not from
-    // one notification shape or from the Collection being checked.
+    // The ending's fresh start: the subscription's reacquisition is judged
+    // below, and the fresh provider write of id 99 is the run's own row.
     // The direct subscriber's view across cleanup belongs to the
     // subscription lifecycle oracle.
     watcher?.stop()
@@ -7006,23 +7080,85 @@ async function runLazyHistory(
     childParams.write({ type: `insert`, value: { id: 99, parentId: 99 } })
     childParams.commit()
     await flushPromises()
-    // Collection state promises key order without a compare option (the
-    // SortedMap oracle's opening contract). Provider delivery order can differ
-    // after reacquisition; sort only the independently recorded expected keys.
-    const expectedFreshRows = [...(suppliedRowsByRun.get(run) ?? []), 99].sort(
-      (left, right) => left - right,
+    // ARCHITECTURE, "Cleanup, restart, and detached waiters": when the
+    // Collection starts its new sync run, a surviving subscription reacquires
+    // all detached demand. A dependent cleanup ends the observed query and its
+    // subscription first, so the run reacquires nothing. The driver judges
+    // from what it recorded at the adapter boundary: the keys of each load of
+    // this run, which loads the provider answered at once (`syncAnswered`),
+    // and which threw. It never reads the Collection's rows to decide.
+    //
+    // A load the provider has not answered yet serves no row. So the check
+    // runs twice: first with the answers so far, then after the provider
+    // answers every pending load. "A load throw leaves the logical demand
+    // detached" (ARCHITECTURE), so a key whose loads all threw has no row
+    // from them. Collection state promises key order without a compare
+    // option (the SortedMap oracle's opening contract), so each list is
+    // sorted here.
+    const heldKeys = [...model.demand.held].filter(
+      (key) => !model.gone.has(key),
+    )
+    const runSerials = [...loadRuns]
+      .filter(([, loadRun]) => loadRun === run)
+      .map(([serial]) => serial)
+    const keysOf = (ids: ReadonlyArray<number>): Set<number> =>
+      new Set(ids.flatMap((serial) => [...loadKeys.get(serial)!]))
+    const freshRowsFor = (answered: ReadonlySet<number>): Array<number> =>
+      [
+        ...heldKeys.filter((key) => answered.has(key)).map((key) => key * 10),
+        99,
+      ].sort((left, right) => left - right)
+    const requested = keysOf(runSerials)
+    // Every held key must be reacquired, including one the provider deleted
+    // (`gone`): a detached demand is reacquired whether or not its row exists
+    // ("all detached demand", ARCHITECTURE). `gone` filters only expected rows.
+    oracleAssertion(`runLazyHistory:5878`, () =>
+      expect(
+        dependents
+          ? [...requested]
+          : [...model.demand.held].filter((key) => !requested.has(key)),
+        `${label}: reacquired held demand`,
+      ).toEqual([]),
+    )
+    const answeredAtOnce = freshRowsFor(
+      keysOf(runSerials.filter((serial) => syncAnswered.has(serial))),
     )
     oracleAssertion(`runLazyHistory:5881`, () =>
       expect(
         children.toArray.map((row) => row.id),
         `${label}: fresh run rows`,
-      ).toEqual(expectedFreshRows),
+      ).toEqual(answeredAtOnce),
     )
     oracleAssertion(`runLazyHistory:5885`, () =>
       expect(
         [...children._state.acceptedSyncedEntries()].map(([key]) => key),
         `${label}: fresh run baseline`,
-      ).toEqual(expectedFreshRows),
+      ).toEqual(answeredAtOnce),
+    )
+    // The provider answers every pending load, and its rows arrive on
+    // settlement (`settle` also records each answer in the demand model). A
+    // load the adapter saw aborted before it answered serves nothing.
+    const pendingAtAnswer = new Set(loads.map((load) => load.serial))
+    settle([...loads], true)
+    await flushPromises()
+    const answeredAfterSettle = freshRowsFor(
+      keysOf(
+        runSerials.filter(
+          (serial) => syncAnswered.has(serial) || pendingAtAnswer.has(serial),
+        ),
+      ),
+    )
+    oracleAssertion(`runLazyHistory:5889`, () =>
+      expect(
+        children.toArray.map((row) => row.id),
+        `${label}: settled fresh run rows`,
+      ).toEqual(answeredAfterSettle),
+    )
+    oracleAssertion(`runLazyHistory:5891`, () =>
+      expect(
+        [...children._state.acceptedSyncedEntries()].map(([key]) => key),
+        `${label}: settled fresh run baseline`,
+      ).toEqual(answeredAfterSettle),
     )
   }
   try {
@@ -7059,11 +7195,20 @@ async function runLazyHistory(
     if (withEffect) {
       effect = createEffect({
         query: (q) => {
-          const joined = q
-            .from({ parent: parents })
-            .leftJoin({ child: children }, ({ parent, child }) =>
-              eq(parent.id, child.parentId),
-            )
+          const joined = childFilter
+            ? q.from({ parent: parents }).leftJoin(
+                {
+                  child: q
+                    .from({ c: children })
+                    .where(({ c }) => eq(c.active, true)),
+                },
+                ({ parent, child }) => eq(parent.id, child.parentId),
+              )
+            : q
+                .from({ parent: parents })
+                .leftJoin({ child: children }, ({ parent, child }) =>
+                  eq(parent.id, child.parentId),
+                )
           return window === undefined
             ? joined
             : joined.orderBy(({ parent }) => parent.id).limit(window)
@@ -7471,6 +7616,24 @@ async function runLazyHistory(
           ).toEqual(expectedRequests[index]),
         )
       report(step.kind === `reload` || step.kind === `truncate`)
+      for (const check of whereChecks.splice(0))
+        oracleAssertion(`runLazyHistory:requestWhere`, () =>
+          expect(
+            check.received,
+            `${label}: the request selects the wrong child rows`,
+          ).toEqual(check.expected),
+        )
+      // A removed parent releases its demand at once while the query is in error
+      // (maintainer decision, 2026-12-23): no load still in flight holds its key.
+      if (step.kind === `unparent` && query.status === `error`) {
+        reach?.reach(unparentInErrorState)
+        oracleAssertion(`runLazyHistory:6031`, () =>
+          expect(
+            [...live.values()].filter((keys) => keys.has(step.key)).length,
+            `${label}: loads still holding the removed parent ${step.key}`,
+          ).toBe(0),
+        )
+      }
       // A truncate replays the query's demand: the adapter receives a
       // request for every key the query still needs, also one whose load
       // threw, since a throw holds its demand as a rejection does.
@@ -7481,6 +7644,18 @@ async function runLazyHistory(
               stepRequests.every((request) => !request.keys.has(key)),
             ),
             `${label}: keys the truncate replay did not request`,
+          ).toEqual([]),
+        )
+      // The reverse: a truncate replay asks again only for retained demand
+      // (ARCHITECTURE, "Request data is immutable": "A truncate replay asks again
+      // for each retained demand"), so a key the query released is not requested.
+      if (truncates && (model.gate === `ready` || model.gate === `loading`))
+        oracleAssertion(`runLazyHistory:replayRetained`, () =>
+          expect(
+            [
+              ...new Set(stepRequests.flatMap((request) => [...request.keys])),
+            ].filter((key) => !model.demand.held.has(key)),
+            `${label}: the truncate replay requested a released key`,
           ).toEqual([]),
         )
       deriveDemandGate(model)
@@ -7946,6 +8121,31 @@ describe(`lazy join demand grammar`, () => {
         { kind: `reload` },
         { kind: `settle-last-fail` },
         { kind: `parent-update`, key: 1 },
+      ],
+    },
+    {
+      // The first load failed, so the query is in error. A parent removed from
+      // the segment that still holds it releases that segment at once, and the
+      // segment's other key is requested again (maintainer decision,
+      // 2026-12-23).
+      name: `a parent removed while the first load failed releases its segment at once`,
+      steps: [
+        { kind: `settle-last-fail` },
+        { kind: `parent`, key: 2 },
+        { kind: `unparent`, key: 1 },
+      ],
+      options: { ending: { at: `source-health`, dependents: false } },
+    },
+    {
+      // A replacement that supersedes a load, which then fails, keeps its
+      // pending load through an unchanged demand: no new acquisition.
+      name: `a parent update after the replaced load failed keeps the pending replacement`,
+      steps: [
+        { kind: `settle-ok` },
+        { kind: `parent`, key: 2 },
+        { kind: `churn`, retire: 1, key: 3 },
+        { kind: `settle-first-fail` },
+        { kind: `parent-update`, key: 2 },
       ],
     },
     ...([2, 3] as const).map((key): LazyFixedHistory => ({
@@ -8784,7 +8984,7 @@ describe(`lazy join demand grammar`, () => {
     // a cleanup from the query's subscription's status listener while the
     // reload replays its demand, for each cleanup form.
     ...[false, true].map((dependents) => ({
-      name: `a cleanup from a subscription's status listener during a reload leaves no replacement armed (dependents: ${String(dependents)})`,
+      name: `a cleanup from a subscription's status listener during a reload ${dependents ? `ends the query, so no demand is reacquired` : `reacquires the held demand of the surviving query`} (dependents: ${String(dependents)})`,
       steps: [{ kind: `settle-ok` }] as ReadonlyArray<LazyStep>,
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
@@ -8797,7 +8997,7 @@ describe(`lazy join demand grammar`, () => {
       options: { ending: { at: `subscription-status`, dependents } } as const,
     })),
     {
-      name: `a synchronous restart writes only the first of several held demands`,
+      name: `a synchronous restart serves the first of several held demands at once and the rest when their loads settle`,
       steps: [
         { kind: `settle-ok` },
         { kind: `parent`, key: 2 },
@@ -8861,6 +9061,44 @@ describe(`lazy join demand grammar`, () => {
     `loading-subset`,
     `subscription-status`,
   ]
+  // A failed first load puts the query in error; a parent is added, then
+  // removed, while the error stands (`unparent while the query is in error`).
+  // A constant prefix, so generated and constructed histories share one value
+  // that fast-check can take back.
+  // A child filter narrows a kept acquisition only when one segment holds two
+  // keys and a parent leaves it with no key added: parent 2 and a churn that
+  // retires 1 for 3 make one segment {2, 3}; unparent 3 narrows it to {2}, and
+  // the truncate replays that narrowed request data.
+  // Replacing a narrowed child-filtered acquisition: after the narrowing above,
+  // churn to parent 1 replaces the narrowed segment, and the truncate replays
+  // what the query retains. A demand whose narrowed where is not linked to its
+  // segment is still replayed for the released key 2.
+  const childFilterReplacePrefix: { steps: ReadonlyArray<LazyStep> } = {
+    steps: [
+      { kind: `parent`, key: 2 },
+      { kind: `churn`, retire: 1, key: 3 },
+      { kind: `unparent`, key: 3 },
+      // The first replay asks for the narrowed request data.
+      { kind: `truncate` },
+      { kind: `churn`, retire: 2, key: 1 },
+      { kind: `truncate` },
+    ],
+  }
+  const childFilterNarrowPrefix: { steps: ReadonlyArray<LazyStep> } = {
+    steps: [
+      { kind: `parent`, key: 2 },
+      { kind: `churn`, retire: 1, key: 3 },
+      { kind: `unparent`, key: 3 },
+      { kind: `truncate` },
+    ],
+  }
+  const unparentInErrorPrefix: { steps: ReadonlyArray<LazyStep> } = {
+    steps: [
+      { kind: `settle-last-fail` },
+      { kind: `parent`, key: 2 },
+      { kind: `unparent`, key: 1 },
+    ],
+  }
   // Prefixes that enter a declared reach state that random steps alone rarely
   // reach at the base run count, with the driver options the state needs.
   // Random steps follow each one.
@@ -8973,6 +9211,9 @@ describe(`lazy join demand grammar`, () => {
       ],
       holdChildReady: false,
     },
+    unparentInErrorPrefix,
+    childFilterNarrowPrefix,
+    childFilterReplacePrefix,
   ]
   // The driver options a lazy history runs under, by name.
   type LazyOptions = {
@@ -8981,6 +9222,8 @@ describe(`lazy join demand grammar`, () => {
     directSubscriber: boolean
     withEffect: boolean
     windowed: boolean
+    // The child is a filtered subquery, so its requests carry the child's own where.
+    childFilter: boolean
     deferredStart: `plain` | `reload-in-first-load` | undefined
     ending: LazyEnding | undefined
   }
@@ -8990,6 +9233,7 @@ describe(`lazy join demand grammar`, () => {
     directSubscriber: fc.boolean(),
     withEffect: fc.boolean(),
     windowed: fc.boolean(),
+    childFilter: fc.boolean(),
     deferredStart: fc.constantFrom(
       undefined,
       `plain` as const,
@@ -9020,6 +9264,7 @@ describe(`lazy join demand grammar`, () => {
       directSubscriber: true,
       withEffect: false,
       windowed: false,
+      childFilter: false,
       deferredStart: undefined,
       ending: undefined,
       ...options,
@@ -9070,6 +9315,7 @@ describe(`lazy join demand grammar`, () => {
         directSubscriber,
         withEffect,
         windowed,
+        childFilter,
         deferredStart,
         ending,
       },
@@ -9081,6 +9327,7 @@ describe(`lazy join demand grammar`, () => {
         directSubscriber,
         withEffect,
         window: windowed ? 2 : undefined,
+        childFilter,
         reach: {
           reach(state) {
             reach.reach(state)
@@ -9115,9 +9362,11 @@ describe(`lazy join demand grammar`, () => {
   oracleProperty<LazyHistory, Verdict>({
     id: `source-health.lazy-demand`,
     law: {
-      statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models.`,
-      authority: `The source-health and lazy-demand laws and independent models stated above.`,
-      limits: `The unchanged prefixes, ten-step suffix, controlled driver options and final cleanup observation cuts.`,
+      statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models. A narrowed or replayed acquisition requests the subscription's own where combined with the current demand keys, and each request selects exactly the child rows its where names.`,
+      // RR3-L (docs-settled, subject to review): the narrowing sentence is the
+      // ARCHITECTURE request-data rule added with this law.
+      authority: `The source-health and lazy-demand laws and independent models stated above; ARCHITECTURE "Request data is immutable": the replay sentence (the same where as before the truncate) and the narrowed-acquisition sentence (docs-settled, may be vetoed in review).`,
+      limits: `The unchanged prefixes, ten-step suffix, controlled driver options and final cleanup observation cuts. A child filter is the subquery active = true over children whose provider rows include an inactive sibling per parent; the judged where is the production filter over those rows, with no provider claim.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
@@ -9130,10 +9379,41 @@ describe(`lazy join demand grammar`, () => {
       arbitrary: lazyArbitrary,
       runs: 100,
       fixedSeeds: [20261214],
+      states: [unparentInErrorState, childFilterNarrowState],
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
+        childFilterNarrowState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
+      ],
+      // The failed first load puts the query in error; the parent is added,
+      // then removed, while the error stands. The generated steps follow.
+      constructed: [
+        {
+          name: `unparent while the query is in error`,
+          enters: [unparentInErrorState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: unparentInErrorPrefix, rest: steps.rest },
+            options,
+          ],
+        },
+        {
+          name: `replacing a narrowed child-filtered acquisition`,
+          enters: [childFilterNarrowState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: childFilterReplacePrefix, rest: steps.rest },
+            { ...options, childFilter: true },
+          ],
+        },
+        {
+          name: `narrowing under a child filter`,
+          enters: [childFilterNarrowState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: childFilterNarrowPrefix, rest: steps.rest },
+            { ...options, childFilter: true },
+          ],
+        },
       ],
     },
     model: recordedAssertionJudgment,
@@ -9273,9 +9553,13 @@ describe(`lazy join demand grammar`, () => {
       states: lazyCoveredReachStates,
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
+        childFilterNarrowState,
         ...lazyRetryReachStates,
         ...[
           ...lazyReachStates,
+          unparentInErrorState,
+          childFilterNarrowState,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -9448,10 +9732,14 @@ describe(`lazy join demand grammar`, () => {
       states: lazyRecoveryReachStates,
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
+        childFilterNarrowState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...[
           ...lazyReachStates,
+          unparentInErrorState,
+          childFilterNarrowState,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -9654,6 +9942,8 @@ describe(`lazy join demand grammar`, () => {
       ),
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
+        childFilterNarrowState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...lazyRecoveryReachStates,
@@ -10030,6 +10320,8 @@ describe(`lazy join demand grammar`, () => {
         ...lazyCoveredReachStates,
         ...[
           ...lazyReachStates,
+          unparentInErrorState,
+          childFilterNarrowState,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -10220,6 +10512,8 @@ describe(`lazy join demand grammar`, () => {
       ),
       measured: [
         ...lazyReachStates,
+        unparentInErrorState,
+        childFilterNarrowState,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...lazyRecoveryReachStates,

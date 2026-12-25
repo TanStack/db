@@ -187,6 +187,18 @@ export class CollectionStateManager<
   // Optimistic state tracking - make public for testing
   public optimisticUpserts = new Map<TKey, TOutput>()
   public optimisticDeletes = new Set<TKey>()
+  // Highest-precedence active transaction tracked by this Collection, used to
+  // apply new mutations incrementally in O(|delta|) instead of replaying all
+  // active transactions and cloning the optimistic layers on every write.
+  private newestActiveTransaction?: Transaction<any>
+  // True only when optimisticUpserts/optimisticDeletes/size reflect all active
+  // transactions and no sync commit or cross-collection settlement is in flight.
+  private overlayCurrent = false
+
+  /** Marks the incremental optimistic overlay stale so the next write recomputes. */
+  public invalidateOptimisticOverlay(): void {
+    this.overlayCurrent = false
+  }
 
   // A completed transaction's optimistic row is held only while a queued sync
   // transaction touches its key, so the drop and that sync transaction
@@ -603,6 +615,7 @@ export class CollectionStateManager<
     // internal sync-driven redraws; user-triggered work (triggeredByUserAction)
     // must run so live queries stay responsive during long commits.
     if (this.isCommittingSyncTransactions && !triggeredByUserAction) {
+      this.overlayCurrent = false
       return
     }
 
@@ -653,6 +666,7 @@ export class CollectionStateManager<
 
     // Update cached size
     this.size = this.calculateSize()
+    this.overlayCurrent = !this.isCommittingSyncTransactions
 
     // Collect events for changes
     const events: Array<InternalChangeMessage<TOutput, TKey>> = []
@@ -662,7 +676,13 @@ export class CollectionStateManager<
       previousRowOrigins,
       events,
     )
+    this.publishOptimisticEvents(events, triggeredByUserAction)
+  }
 
+  private publishOptimisticEvents(
+    events: Array<InternalChangeMessage<TOutput, TKey>>,
+    triggeredByUserAction: boolean,
+  ): void {
     // A user action publishes all its events. Otherwise the sync drain
     // already published the recently synced keys.
     const filteredEvents = triggeredByUserAction
@@ -670,6 +690,83 @@ export class CollectionStateManager<
       : events.filter((event) => !this.recentlySyncedKeys.has(event.key))
     if (filteredEvents.length > 0) this.indexes.updateIndexes(filteredEvents)
     this.changes.emitEvents(filteredEvents, triggeredByUserAction)
+  }
+
+  /**
+   * Apply a batch of newly merged mutations for `transaction` incrementally in
+   * O(|mutations|) when `transaction` is the highest-precedence active
+   * transaction and no deferred/held sync rows require a full overlay pass.
+   * Falls back to `recomputeOptimisticState` for all other states.
+   */
+  public applyOptimisticMutationsDelta(
+    transaction: Transaction<any>,
+    mutations: Array<PendingMutation<TOutput>>,
+    triggeredByUserAction: boolean = false,
+  ): void {
+    if (this.isCommittingSyncTransactions && !triggeredByUserAction) {
+      this.overlayCurrent = false
+      return
+    }
+    if (
+      !this.overlayCurrent ||
+      this.isCommittingSyncTransactions ||
+      this.lifecycle.isCleaningUp() ||
+      this.discardedTransactions.has(transaction) ||
+      transaction !== this.newestActiveTransaction ||
+      (transaction.state !== `pending` && transaction.state !== `persisting`) ||
+      this.heldOptimisticRows.size > 0 ||
+      this.pendingSyncedTransactions.length > 0 ||
+      this.pendingLocalOrigins.size > 0
+    ) {
+      this.recomputeOptimisticState(triggeredByUserAction)
+      return
+    }
+
+    const snapshots = new Map<
+      TKey,
+      {
+        previousValue: TOutput | undefined
+        previousVirtualProps: VirtualRowProps<TKey>
+      }
+    >()
+
+    for (const mutation of mutations) {
+      if (mutation.collection !== this.collection) continue
+      const key = mutation.key as TKey
+      if (!snapshots.has(key)) {
+        snapshots.set(key, {
+          previousValue: this.get(key),
+          previousVirtualProps: this.getVirtualPropsSnapshotForState(key),
+        })
+      }
+      this.pendingLocalChanges.add(key)
+      if (!mutation.optimistic) continue
+      if (mutation.type === `delete`) {
+        this.optimisticUpserts.delete(key)
+        this.optimisticDeletes.add(key)
+      } else {
+        this.optimisticUpserts.set(key, mutation.modified)
+        this.optimisticDeletes.delete(key)
+      }
+    }
+
+    const events: Array<InternalChangeMessage<TOutput, TKey>> = []
+    for (const [key, { previousValue, previousVirtualProps }] of snapshots) {
+      const currentValue = this.get(key)
+      this.size +=
+        (currentValue !== undefined ? 1 : 0) -
+        (previousValue !== undefined ? 1 : 0)
+      this.appendOptimisticChangeEvent(
+        events,
+        key,
+        previousValue,
+        currentValue,
+        previousVirtualProps,
+        this.getVirtualPropsSnapshotForState(key),
+      )
+    }
+
+    this.publishOptimisticEvents(events, triggeredByUserAction)
   }
 
   /**
@@ -684,6 +781,13 @@ export class CollectionStateManager<
       throw new DuplicateTransactionIdError(transaction.id)
     this.transactions.set(transaction.id, transaction)
     transaction.collections.add(this.collection)
+    if (
+      (transaction.state === `pending` || transaction.state === `persisting`) &&
+      (!this.newestActiveTransaction ||
+        transaction.compareCreatedAt(this.newestActiveTransaction) > 0)
+    ) {
+      this.newestActiveTransaction = transaction
+    }
     return true
   }
 
@@ -718,6 +822,7 @@ export class CollectionStateManager<
    * it after it skips those recomputes.
    */
   private overlayActiveTransactions(): void {
+    this.newestActiveTransaction = undefined
     for (const [id, transaction] of this.transactions) {
       if (transaction.state === `completed` || transaction.state === `failed`) {
         // Defer key-array changes until the next ordered read, so pruning the
@@ -733,6 +838,7 @@ export class CollectionStateManager<
         this.discardedTransactions.has(transaction)
       )
         continue
+      this.newestActiveTransaction = transaction
       for (const mutation of transaction.mutations) {
         if (mutation.collection !== this.collection) continue
         this.pendingLocalChanges.add(mutation.key)
@@ -762,6 +868,45 @@ export class CollectionStateManager<
     return size
   }
 
+  private appendOptimisticChangeEvent(
+    events: Array<InternalChangeMessage<TOutput, TKey>>,
+    key: TKey,
+    previousValue: TOutput | undefined,
+    currentValue: TOutput | undefined,
+    previousVirtualProps: VirtualRowProps<TKey>,
+    nextVirtualProps: VirtualRowProps<TKey>,
+  ): void {
+    if (previousValue === undefined || currentValue === undefined) {
+      if (previousValue !== currentValue) {
+        const inserted = previousValue === undefined
+        events.push({
+          type: inserted ? `insert` : `delete`,
+          key,
+          value: (currentValue ?? previousValue)!,
+          __virtualProps: {
+            value: inserted ? nextVirtualProps : previousVirtualProps,
+          },
+        })
+      }
+    } else if (
+      !sameRowValue(previousValue, currentValue) ||
+      previousVirtualProps.$origin !== nextVirtualProps.$origin ||
+      previousVirtualProps.$hasPendingWrites !==
+        nextVirtualProps.$hasPendingWrites
+    ) {
+      events.push({
+        type: `update`,
+        key,
+        value: currentValue,
+        previousValue,
+        __virtualProps: {
+          value: nextVirtualProps,
+          previousValue: previousVirtualProps,
+        },
+      })
+    }
+  }
+
   /**
    * Collect events for optimistic changes
    */
@@ -779,44 +924,18 @@ export class CollectionStateManager<
     ])
 
     for (const key of allKeys) {
-      const currentValue = this.get(key)
-      const previousValue = this.get(key, previousUpserts, previousDeletes)
-      const previousVirtualProps = this.getVirtualPropsSnapshotForState(key, {
-        rowOrigins: previousRowOrigins,
-        optimisticUpserts: previousUpserts,
-        optimisticDeletes: previousDeletes,
-      })
-      const nextVirtualProps = this.getVirtualPropsSnapshotForState(key)
-
-      if (previousValue === undefined || currentValue === undefined) {
-        if (previousValue !== currentValue) {
-          const inserted = previousValue === undefined
-          events.push({
-            type: inserted ? `insert` : `delete`,
-            key,
-            value: (currentValue ?? previousValue)!,
-            __virtualProps: {
-              value: inserted ? nextVirtualProps : previousVirtualProps,
-            },
-          })
-        }
-      } else if (
-        !sameRowValue(previousValue, currentValue) ||
-        previousVirtualProps.$origin !== nextVirtualProps.$origin ||
-        previousVirtualProps.$hasPendingWrites !==
-          nextVirtualProps.$hasPendingWrites
-      ) {
-        events.push({
-          type: `update`,
-          key,
-          value: currentValue,
-          previousValue,
-          __virtualProps: {
-            value: nextVirtualProps,
-            previousValue: previousVirtualProps,
-          },
-        })
-      }
+      this.appendOptimisticChangeEvent(
+        events,
+        key,
+        this.get(key, previousUpserts, previousDeletes),
+        this.get(key),
+        this.getVirtualPropsSnapshotForState(key, {
+          rowOrigins: previousRowOrigins,
+          optimisticUpserts: previousUpserts,
+          optimisticDeletes: previousDeletes,
+        }),
+        this.getVirtualPropsSnapshotForState(key),
+      )
     }
   }
 
@@ -1194,6 +1313,7 @@ export class CollectionStateManager<
       }
 
       // Set flag to prevent redundant optimistic state recalculations
+      this.overlayCurrent = false
       this.isCommittingSyncTransactions = true
 
       // First collect all keys that will be affected by sync operations
@@ -1300,6 +1420,24 @@ export class CollectionStateManager<
             type: `truncate`,
             collection: this.collection,
           })
+          // A listener may have rolled back a local mutation here, and the
+          // recompute is skipped during the sync commit. Drop attribution only
+          // for keys that no live mutation writes any more. A key that a source
+          // write already consumed keeps that state while its mutation is live.
+          const liveKeys = new Set<TKey>()
+          for (const transaction of this.transactions.values()) {
+            if (
+              transaction.state === `completed` ||
+              transaction.state === `failed` ||
+              this.discardedTransactions.has(transaction)
+            )
+              continue
+            for (const mutation of transaction.mutations)
+              if (mutation.collection === this.collection)
+                liveKeys.add(mutation.key as TKey)
+          }
+          for (const key of this.pendingLocalChanges)
+            if (!liveKeys.has(key)) this.pendingLocalChanges.delete(key)
         }
 
         // Attribution belongs to the whole atomic batch. A repeated write must
@@ -1491,6 +1629,7 @@ export class CollectionStateManager<
 
       // Update cached size after synced data changes
       this.size = this.calculateSize()
+      this.overlayCurrent = true
 
       // Update indexes for all events before emitting
       if (events.length > 0) {
@@ -1678,6 +1817,7 @@ export class CollectionStateManager<
     this.syncedCollectionMetadata.clear()
     this.optimisticUpserts.clear()
     this.optimisticDeletes.clear()
+    this.newestActiveTransaction = undefined
     this.heldOptimisticRows.clear()
     this.hydrationSeedKeys.clear()
     this.hydratedKeys.clear()

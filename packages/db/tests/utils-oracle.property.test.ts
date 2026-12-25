@@ -45,7 +45,7 @@ import {
   expectEqualityPair,
   expectRingLaw,
 } from './deep-equals-support'
-import { oracleProperty } from './oracle-property.js'
+import { oracleProperty, pass, violation } from './oracle-property.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -1244,4 +1244,449 @@ describe(`paired object Set matching work`, () => {
     10,
     pairedReachStates,
   )
+})
+
+/**
+ * Shared-reference DAGs with distinct object identities must still compare in
+ * polynomial work in the number of distinct nodes, not exponential work in
+ * depth (AGENTS.md's Algorithm Efficiency rule). Memoizing proven-equal pairs
+ * keeps both `deepEquals` and `sameRowValue` O(V + E) on object and array
+ * diamond DAGs while preserving exact leaf equality and inequality.
+ *
+ * The independent model predicts equality solely from `(leafA === leafB)` and
+ * bounds child-edge reads linearly in `depth + 1`. Each node on both sides is
+ * wrapped in a Proxy counting child reads (`a`/`b` or `0`/`1`), so an
+ * unmemoized recursive walk exceeds the bound exponentially (2^(depth + 1)).
+ */
+type SharedDagHistory = {
+  depth: number
+  leafA: number
+  leafB: number
+  kind: `object` | `array`
+  mode: `general` | `row`
+}
+
+type SharedDagObservation = {
+  equal: boolean
+  edgeReads: number
+}
+
+const sharedDagStates = [
+  `equal-dag`,
+  `unequal-dag`,
+  `object-dag`,
+  `array-dag`,
+  `general`,
+  `row`,
+] as const
+
+const sharedDagArbitrary: fc.Arbitrary<SharedDagHistory> = fc.record({
+  depth: fc.integer({ min: 4, max: 12 }),
+  leafA: fc.integer({ min: 0, max: 3 }),
+  leafB: fc.integer({ min: 0, max: 3 }),
+  kind: fc.constantFrom(`object`, `array`),
+  mode: fc.constantFrom(`general`, `row`),
+})
+
+function buildCountedDag(
+  depth: number,
+  leaf: number,
+  kind: `object` | `array`,
+  onEdgeRead: () => void,
+): unknown {
+  let node: object = kind === `object` ? { leaf } : [leaf]
+  for (let level = 0; level < depth; level++) {
+    const child = node
+    const raw: object =
+      kind === `object` ? { a: child, b: child } : [child, child]
+    node = new Proxy(raw, {
+      get(target, prop, receiver) {
+        if (
+          (kind === `object` && (prop === `a` || prop === `b`)) ||
+          (kind === `array` && (prop === `0` || prop === `1`))
+        ) {
+          onEdgeRead()
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+  }
+  return node
+}
+
+describe(`shared-reference DAG comparison work`, () => {
+  oracleProperty<SharedDagHistory, { equal: boolean; maxEdgeReads: number }>({
+    id: `utils.shared-dag-work`,
+    law: {
+      statement: `For every freshly allocated binary DAG of depth D (object or array), deepEquals and sameRowValue return the leaf equality result while reading child edges O(D) times rather than O(2^D).`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/utils.ts deepEquals / sameRowValue contract.`,
+      limits: `Bounds child-edge reads on acyclic shared-reference binary DAGs of depth 4..12; cyclic graphs remain covered by the ring and Set laws above. Reads that mutate the value being compared (for example a getter that changes a sibling) are outside the contract; comparison reads must be side-effect free (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).`,
+    },
+    owns: [`src/utils.ts#deepEqualsInternal`],
+    histories: {
+      arbitrary: sharedDagArbitrary,
+      runs: 40,
+      fixedSeeds: [fixedSeed],
+      states: sharedDagStates,
+      constructed: [
+        {
+          name: `equal object DAG`,
+          enters: [`equal-dag`, `object-dag`, `general`],
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            kind: `object`,
+            mode: `general`,
+          }),
+        },
+        {
+          name: `unequal object DAG`,
+          enters: [`unequal-dag`, `object-dag`, `row`],
+          build: (base) => ({
+            ...base,
+            leafB: (base.leafA + 1) % 4,
+            kind: `object`,
+            mode: `row`,
+          }),
+        },
+        {
+          name: `equal array DAG`,
+          enters: [`equal-dag`, `array-dag`, `row`],
+          build: (base) => ({
+            ...base,
+            leafB: base.leafA,
+            kind: `array`,
+            mode: `row`,
+          }),
+        },
+        {
+          name: `unequal array DAG`,
+          enters: [`unequal-dag`, `array-dag`, `general`],
+          build: (base) => ({
+            ...base,
+            leafB: (base.leafA + 1) % 4,
+            kind: `array`,
+            mode: `general`,
+          }),
+        },
+      ],
+    },
+    model: (history) => ({
+      equal: history.leafA === history.leafB,
+      // Memoized binary DAG comparison visits each of the `depth` internal
+      // pairs at most once (2 edge reads per side = 4 * depth reads).
+      maxEdgeReads: 4 * history.depth + 4,
+    }),
+    driver: (history, observe) => {
+      observe(
+        `reach`,
+        history.leafA === history.leafB ? `equal-dag` : `unequal-dag`,
+      )
+      observe(`reach`, history.kind === `object` ? `object-dag` : `array-dag`)
+      observe(`reach`, history.mode)
+      let edgeReads = 0
+      const left = buildCountedDag(
+        history.depth,
+        history.leafA,
+        history.kind,
+        () => {
+          edgeReads++
+        },
+      )
+      const right = buildCountedDag(
+        history.depth,
+        history.leafB,
+        history.kind,
+        () => {
+          edgeReads++
+        },
+      )
+      const equal =
+        history.mode === `row`
+          ? sameRowValue(left, right)
+          : deepEquals(left, right)
+      observe(`result`, { equal, edgeReads } satisfies SharedDagObservation)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result observation`,
+          `shared DAG equality`,
+        )
+      }
+      const actual = entry.value as SharedDagObservation
+      if (actual.equal !== expected.equal) {
+        return violation(
+          `result.equal`,
+          `expected equality ${String(expected.equal)}, observed ${String(actual.equal)}`,
+          `shared DAG equality`,
+        )
+      }
+      if (actual.edgeReads > expected.maxEdgeReads) {
+        return violation(
+          `result.edgeReads`,
+          `expected at most ${expected.maxEdgeReads} edge reads, observed ${actual.edgeReads}`,
+          `shared DAG linear work`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects wrong equality result`,
+        history: { constructed: `equal object DAG` },
+        law: `shared DAG equality`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedDagObservation),
+                    equal: !(entry.value as SharedDagObservation).equal,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects exponential edge revisit`,
+        history: { constructed: `equal object DAG` },
+        law: `shared DAG linear work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SharedDagObservation),
+                    edgeReads: 100_000,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  /**
+   * Memoizing proven-equal pairs must never distort cycle-sensitive equality or
+   * mutate caller-owned WeakSet operands. Comparing cyclic graphs that share
+   * references across both operands (`a.c = c, c.a = a, b.c = { a }, e.a = b`)
+   * must agree with an unmemoized cycle-aware walk, and comparing WeakSet
+   * instances with enumerable fields must leave every WeakSet untouched.
+   */
+  type MemoSoundnessHistory = {
+    caseKind:
+      | `shared-cycle-conflict`
+      | `inactive-shortcut-then-rebound-cycle`
+      | `weakset-no-mutation`
+      | `weakset-preloaded-unequal`
+    leaf: number
+  }
+
+  type MemoSoundnessObs = {
+    equal: boolean
+    weakSetMutated: boolean
+  }
+
+  const memoSoundnessStates = [
+    `shared-cycle-conflict`,
+    `inactive-shortcut-then-rebound-cycle`,
+    `weakset-no-mutation`,
+    `weakset-preloaded-unequal`,
+  ] as const
+
+  oracleProperty<
+    MemoSoundnessHistory,
+    { equal: boolean; weakSetMutated: boolean }
+  >({
+    id: `utils.memo-soundness`,
+    law: {
+      statement: `For every cyclic graph sharing references across operands (including pairs first proven via an inactive identical-reference shortcut and later revisited under an active conflicting ancestor binding) and every WeakSet operand with enumerable properties, deepEquals and sameRowValue preserve exact unmemoized cycle semantics and never mutate caller WeakSet contents.`,
+      authority: `src/utils.ts deepEquals / sameRowValue cycle and immutability contract.`,
+      limits: `Covers cross-operand shared cycles revisiting a pair under conflicting ancestor bindings, plus WeakSet instances carrying enumerable fields. Reads that mutate the value being compared (for example a getter that changes a sibling) are outside the contract; comparison reads must be side-effect free (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).`,
+    },
+    owns: [`src/utils.ts#deepEqualsInternal`],
+    histories: {
+      arbitrary: fc.record({
+        caseKind: fc.constantFrom(
+          `shared-cycle-conflict`,
+          `inactive-shortcut-then-rebound-cycle`,
+          `weakset-no-mutation`,
+          `weakset-preloaded-unequal`,
+        ),
+        leaf: fc.integer({ min: 0, max: 5 }),
+      }),
+      runs: 30,
+      fixedSeeds: [20261214],
+      states: memoSoundnessStates,
+      constructed: [
+        {
+          name: `cross-operand cycle revisits pair under conflicting ancestor binding`,
+          enters: [`shared-cycle-conflict`],
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `shared-cycle-conflict`,
+          }),
+        },
+        {
+          name: `pair proven via inactive identical-reference shortcut rejects conflicting rebound cycle`,
+          enters: [`inactive-shortcut-then-rebound-cycle`],
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `inactive-shortcut-then-rebound-cycle`,
+          }),
+        },
+        {
+          name: `WeakSet operands are never mutated by memo storage`,
+          enters: [`weakset-no-mutation`],
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `weakset-no-mutation`,
+          }),
+        },
+        {
+          name: `preloaded WeakSet operand cannot trigger false equality`,
+          enters: [`weakset-preloaded-unequal`],
+          build: (base): MemoSoundnessHistory => ({
+            ...base,
+            caseKind: `weakset-preloaded-unequal`,
+          }),
+        },
+      ],
+    },
+    model: (history) => ({
+      equal: history.caseKind === `weakset-no-mutation`,
+      weakSetMutated: false,
+    }),
+    driver: (history, observe) => {
+      observe(`reach`, history.caseKind)
+      if (history.caseKind === `inactive-shortcut-then-rebound-cycle`) {
+        // 7-record witness: x -> a -> z -> x, y -> c -> z, b -> w -> y.
+        // Comparing [x, a] with [y, b]: (x, y) first hits z === z while z is
+        // inactive; later (a, b) reaches (x, y) with a bound to b, which must
+        // reject (a, c) rather than reusing a cached (x, y) proof.
+        const z: Record<string, unknown> = { tag: history.leaf, next: null }
+        const a: Record<string, unknown> = { tag: history.leaf, next: z }
+        const x: Record<string, unknown> = { tag: history.leaf, next: a }
+        z.next = x
+        const c: Record<string, unknown> = { tag: history.leaf, next: z }
+        const y: Record<string, unknown> = { tag: history.leaf, next: c }
+        const w: Record<string, unknown> = { tag: history.leaf, next: y }
+        const b: Record<string, unknown> = { tag: history.leaf, next: w }
+        const equal = deepEquals([x, a], [y, b]) || sameRowValue([x, a], [y, b])
+        observe(`result`, {
+          equal,
+          weakSetMutated: false,
+        } satisfies MemoSoundnessObs)
+        return
+      }
+      if (history.caseKind === `shared-cycle-conflict`) {
+        const a: Record<string, unknown> = { tag: history.leaf }
+        const c: Record<string, unknown> = { a }
+        a.c = c
+        const b: Record<string, unknown> = { tag: history.leaf, c: { a } }
+        const e: Record<string, unknown> = { a: b }
+        const equal = deepEquals([a, c], [b, e]) || sameRowValue([a, c], [b, e])
+        observe(`result`, {
+          equal,
+          weakSetMutated: false,
+        } satisfies MemoSoundnessObs)
+        return
+      }
+      if (history.caseKind === `weakset-no-mutation`) {
+        const makeWs = (v: number) =>
+          Object.assign(new WeakSet<object>(), { child: { v } })
+        const a = makeWs(history.leaf)
+        const b = makeWs(history.leaf)
+        const c = makeWs(history.leaf)
+        const equal = deepEquals([a, a], [b, c])
+        observe(`result`, {
+          equal,
+          weakSetMutated: b.has(c),
+        } satisfies MemoSoundnessObs)
+        return
+      }
+      const a = Object.assign(new WeakSet<object>(), {
+        child: { v: history.leaf },
+      })
+      const b = Object.assign(new WeakSet<object>(), {
+        child: { v: history.leaf },
+      })
+      const unequal = Object.assign(new WeakSet<object>(), {
+        child: { v: history.leaf + 1 },
+      })
+      b.add(unequal)
+      const equal = deepEquals([a, a], [b, unequal])
+      observe(`result`, {
+        equal,
+        weakSetMutated: false,
+      } satisfies MemoSoundnessObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `memo soundness`)
+      }
+      const actual = entry.value as MemoSoundnessObs
+      if (actual.equal !== expected.equal) {
+        return violation(
+          `result.equal`,
+          `expected equal=${String(expected.equal)}, observed ${String(actual.equal)}`,
+          `memo cycle soundness`,
+        )
+      }
+      if (actual.weakSetMutated !== expected.weakSetMutated) {
+        return violation(
+          `result.weakSetMutated`,
+          `caller WeakSet was mutated during deepEquals`,
+          `memo input immutability`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects false equality on conflicting cycle binding`,
+        history: {
+          constructed: `cross-operand cycle revisits pair under conflicting ancestor binding`,
+        },
+        law: `memo cycle soundness`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as MemoSoundnessObs),
+                    equal: true,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects mutating caller WeakSet`,
+        history: {
+          constructed: `WeakSet operands are never mutated by memo storage`,
+        },
+        law: `memo input immutability`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as MemoSoundnessObs),
+                    weakSetMutated: true,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
 })

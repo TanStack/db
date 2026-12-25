@@ -2,7 +2,12 @@ import { withArrayChangeTracking, withFlatChangeTracking } from '../proxy'
 import { assertCollectionKey } from '../utils'
 import { normalizeError } from '../utils/error.js'
 import { safeRandomUUID } from '../utils/uuid'
-import { createTransaction, getActiveTransaction } from '../transactions'
+import {
+  applyTransactionMutationsAndCollect,
+  consumeExternalTransactionEdits,
+  createTransaction,
+  getActiveTransaction,
+} from '../transactions'
 import {
   DeleteKeyNotFoundError,
   DuplicateKeyError,
@@ -200,8 +205,13 @@ export class CollectionMutationsManager<
     // The Collection owns the request before its handler can write through
     // sync, so a confirmation written by the handler waits for settlement.
     this.state.trackTransaction(transaction)
-    transaction.applyMutations(mutations)
-    this.state.recomputeOptimisticState(true)
+    const hadExternalEdits = consumeExternalTransactionEdits(transaction)
+    const merged = applyTransactionMutationsAndCollect(transaction, mutations)
+    if (merged !== null && !hadExternalEdits) {
+      this.state.applyOptimisticMutationsDelta(transaction, merged, true)
+    } else {
+      this.state.recomputeOptimisticState(true)
+    }
   }
 
   /** Join the caller's transaction or run the Collection's own handler. */

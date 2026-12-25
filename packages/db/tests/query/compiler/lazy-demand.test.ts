@@ -133,45 +133,6 @@ describe(`compiled lazy demand presence`, () => {
     },
   )
 
-  it.each([
-    { name: `numbers`, first: 3, second: 3 },
-    { name: `signed zero`, first: -0, second: 0 },
-    { name: `Date values`, first: new Date(3), second: new Date(3) },
-    {
-      name: `binary values`,
-      first: Buffer.from([3]),
-      second: new Uint8Array([3]),
-    },
-  ])(
-    `retains one demand until the last $name contributor leaves`,
-    async ({ first, second }) => {
-      const h = createDemandHarness()
-      const a: Row = { id: 1, key: first }
-      const b: Row = { id: 2, key: second }
-      try {
-        h.input.sendData([
-          [[a.id, a], 1],
-          [[b.id, b], 1],
-        ])
-        h.graph.run()
-        expect(h.transitions).toHaveLength(1)
-        expect(h.transitions[0]).toHaveLength(1)
-        expect(h.resultWeight()).toBe(2)
-        h.input.sendData([[[a.id, a], -1]])
-        h.graph.run()
-        expect(h.transitions).toHaveLength(1)
-        expect(h.resultWeight()).toBe(1)
-        h.input.sendData([[[b.id, b], -1]])
-        h.graph.run()
-        expect(h.transitions).toHaveLength(2)
-        expect(h.transitions[1]).toEqual([])
-        expect(h.resultWeight()).toBe(0)
-      } finally {
-        await h.cleanup()
-      }
-    },
-  )
-
   it(`does not demand nullish keys or add lazy demand for a full join`, async () => {
     for (const joinType of [`left`, `full`] as const) {
       const h = createDemandHarness(joinType)

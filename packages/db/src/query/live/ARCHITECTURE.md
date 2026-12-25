@@ -797,6 +797,14 @@ ActiveBucket(bucket, demand parameters)
     -> source deltas return to D2 inputs
 ```
 
+Lazy join demand promises demanded values, not instances. When several live
+rows supply equal values, such as equal Dates, the demand keeps the object of
+the row that first supplied it while that row stays live. When that row leaves
+and an equal row remains, the demand switches to a remaining row's object. A
+deleted row's object is never demanded. (Decision by Kyle Mathews, GitHub
+KyleAMathews, 2026-12-24. This rule is separate from the grouping
+representative in Identity, which takes the smallest row key.)
+
 The adapter groups demand into shared source work, not one request per bucket:
 
 ```ts
@@ -835,7 +843,9 @@ getters. The signal and subscription references do not change, but their
 lifecycle remains live. Cancellation and release are not data mutations.
 A truncate replay asks again for each retained demand with that demand's
 request data, so an adapter sees the same `where` expression it received
-before the truncate.
+before the truncate. A narrowed acquisition is new request data: its `where` is
+the subscription's own filter, when it has one, combined with the current demand
+keys (docs-settled, subject to review).
 The immutable-demand boundary matrix checks direct and deferred sync startup,
 adapter return and asynchronous settlement, cancellation, and release identity.
 
@@ -877,6 +887,18 @@ an independent source write happens to match it. Source deletions during replay
 stay private until successful publication; failure preserves the last complete
 snapshot. Query filters and routes, not demand retirement, decide which retained
 source rows belong in a query result.
+
+Lazy join demand follows the query's parent keys even while the query is in
+error after its first child load failed (maintainer decision, 2026-12-23). A
+parent added then creates its child demand: the request is made, and a later
+sync-run restart acquires it. A parent removed releases the demand that holds
+its key at once, so the restart does not acquire it; a segment that holds
+other keys is requested again for them. This applies only while the query is in
+error. After readiness a partial shrink keeps its intersecting acquisition, as
+the contraction paragraph below states, without a new request or an unload; its
+logical request then narrows to the current keys, so a replay or reload loads
+only those keys and not the removed parent's. The query publishes no rows while
+in error, and a crashed query runs no graph.
 
 ### Cleanup, restart, and detached waiters
 

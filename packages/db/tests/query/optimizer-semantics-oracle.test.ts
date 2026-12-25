@@ -37,22 +37,33 @@
  * The nested matching cases also reject an all-empty QueryRef implementation.
  */
 
+import { fc } from '@fast-check/vitest'
 import { describe, expect } from 'vitest'
 import { createLiveQueryCollection } from '../../src/query/index.js'
 import { createCollection } from '../../src/collection/index.js'
 import { optimizeQuery } from '../../src/query/optimizer.js'
 import {
   add,
+  and,
   caseWhen,
   eq,
+  gte,
   isUndefined,
   max,
   or,
   sum,
 } from '../../src/query/builder/functions.js'
-import { CollectionRef, Func, PropRef } from '../../src/query/ir.js'
+import {
+  CollectionRef,
+  Func,
+  PropRef,
+  QueryRef,
+  Value,
+} from '../../src/query/ir.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { readExactBucket } from '../../src/indexes/index-runtime.js'
 import { mockSyncCollectionOptions, stripVirtualProps } from '../utils.js'
-import { oracleProperty } from '../oracle-config.js'
+import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
@@ -68,8 +79,8 @@ import {
   sourceTerms,
   teams,
 } from './optimizer-semantics-support.js'
+import type { BasicExpression, QueryIR, Where } from '../../src/query/ir.js'
 import type { Member, Row, Team } from './optimizer-semantics-support.js'
-import type { QueryIR, Where } from '../../src/query/ir.js'
 
 describe('optimizer aggregate semantics', () => {
   const aggregateShapes = [
@@ -621,6 +632,661 @@ describe(`optimizer residual convergence`, () => {
         runTwoActiveSourcesHistory(),
       ),
     check: forwardAssertionJudgment,
+  })
+
+  type DeepStackSpec =
+    | { kind: `direct`; op: `and` | `or`; depth: number }
+    | { kind: `ordered-and`; depth: number }
+    | { kind: `queryref-join-or`; depth: number }
+    | { kind: `empty-and-pair` }
+
+  type DeepStackObs = {
+    threw: boolean
+    ids: Array<number>
+  }
+
+  // Where the optimizer put the deep OR of the joined QueryRef history: the
+  // outer WHERE and the QueryRef's own WHERE, as optimizeQuery returns them.
+  type DeepStackPlanObs =
+    | { threw: true }
+    | { outerWhere: number; innerWhere: number; innerIsOr: boolean }
+
+  type DeepStackExpected = DeepStackObs & { plan?: DeepStackPlanObs }
+
+  const isOrExpression = (where: Where | undefined): boolean => {
+    const expr =
+      where !== undefined && `expression` in where ? where.expression : where
+    return expr?.type === `func` && expr.name === `or`
+  }
+
+  // The ordered AND read, generated. A deep AND chain of `id >= 0` conjuncts
+  // and an `keep = true` conjunct select rows, which come back ordered by `v`
+  // with ties, nulls and both directions. Each row's `v` is drawn from a few
+  // values, so ties are common. The read's public result is the rows in the
+  // requested order, and ties may come in any order (docs/guides/sorting.md).
+  type OrderedAndRow = { id: number; v: number | null; keep: boolean }
+  type OrderedAndSpec = {
+    rows: Array<OrderedAndRow>
+    depth: number
+    direction: `asc` | `desc`
+    nulls: `first` | `last`
+  }
+  type OrderedAndObs = { threw: boolean; keys: Array<number> }
+  type OrderedAndExpected = {
+    threw: boolean
+    terms: Array<number | null>
+    pool: Array<number>
+  }
+
+  // Nulls go first or last, as asked. Values compare by the direction.
+  const compareOrderedTerms = (
+    a: number | null,
+    b: number | null,
+    spec: Pick<OrderedAndSpec, `direction` | `nulls`>,
+  ): number => {
+    if (a === null || b === null) {
+      if (a === b) return 0
+      const nullFirst = spec.nulls === `first`
+      return (a === null) === nullFirst ? -1 : 1
+    }
+    return spec.direction === `asc` ? a - b : b - a
+  }
+
+  type OrderedAndDraw = Omit<OrderedAndSpec, `rows`> & {
+    rows: Array<Omit<OrderedAndRow, `id`>>
+  }
+
+  const orderedAndArb: fc.Arbitrary<OrderedAndDraw> = fc.record({
+    rows: fc.array(
+      fc.record({
+        v: fc.constantFrom<number | null>(null, 0, 1, 2, 2),
+        keep: fc.constantFrom(true, false, false, false, false, false),
+      }),
+      { minLength: 1, maxLength: 40 },
+    ),
+    depth: fc.constantFrom(3, 50),
+    direction: fc.constantFrom<`asc` | `desc`>(`asc`, `desc`),
+    nulls: fc.constantFrom<`first` | `last`>(`first`, `last`),
+  })
+
+  oracleProperty<OrderedAndDraw, OrderedAndExpected, OrderedAndSpec>({
+    id: `optimizer-semantics.ordered-and-generated`,
+    law: {
+      statement: `For every AND chain of id-range conjuncts with an equality conjunct on a boolean column, an ordered currentStateAsChanges read publishes the matching rows in the requested order: the sort terms of the returned rows are the terms of the matching rows, nulls first or last as asked and values in the requested direction, and each tied row may come in any order.`,
+      authority: `docs/guides/sorting.md, "The sorting law" and "What a tie means" (tied rows may come in any order); AGENTS.md Algorithm Efficiency rule for deep chains; src/query/compiler/evaluators.ts SQL 3VL logical contract (keep is never null).`,
+      limits: `Rows of 1..40 with ids 1..n, v drawn from null, 0, 1, 2 (ties common), keep true in about one row in six, chains of depth 3 or 50 (depth 4000 is the enumerated property above), orderBy v asc or desc with nulls first or last, a BTree index on v (asc, nulls first) and on keep. Reads run without a limit, so the LIMIT cut through a tie is not generated here.`,
+    },
+    owns: [
+      `src/query/optimizer.ts#optimizeQuery`,
+      `src/query/compiler/evaluators.ts`,
+      `src/collection/change-events.ts`,
+    ],
+    histories: {
+      arbitrary: orderedAndArb,
+      runs: 40,
+      fixedSeeds: [20261224],
+      states: [`ordered AND bypass lookup`],
+      constructed: [
+        {
+          name: `ordered AND reads a small keep bucket under the bypass cap`,
+          enters: [`ordered AND bypass lookup`],
+          build: (base): OrderedAndDraw => ({
+            ...base,
+            rows: Array.from({ length: 40 }, (_, index) => ({
+              v: index % 4 === 0 ? null : index % 3,
+              // Two matches with different v (2 and 0), so reversing them leaves the allowed set.
+              keep: index === 5 || index === 6,
+            })),
+            depth: 50,
+            direction: `desc`,
+            // The v index sorts nulls first, so only nulls first matches it.
+            nulls: `first`,
+          }),
+        },
+      ],
+    },
+    resolve: (draw): OrderedAndSpec => ({
+      ...draw,
+      rows: draw.rows.map((row, index) => ({ id: index + 1, ...row })),
+    }),
+    model: (spec): OrderedAndExpected => {
+      const matching = spec.rows.filter((row) => row.keep)
+      const terms = matching
+        .map((row) => row.v)
+        .sort((a, b) => compareOrderedTerms(a, b, spec))
+      return {
+        threw: false,
+        terms,
+        pool: matching.map((row) => row.id),
+      }
+    },
+    driver: async (spec, observe) => {
+      const col = createCollection<OrderedAndRow, number>({
+        id: `ordered-and-generated-${spec.rows.length}-${spec.depth}`,
+        getKey: (row) => row.id,
+        startSync: true,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            begin()
+            for (const row of spec.rows) write({ type: `insert`, value: row })
+            commit()
+            markReady()
+            return () => {}
+          },
+        },
+      })
+      col.createIndex((row) => row.v, { indexType: BTreeIndex })
+      col.createIndex((row) => row.keep, { indexType: BTreeIndex })
+      // The selective bypass's entry: exact-bucket lookups on the keep index.
+      let bucketLookups = 0
+      const keepIndex = [...col.indexes.values()].find(
+        (idx) =>
+          idx.expression.type === `ref` && idx.expression.path[0] === `keep`,
+      ) as unknown as
+        { [readExactBucket]?: (value: unknown) => unknown } | undefined
+      const lookup = keepIndex?.[readExactBucket]
+      if (keepIndex && lookup) {
+        keepIndex[readExactBucket] = (value: unknown) => {
+          bucketLookups++
+          return lookup.call(keepIndex, value)
+        }
+      }
+      let threw = false
+      let keys: Array<number> = []
+      try {
+        let expr: BasicExpression<boolean> = new Func(`gte`, [
+          new PropRef([`id`]),
+          new Value(0),
+        ])
+        for (let i = 1; i < spec.depth; i++) {
+          expr = new Func(`and`, [
+            expr,
+            new Func(`gte`, [new PropRef([`id`]), new Value(0)]),
+          ])
+        }
+        const changes = col.currentStateAsChanges({
+          where: new Func(`and`, [
+            expr,
+            new Func(`eq`, [new PropRef([`keep`]), new Value(true)]),
+          ]),
+          orderBy: [
+            {
+              expression: new PropRef([`v`]),
+              compareOptions: {
+                direction: spec.direction,
+                nulls: spec.nulls,
+                stringSort: `locale`,
+              },
+            },
+          ],
+        })
+        keys = changes === undefined ? [] : changes.map((change) => change.key)
+      } catch {
+        threw = true
+      } finally {
+        await col.cleanup()
+      }
+      if (bucketLookups > 0) observe(`reach`, `ordered AND bypass lookup`)
+      observe(`result`, { threw, keys } satisfies OrderedAndObs)
+    },
+    check: (spec, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry)
+        return violation(`result`, `missing result`, `ordered AND read`)
+      const actual = entry.value as OrderedAndObs
+      if (actual.threw !== expected.threw) {
+        return violation(
+          `result.threw`,
+          `expected threw=${expected.threw}, observed ${actual.threw}`,
+          `ordered AND read`,
+        )
+      }
+      if (actual.keys.length !== expected.terms.length) {
+        return violation(
+          `result.keys`,
+          `expected ${expected.terms.length} rows, observed ${actual.keys.length}`,
+          `ordered AND read`,
+        )
+      }
+      // The allowed set: the terms come in order, and each returned key is a
+      // distinct matching row whose term is the one owed at its position.
+      const pool = new Set(expected.pool)
+      const termOf = new Map(spec.rows.map((row) => [row.id, row.v]))
+      const seen = new Set<number>()
+      for (let i = 0; i < actual.keys.length; i++) {
+        const key = actual.keys[i]!
+        if (!pool.has(key) || seen.has(key)) {
+          return violation(
+            `result.keys`,
+            `position ${i} returned ${key}, not a distinct matching row`,
+            `ordered AND read`,
+          )
+        }
+        seen.add(key)
+        if (termOf.get(key) !== expected.terms[i]) {
+          return violation(
+            `result.keys`,
+            `position ${i} returned row ${key} with sort term ${JSON.stringify(termOf.get(key))}, expected ${JSON.stringify(expected.terms[i])}`,
+            `ordered AND read`,
+          )
+        }
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects a reversed sort-term order`,
+        history: {
+          constructed: `ordered AND reads a small keep bucket under the bypass cap`,
+        },
+        law: `ordered AND read`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as OrderedAndObs),
+                    keys: [...(entry.value as OrderedAndObs).keys].reverse(),
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  oracleProperty<DeepStackSpec, DeepStackExpected>({
+    id: `optimizer-semantics.deep-and-stack-safety`,
+    law: {
+      statement: `Deep left-nested AND and OR chains (up to 4,000 terms with decisive true, false, and null/UNKNOWN operands, including pushdown through a joined QueryRef, and an AND chain read through an ordered currentStateAsChanges with an eligible BTree order index) and empty AND pairs optimize, compile and read without overflowing the JavaScript call stack or throwing optimizer errors, and publish the exact rows matching the independent 3VL model in the requested order.`,
+      authority: `AGENTS.md Algorithm Efficiency rule and src/query/optimizer.ts / evaluators.ts SQL 3VL logical contract.`,
+      limits: `Enumerated direct AND/OR chains at depths 50 and 4,000, ordered AND reads at depths 50 and 4,000 with an id BTree order index and a v BTree equality index on the six fixed rows (ties, a null, and generated rows are in optimizer-semantics.ordered-and-generated), joined QueryRef 4,000-deep OR pushdown, and direct IR empty AND pair.`,
+    },
+    owns: [
+      `src/query/optimizer.ts#optimizeQuery`,
+      `src/query/ir.ts#collectPropRefs`,
+      `src/query/compiler/evaluators.ts`,
+      `src/collection/change-events.ts`,
+    ],
+    histories: [
+      { kind: `direct` as const, op: `and` as const, depth: 50 },
+      { kind: `direct` as const, op: `and` as const, depth: 4000 },
+      { kind: `direct` as const, op: `or` as const, depth: 50 },
+      { kind: `direct` as const, op: `or` as const, depth: 4000 },
+      { kind: `queryref-join-or` as const, depth: 4000 },
+      { kind: `empty-and-pair` as const },
+      // Appended so the calibrations' enumerated indices stay stable.
+      { kind: `ordered-and` as const, depth: 50 },
+      { kind: `ordered-and` as const, depth: 4000 },
+    ],
+    label: (spec) =>
+      spec.kind === `ordered-and`
+        ? `reads ${spec.depth} nested AND terms in requested order through an ordered index without stack overflow`
+        : spec.kind === `direct`
+          ? `optimizes ${spec.depth} nested ${spec.op.toUpperCase()} terms without stack overflow`
+          : spec.kind === `queryref-join-or`
+            ? `pushes ${spec.depth} nested OR terms through joined QueryRef without stack overflow`
+            : `optimizes two empty AND clauses as identity true without throwing`,
+    resolve: (spec) => spec,
+    model: (spec): DeepStackExpected => {
+      if (spec.kind === `empty-and-pair`) {
+        // Both empty ANDs are identity true: no clause is left in either place.
+        return {
+          threw: false,
+          ids: [1, 2, 3, 4],
+          plan: { outerWhere: 0, innerWhere: 0, innerIsOr: false },
+        }
+      }
+      // The matches (v = 1, keep) are 1, 5 and 6 in requested id order.
+      if (spec.kind === `ordered-and`) return { threw: false, ids: [1, 5, 6] }
+      if (spec.kind === `queryref-join-or`) {
+        // Pushdown moves the whole OR into the QueryRef, so the outer WHERE is
+        // empty and the QueryRef holds one OR clause.
+        return {
+          threw: false,
+          ids: [1, 4],
+          plan: { outerWhere: 0, innerWhere: 1, innerIsOr: true },
+        }
+      }
+      return {
+        threw: false,
+        ids: spec.op === `and` ? [1] : [1, 4],
+      }
+    },
+    driver: async (plan, observe) => {
+      type DeepRow = { id: number; v: number | null; keep: boolean }
+      const sourceRows: Array<DeepRow> = [
+        { id: 1, v: 1, keep: true },
+        { id: 2, v: 0, keep: true },
+        { id: 3, v: null, keep: true },
+        { id: 4, v: 1, keep: false },
+      ]
+      // The ordered reads insert their matches out of requested order, so a
+      // reversed traversal of the id index changes the returned sequence.
+      const orderedRows: Array<DeepRow> = [
+        { id: 6, v: 1, keep: true },
+        { id: 2, v: 0, keep: true },
+        { id: 1, v: 1, keep: true },
+        { id: 5, v: 1, keep: true },
+        { id: 4, v: 1, keep: false },
+        { id: 3, v: null, keep: true },
+      ]
+      const dataset = plan.kind === `ordered-and` ? orderedRows : sourceRows
+      const col = createCollection<DeepRow, number>({
+        id: `deep-stack-${plan.kind}-${`depth` in plan ? plan.depth : 0}`,
+        getKey: (row) => row.id,
+        startSync: true,
+        sync: {
+          sync: ({ begin, write, commit, markReady }) => {
+            begin()
+            for (const row of dataset) {
+              write({ type: `insert`, value: row })
+            }
+            commit()
+            markReady()
+            return () => {}
+          },
+        },
+      })
+      if (plan.kind === `empty-and-pair`) {
+        let threw = false
+        let ids: Array<number> = []
+        let q: ReturnType<typeof createLiveQueryCollection> | undefined
+        try {
+          const { optimizedQuery } = optimizeQuery({
+            from: new CollectionRef(col as never, `r`),
+            where: [new Func(`and`, []), new Func(`and`, [])],
+          })
+          observe(`plan`, {
+            outerWhere: optimizedQuery.where?.length ?? 0,
+            innerWhere: 0,
+            innerIsOr: false,
+          } satisfies DeepStackPlanObs)
+          // The rows come from the production read of the same two empty
+          // WHERE clauses, so the expectation is not derived from the fixture.
+          q = createLiveQueryCollection((qb) =>
+            qb
+              .from({ r: col })
+              .where(() => new Func(`and`, []))
+              .where(() => new Func(`and`, []))
+              .select(({ r }) => ({ id: r.id })),
+          )
+          await q.preload()
+          ids = q.toArray
+            .map((r) => (r as { id: number }).id)
+            .sort((a, b) => a - b)
+        } catch {
+          threw = true
+        } finally {
+          await q?.cleanup()
+          await col.cleanup()
+        }
+        observe(`result`, { threw, ids } satisfies DeepStackObs)
+        return
+      }
+
+      if (plan.kind === `ordered-and`) {
+        col.createIndex((r) => r.id, { indexType: BTreeIndex })
+        col.createIndex((r) => r.v, { indexType: BTreeIndex })
+        let threw = false
+        let ids: Array<number> = []
+        try {
+          let expr: BasicExpression<boolean> = new Func(`eq`, [
+            new PropRef([`v`]),
+            new Value(1),
+          ])
+          for (let i = 0; i < plan.depth; i++) {
+            expr = new Func(`and`, [
+              expr,
+              new Func(`gte`, [new PropRef([`id`]), new Value(0)]),
+            ])
+          }
+          const changes = col.currentStateAsChanges({
+            where: new Func(`and`, [
+              expr,
+              new Func(`eq`, [new PropRef([`keep`]), new Value(true)]),
+            ]),
+            orderBy: [
+              {
+                expression: new PropRef([`id`]),
+                compareOptions: {
+                  direction: `asc`,
+                  nulls: `first`,
+                  stringSort: `locale`,
+                },
+              },
+            ],
+          })
+          ids = changes === undefined ? [] : changes.map((change) => change.key)
+        } catch {
+          threw = true
+        } finally {
+          await col.cleanup()
+        }
+        observe(`result`, { threw, ids } satisfies DeepStackObs)
+        return
+      }
+
+      if (plan.kind === `queryref-join-or`) {
+        const right = createCollection<{ id: number }, number>({
+          id: `deep-stack-right-${plan.depth}`,
+          getKey: (row) => row.id,
+          startSync: true,
+          sync: {
+            sync: ({ begin, write, commit, markReady }) => {
+              begin()
+              for (const row of sourceRows) {
+                write({ type: `insert`, value: { id: row.id } })
+              }
+              commit()
+              markReady()
+              return () => {}
+            },
+          },
+        })
+        // The same joined shape as the live query, optimized directly, so the
+        // plan records where the optimizer placed the deep OR.
+        const eqS = (n: number) =>
+          new Func(`eq`, [new PropRef([`s`, `v`]), new Value(n)])
+        const deepOr = Array.from({ length: plan.depth }).reduce<
+          BasicExpression<boolean>
+        >((expr) => new Func(`or`, [expr, eqS(-1)]), eqS(999))
+        const planOr = new Func(`or`, [deepOr, eqS(1)])
+        try {
+          const { optimizedQuery } = optimizeQuery({
+            from: new QueryRef(
+              {
+                from: new CollectionRef(col as never, `r`),
+                select: {
+                  id: new PropRef([`r`, `id`]),
+                  v: new PropRef([`r`, `v`]),
+                },
+              },
+              `s`,
+            ),
+            join: [
+              {
+                from: new CollectionRef(right as never, `j`),
+                type: `inner`,
+                on: new Func(`eq`, [
+                  new PropRef([`s`, `id`]),
+                  new PropRef([`j`, `id`]),
+                ]),
+              },
+            ],
+            where: [planOr],
+            select: { id: new PropRef([`s`, `id`]) },
+          })
+          const inner =
+            optimizedQuery.from.type === `queryRef`
+              ? (optimizedQuery.from.query.where ?? [])
+              : []
+          observe(`plan`, {
+            outerWhere: optimizedQuery.where?.length ?? 0,
+            innerWhere: inner.length,
+            innerIsOr: isOrExpression(inner[0]),
+          } satisfies DeepStackPlanObs)
+        } catch {
+          observe(`plan`, { threw: true } satisfies DeepStackPlanObs)
+        }
+
+        let threw = false
+        let ids: Array<number> = []
+        let q: ReturnType<typeof createLiveQueryCollection> | undefined
+        try {
+          q = createLiveQueryCollection((qb) => {
+            const sub = qb
+              .from({ r: col })
+              .select(({ r }) => ({ id: r.id, v: r.v }))
+            return qb
+              .from({ s: sub })
+              .join({ j: right }, ({ s, j }) => eq(s.id, j.id))
+              .where(({ s }) => {
+                let expr = eq(s.v, 999)
+                for (let i = 0; i < plan.depth; i++) {
+                  expr = or(expr, eq(s.v, -1))
+                }
+                return or(expr, eq(s.v, 1))
+              })
+              .select(({ s }) => ({ id: s.id }))
+          })
+          await q.preload()
+          ids = q.toArray
+            .map((r) => (r as { id: number }).id)
+            .sort((a, b) => a - b)
+        } catch {
+          threw = true
+        } finally {
+          await q?.cleanup()
+          await right.cleanup()
+          await col.cleanup()
+        }
+        observe(`result`, { threw, ids } satisfies DeepStackObs)
+        return
+      }
+
+      let threw = false
+      let ids: Array<number> = []
+      let q: ReturnType<typeof createLiveQueryCollection> | undefined
+      try {
+        q = createLiveQueryCollection((qb) =>
+          qb.from({ r: col }).where(({ r }) => {
+            if (plan.op === `and`) {
+              let expr = eq(r.v, 1)
+              for (let i = 0; i < plan.depth; i++) {
+                expr = and(expr, gte(r.id, 0))
+              }
+              return and(expr, eq(r.keep, true))
+            }
+            let expr = eq(r.v, 999)
+            for (let i = 0; i < plan.depth; i++) {
+              expr = or(expr, eq(r.v, -1))
+            }
+            return or(expr, eq(r.v, 1))
+          }),
+        )
+        await q.preload()
+        ids = q.toArray
+          .map((r) => (r as { id: number }).id)
+          .sort((a, b) => a - b)
+      } catch {
+        threw = true
+      } finally {
+        await q?.cleanup()
+        await col.cleanup()
+      }
+      observe(`result`, { threw, ids } satisfies DeepStackObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((e) => e.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result`,
+          `deep predicate stack safety`,
+        )
+      }
+      const { plan: expectedPlan, ...expectedRows } = expected
+      if (expectedPlan === undefined) {
+        return (
+          differs(
+            `result`,
+            `deep predicate stack safety`,
+            entry.value,
+            expectedRows,
+          ) ?? pass
+        )
+      }
+      const planEntry = trace.find((e) => e.checkpoint === `plan`)
+      if (!planEntry) {
+        return violation(`plan`, `missing plan`, `deep predicate stack safety`)
+      }
+      return (
+        differs(
+          `result`,
+          `deep predicate stack safety`,
+          entry.value,
+          expectedRows,
+        ) ??
+        differs(
+          `plan`,
+          `deep predicate stack safety`,
+          planEntry.value,
+          expectedPlan,
+        ) ??
+        pass
+      )
+    },
+    calibrations: [
+      {
+        name: `rejects a deep OR left in the outer WHERE of the joined QueryRef`,
+        history: { enumerated: 4 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `plan`
+              ? {
+                  ...entry,
+                  value: { outerWhere: 1, innerWhere: 0, innerIsOr: false },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects stack overflow on joined QueryRef 4000-deep OR pushdown`,
+        history: { enumerated: 4 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { threw: true, ids: [] } }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a reversed ordered AND read`,
+        history: { enumerated: 6 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { threw: false, ids: [6, 5, 1] } }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an empty-where optimized read that returns no rows`,
+        history: { enumerated: 5 },
+        law: `deep predicate stack safety`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? { ...entry, value: { threw: false, ids: [] } }
+              : entry,
+          ),
+      },
+    ],
   })
 })
 

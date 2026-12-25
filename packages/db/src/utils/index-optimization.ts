@@ -168,9 +168,16 @@ function findPredicateIndex<T extends object, TKey extends string | number>(
  */
 function intersectSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
   const result = new Set<T>()
-  keys: for (const key of sets[0]?.keys() ?? []) {
-    for (let index = 1; index < sets.length; index++) {
-      if (!sets[index]!.has(key)) continue keys
+  if (sets.length === 0) return result
+  let smallestIndex = 0
+  for (let i = 1; i < sets.length; i++) {
+    if (sets[i]!.size < sets[smallestIndex]!.size) smallestIndex = i
+  }
+  const smallest = sets[smallestIndex]!
+  if (smallest.size === 0) return result
+  keys: for (const key of smallest.keys()) {
+    for (let index = 0; index < sets.length; index++) {
+      if (index !== smallestIndex && !sets[index]!.has(key)) continue keys
     }
     result.add(key)
   }
@@ -536,7 +543,9 @@ function optimizeLogicalExpression<
     }
     for (const [index, arg] of expression.args.entries()) {
       if (coveredArgIndices?.has(index)) continue
-      const result = optimizeQueryRecursive(arg, collection, conjunction)
+      // Both intersectSets and unionSets build a fresh Set, so either logical
+      // combiner can safely borrow exact equality buckets without copying them.
+      const result = optimizeQueryRecursive(arg, collection, true)
       if (result) {
         matchingSets.push(result.matchingKeys)
         isExact &&= result.isExact

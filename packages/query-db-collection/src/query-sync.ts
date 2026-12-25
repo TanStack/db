@@ -182,8 +182,6 @@ export function startQuerySync(
     }
   }
 
-  // Track whether sync has been started
-  let syncStarted = false
   let startupRetentionSettled = false
   const pendingStartupLoads = new Map<LoadSubsetOptions, Set<object>>()
   const retainedQueriesPendingRevalidation = new Set<string>()
@@ -961,20 +959,19 @@ export function startQuerySync(
           // attaches their application outcome to the refetch.
         }
       }
-      // Still subscribe if sync is active so we receive future updates
-      if (syncStarted || collection.subscriberCount > 0) {
-        subscribeToQuery(
-          localObserver,
-          hashedQueryKey,
-          foreignDirectPatch || unverifiedCacheEdit || unknownPersistedRowOrder
-            ? {
-                data: localQuery.state.data,
-                version: localQuery.state.dataUpdateCount,
-                fetchStart: queryCollectionCurrentFetchStarts.get(localQuery),
-              }
-            : undefined,
-        )
-      }
+      // Subscribe so the observer receives future updates. Observers are only
+      // created by loadSubset or the eager start, which run after sync starts.
+      subscribeToQuery(
+        localObserver,
+        hashedQueryKey,
+        foreignDirectPatch || unverifiedCacheEdit || unknownPersistedRowOrder
+          ? {
+              data: localQuery.state.data,
+              version: localQuery.state.dataUpdateCount,
+              fetchStart: queryCollectionCurrentFetchStarts.get(localQuery),
+            }
+          : undefined,
+      )
       const currentResult = getResult(localObserver)
       if (
         (advancedRuntime && opts.refetch) ||
@@ -1005,21 +1002,14 @@ export function startQuerySync(
       return getResultApplicationSettlement(hashedQueryKey)
     }
 
+    // Subscribe to the query straight away: this creates the main subscription
+    // that handles data updates. Observers are only created after sync starts.
+    subscribeToQuery(localObserver, hashedQueryKey)
     // A pending Query fetch may have started before a private startup cache
     // rotation. Subscribe first, then join it and require another fetch if
     // its result cannot establish the replacement generation.
-    if (advancedRuntime && requiredCacheGenerationFetchStart[0] !== undefined) {
-      if (syncStarted || collection.subscriberCount > 0) {
-        subscribeToQuery(localObserver, hashedQueryKey)
-      }
+    if (advancedRuntime && requiredCacheGenerationFetchStart[0] !== undefined)
       return refetchOrWaitForEnabledQuery(localObserver, hashedQueryKey)
-    }
-
-    // If sync has started or there are subscribers to the collection, subscribe to the query straight away
-    // This creates the main subscription that handles data updates
-    if (syncStarted || collection.subscriberCount > 0) {
-      subscribeToQuery(localObserver, hashedQueryKey)
-    }
 
     // Admit the main subscription before creating a waiting caller. If
     // admission throws, no orphaned readiness rejection escapes rollback.
@@ -1961,7 +1951,16 @@ export function startQuerySync(
         }
         handleQueryResult(result)
       }
-      const unsubscribeFn = observer.subscribe(applyResult)
+      let unsubscribeFn: () => void
+      try {
+        unsubscribeFn = observer.subscribe(applyResult)
+      } catch (error) {
+        // Retire only this unadmitted observer. A retained subset keeps its
+        // persisted marker, owners, and rows.
+        observer.destroy()
+        if (isOnDemand) retireObserver(hashedQueryKey, () => getQuery(observer))
+        throw error
+      }
       unsubscribes.set(hashedQueryKey, unsubscribeFn)
 
       // Process the current result immediately if available
@@ -1995,9 +1994,6 @@ export function startQuerySync(
       }
     })
   }
-
-  // Mark that sync has started
-  syncStarted = true
 
   let retireEagerStartup: (() => void) | undefined
   // Admission settles before the first fetch, including disabled Queries.
@@ -2270,7 +2266,7 @@ export function startQuerySync(
     `subscribers:change`,
     ({ subscriberCount }) => {
       if (subscriberCount > 0) {
-        subscribeToQueries()
+        if (unsubscribes.size < observers.size) subscribeToQueries()
       } else if (subscriberCount === 0) {
         unsubscribeFromQueries()
       }

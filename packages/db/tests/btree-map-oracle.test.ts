@@ -44,7 +44,9 @@
 import { describe, expect, vi } from 'vitest'
 import { fc } from '@fast-check/vitest'
 import { BTree } from '../src/utils/btree.js'
-import { differs, oracleProperty, pass } from './oracle-config.js'
+import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { PropRef } from '../src/query/ir.js'
+import { differs, oracleProperty, pass, violation } from './oracle-config.js'
 import {
   forwardAssertionJudgment,
   oracleAssertion,
@@ -666,6 +668,9 @@ describe(`BTree Map oracle`, () => {
     observe: (checkpoint: string, value: unknown) => void,
     recordKey: (key: KeyedObject) => KeyedObject = (key) => key,
     recordTemporaryArrays: (count: number) => number = (count) => count,
+    recordEndpoint: (
+      pair: [KeyedObject, Payload] | undefined,
+    ) => [KeyedObject, Payload] | undefined = (pair) => pair,
   ) =>
     recordAssertionJudgment(
       `BTree comparator-equal overwrite`,
@@ -757,11 +762,12 @@ describe(`BTree Map oracle`, () => {
           oracleAssertion(`comparator-equal.maxKey`, () =>
             expect(tree.maxKey()).toBe(maxEntry?.key),
           )
-          oracleAssertion(`comparator-equal.nextLowerPair`, () =>
-            expect(tree.nextLowerPair(undefined)).toEqual(
-              maxEntry ? [maxEntry.key, maxEntry.value] : undefined,
-            ),
-          )
+          const endpoint = recordEndpoint(tree.nextLowerPair(undefined))
+          oracleAssertion(`comparator-equal.nextLowerPair`, () => {
+            expect(endpoint?.[0]).toBe(maxEntry?.key)
+            expect(endpoint?.[1]).toBe(maxEntry?.value)
+            if (!maxEntry) expect(endpoint).toBeUndefined()
+          })
           const actualEntries: Array<[KeyedObject, Payload]> = []
           tree.forRange(
             { key: Number.NEGATIVE_INFINITY, rev: 0 },
@@ -881,6 +887,21 @@ describe(`BTree Map oracle`, () => {
           ),
       },
       {
+        name: `a nextLowerPair endpoint clone is rejected`,
+        history: {
+          constructed: `overwrite endpoint and interior child maxima in a multi-level tree`,
+        },
+        law: `BTree comparator-equal overwrite`,
+        driver: (plan, observe) =>
+          recordObjectKeyHistory(
+            plan,
+            observe,
+            undefined,
+            undefined,
+            (pair) => pair && [{ ...pair[0] }, { ...pair[1] }],
+          ),
+      },
+      {
         name: `a scan keeps an equal key copy instead of its exact object`,
         history: {
           constructed: `overwrite endpoint and interior child maxima in a multi-level tree`,
@@ -888,6 +909,386 @@ describe(`BTree Map oracle`, () => {
         law: `BTree comparator-equal overwrite`,
         driver: (plan, observe) =>
           recordObjectKeyHistory(plan, observe, (key) => ({ ...key })),
+      },
+    ],
+  })
+  /**
+   * `BTreeIndex.take*` returns the first live keys of the index in the
+   * requested direction. Keys are `1..size`. A key's score is its own value,
+   * except that a tied key joins the score group of the key below it. The
+   * history removes some keys before the reads, so a group can lose its
+   * representative key or shrink to a singleton.
+   *
+   * The model sorts the live keys by (score, key). The forward read returns
+   * that order. The reverse read returns its exact reverse, because a tied
+   * group is read in key order going forward and in reverse key order going
+   * backward. A count that is NaN, zero or negative takes no keys, and
+   * Infinity takes the whole range. Each read also seeks once from the root,
+   * so its comparator work is O(log N + k), not O(k log N) root re-seeks.
+   */
+  type BTreeTakeWorkHistory = {
+    size: number
+    tiedKey: number | null
+    removed: Array<number>
+    takeCount: number
+    fromOffset: number | null
+  }
+
+  type BTreeTakeReadObs = { keys: Array<number>; comparisons: number }
+
+  type BTreeTakeWorkObs = {
+    forward: BTreeTakeReadObs
+    reverse: BTreeTakeReadObs
+  }
+
+  type BTreeTakeWorkExpected = {
+    forward: Array<number>
+    reverse: Array<number>
+    maxComparisons: number
+  }
+
+  const btreeTakeStates = [
+    `take-from-start`,
+    `take-from-cursor`,
+    `count-nan-or-zero`,
+    `count-infinity`,
+    `tied-representative-removed`,
+    `tied-member-removed`,
+  ] as const
+
+  const btreeTakeScore = (history: BTreeTakeWorkHistory, key: number) =>
+    history.tiedKey !== null && key === history.tiedKey + 1
+      ? history.tiedKey
+      : key
+
+  // A count that is NaN or not positive takes nothing; `slice` would treat
+  // NaN as zero for the same reason, so this states the rule directly.
+  const btreeTakePrefix = (keys: Array<number>, count: number) =>
+    Number.isNaN(count) || count <= 0 ? [] : keys.slice(0, count)
+
+  oracleProperty<BTreeTakeWorkHistory, BTreeTakeWorkExpected>({
+    id: `btree-map.take-sequential-work`,
+    law: {
+      statement: `For every BTreeIndex take, takeFromStart, takeReversed and takeReversedFromEnd call on an index after removals, the forward and reverse reads return the first k live keys in their direction, where a count that is NaN, zero or negative returns no keys and Infinity returns the whole range; a tied group loses its representative or shrinks to a singleton without changing those reads, and comparator invocations stay O(log N) rather than O(k log N) root re-seeks.`,
+      authority: `AGENTS.md Algorithm Efficiency rule, src/indexes/btree-index.ts take contract (a non-positive count returns nothing), and index transparency for the public unindexed read (cursor.selective-ordered-snapshot). The NaN count rule follows that public unindexed read; the meaning of NaN is not otherwise documented.`,
+      limits: `Numeric keys 1..N (N=200..500) with score equal to key, except one optional tied pair; up to four removals drawn from keys 1..200; counts NaN, 0, 1, 2..80 and Infinity; offsets absent or 20..120. NaN keys and signed-zero keys are not generated.`,
+    },
+    owns: [`src/utils/btree.ts`, `src/indexes/btree-index.ts`],
+    histories: {
+      arbitrary: fc.record({
+        size: fc.integer({ min: 200, max: 500 }),
+        tiedKey: fc.option(fc.integer({ min: 1, max: 199 }), { nil: null }),
+        removed: fc.uniqueArray(fc.integer({ min: 1, max: 200 }), {
+          maxLength: 4,
+        }),
+        takeCount: fc.oneof(
+          fc.constantFrom(Number.NaN, 0, Number.POSITIVE_INFINITY),
+          fc.integer({ min: 1, max: 80 }),
+        ),
+        fromOffset: fc.oneof(
+          fc.constant(null),
+          fc.integer({ min: 20, max: 120 }),
+        ),
+      }),
+      runs: 40,
+      fixedSeeds: [20261214],
+      states: btreeTakeStates,
+      constructed: [
+        {
+          name: `take from start`,
+          enters: [`take-from-start`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: null,
+            removed: [],
+            takeCount: 60,
+            fromOffset: null,
+          }),
+        },
+        {
+          name: `take after cursor`,
+          enters: [`take-from-cursor`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: null,
+            removed: [],
+            takeCount: 60,
+            fromOffset: 100,
+          }),
+        },
+        {
+          name: `take with NaN count`,
+          enters: [`count-nan-or-zero`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: null,
+            removed: [],
+            takeCount: Number.NaN,
+            fromOffset: null,
+          }),
+        },
+        {
+          name: `take with zero count after cursor`,
+          enters: [`count-nan-or-zero`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: null,
+            removed: [],
+            takeCount: 0,
+            fromOffset: 100,
+          }),
+        },
+        {
+          name: `take with infinite count`,
+          enters: [`count-infinity`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: null,
+            removed: [],
+            takeCount: Number.POSITIVE_INFINITY,
+            fromOffset: null,
+          }),
+        },
+        {
+          name: `tied representative removed before singleton takes`,
+          enters: [`tied-representative-removed`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: 1,
+            removed: [1],
+            takeCount: 1,
+            fromOffset: null,
+          }),
+        },
+        {
+          name: `tied member removed before a three-key take`,
+          enters: [`tied-member-removed`],
+          build: (base): BTreeTakeWorkHistory => ({
+            ...base,
+            size: 400,
+            tiedKey: 10,
+            removed: [11],
+            takeCount: 3,
+            fromOffset: null,
+          }),
+        },
+      ],
+    },
+    model: (history): BTreeTakeWorkExpected => {
+      const removed = new Set(history.removed)
+      const live = Array.from({ length: history.size }, (_, i) => i + 1).filter(
+        (key) => !removed.has(key),
+      )
+      const ascending = live.sort(
+        (a, b) =>
+          btreeTakeScore(history, a) - btreeTakeScore(history, b) || a - b,
+      )
+      const descending = ascending.slice().reverse()
+      const forwardFrom =
+        history.fromOffset === null
+          ? ascending
+          : ascending.filter(
+              (key) => btreeTakeScore(history, key) > history.fromOffset!,
+            )
+      // A reverse cursor is the forward cursor mirrored across the score range.
+      const reverseFrom =
+        history.fromOffset === null
+          ? descending
+          : descending.filter(
+              (key) =>
+                btreeTakeScore(history, key) <
+                history.size - history.fromOffset! + 1,
+            )
+      return {
+        forward: btreeTakePrefix(forwardFrom, history.takeCount),
+        reverse: btreeTakePrefix(reverseFrom, history.takeCount),
+        // Infinity reads the whole range, which is not an O(log N) read.
+        maxComparisons:
+          history.takeCount === Number.POSITIVE_INFINITY ? Infinity : 80,
+      }
+    },
+    driver: (history, observe) => {
+      if (history.fromOffset === null) observe(`reach`, `take-from-start`)
+      else observe(`reach`, `take-from-cursor`)
+      if (Number.isNaN(history.takeCount) || history.takeCount === 0)
+        observe(`reach`, `count-nan-or-zero`)
+      if (history.takeCount === Number.POSITIVE_INFINITY)
+        observe(`reach`, `count-infinity`)
+      if (history.tiedKey !== null && history.removed.includes(history.tiedKey))
+        observe(`reach`, `tied-representative-removed`)
+      if (
+        history.tiedKey !== null &&
+        history.removed.includes(history.tiedKey + 1)
+      )
+        observe(`reach`, `tied-member-removed`)
+
+      let comparisons = 0
+      let counting = false
+      const index = new BTreeIndex<number>(0, new PropRef([`score`]), `score`, {
+        compareFn: (a: number, b: number) => {
+          if (counting) comparisons++
+          return a - b
+        },
+      })
+      for (let key = 1; key <= history.size; key++) {
+        index.add(key, {
+          id: key,
+          score: btreeTakeScore(history, key),
+        })
+      }
+      for (const key of history.removed) {
+        index.remove(key, { id: key, score: btreeTakeScore(history, key) })
+      }
+
+      // Each read is measured alone, so a count of comparisons belongs to one call.
+      const measure = (read: () => Array<number>): BTreeTakeReadObs => {
+        comparisons = 0
+        counting = true
+        const keys = read()
+        counting = false
+        return { keys, comparisons }
+      }
+      const forward = measure(() =>
+        history.fromOffset === null
+          ? index.takeFromStart(history.takeCount)
+          : index.take(history.takeCount, history.fromOffset),
+      )
+      const reverse = measure(() =>
+        history.fromOffset === null
+          ? index.takeReversedFromEnd(history.takeCount)
+          : index.takeReversed(
+              history.takeCount,
+              history.size - history.fromOffset + 1,
+            ),
+      )
+      observe(`result`, { forward, reverse } satisfies BTreeTakeWorkObs)
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `btree take keys`)
+      }
+      const actual = entry.value as BTreeTakeWorkObs
+      if (
+        JSON.stringify(actual.forward.keys) !== JSON.stringify(expected.forward)
+      ) {
+        return violation(
+          `result.forward`,
+          `expected forward keys ${JSON.stringify(expected.forward.slice(0, 5))}, got ${JSON.stringify(actual.forward.keys.slice(0, 5))}`,
+          `btree forward take keys`,
+        )
+      }
+      if (
+        JSON.stringify(actual.reverse.keys) !== JSON.stringify(expected.reverse)
+      ) {
+        return violation(
+          `result.reverse`,
+          `expected reverse keys ${JSON.stringify(expected.reverse.slice(0, 5))}, got ${JSON.stringify(actual.reverse.keys.slice(0, 5))}`,
+          `btree reverse take keys`,
+        )
+      }
+      for (const [direction, read] of [
+        [`forward`, actual.forward],
+        [`reverse`, actual.reverse],
+      ] as const) {
+        if (read.comparisons > expected.maxComparisons) {
+          return violation(
+            `result.${direction}.comparisons`,
+            `expected at most ${expected.maxComparisons} comparisons, observed ${read.comparisons}`,
+            `btree take sequential work`,
+          )
+        }
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects wrong forward keys`,
+        history: { constructed: `take after cursor` },
+        law: `btree forward take keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as BTreeTakeWorkObs),
+                    forward: {
+                      ...(entry.value as BTreeTakeWorkObs).forward,
+                      keys: [-1],
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an emptied forward singleton while the reverse read keeps its key`,
+        history: {
+          constructed: `tied representative removed before singleton takes`,
+        },
+        law: `btree forward take keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as BTreeTakeWorkObs),
+                    forward: {
+                      ...(entry.value as BTreeTakeWorkObs).forward,
+                      keys: [],
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a NaN count that returns a key`,
+        history: { constructed: `take with NaN count` },
+        law: `btree forward take keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as BTreeTakeWorkObs),
+                    forward: {
+                      ...(entry.value as BTreeTakeWorkObs).forward,
+                      keys: [1],
+                    },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects root re-seek per returned key`,
+        history: { constructed: `take after cursor` },
+        law: `btree take sequential work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as BTreeTakeWorkObs),
+                    forward: {
+                      ...(entry.value as BTreeTakeWorkObs).forward,
+                      comparisons: 1000,
+                    },
+                  },
+                }
+              : entry,
+          ),
       },
     ],
   })

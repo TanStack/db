@@ -57,6 +57,7 @@ import { describe, expect, vi } from 'vitest'
 import { currentStateAsChanges } from '../src/collection/change-events.js'
 import { createCollection } from '../src/collection/index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { readExactBucket } from '../src/indexes/index-runtime.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { createTransaction } from '../src/transactions.js'
 import { buildCursor } from '../src/utils/cursor.js'
@@ -73,7 +74,7 @@ import { orderBy } from './cursor-order-terms.js'
 import { evaluateReferenceExpression } from './reference-expression-oracle.js'
 import type { Collection } from '../src/collection/index.js'
 import type { CompareOptions } from '../src/query/builder/types.js'
-import type { OrderBy } from '../src/query/ir.js'
+import type { BasicExpression, OrderBy } from '../src/query/ir.js'
 import type {
   CollectionConfig,
   CurrentStateAsChangesOptions,
@@ -833,6 +834,1441 @@ describe(`buildCursor properties`, () => {
                 () => new Value(++calls === 1),
               )
             },
+          ),
+      },
+    ],
+  })
+
+  // --- Selective non-orderBy equality/inArray ordered snapshot work & parity ---
+  // Pure independent SQL-3VL model: predicts exact sorted keys (preserving
+  // BTreeIndex/ReverseIndex tie order when indexed and public iteration order
+  // when unindexed), autoIndex:'eager' index presence, and deterministic read /
+  // zero-copy bucket-rejection bounds across generated predicate shapes.
+  type SelectivePredicateKind =
+    | `selective-in`
+    | `selective-eq`
+    | `reversed-eq`
+    | `and-mixed`
+    | `and-selective-first`
+    | `and-value-first`
+    | `and-literal-eq-first`
+    | `null-eq-3vl`
+    | `null-in-3vl`
+    | `empty-in`
+    | `non-selective-eq`
+    | `high-match-small-limit`
+    | `tied-limit-one`
+    | `unindexed-optimistic-tie`
+    | `null-tie-selective`
+
+  type SelectiveSnapshotPlan = {
+    rowCount: number
+    targetAuthors: Array<number>
+    direction: `asc` | `desc`
+    limit: number | undefined
+    predicateKind: SelectivePredicateKind
+    reversedEqIndex: boolean
+    autoEager: boolean
+  }
+
+  type SelectiveRow = {
+    id: number
+    status: `open` | `closed`
+    authorId: number | null
+    createdAt: number | null
+  }
+
+  // A read that threw is observed as its error name, so a rejected read fails
+  // the same keys law as a wrong sequence.
+  type SelectiveRead = Array<number | string> | { threw: string }
+
+  type SelectiveObservation = {
+    keys: SelectiveRead
+    getReads: number
+    bucketKeysCalls: number
+    /** Exact-bucket lookups the read made on any index of the collection. */
+    bucketLookups: number
+    hasOrderByIndex: boolean
+  }
+
+  // Either the exact key sequence (an unindexed read keeps Collection
+  // iteration order on ties), or the allowed set of sorting.md: the sort
+  // terms of the returned rows in order, and the rows they may be drawn from.
+  type SelectiveExpectation = {
+    exactKeys: Array<number | string> | null
+    terms: Array<number | null>
+    pool: Array<number>
+    maxGetReads: number
+    maxBucketKeysCalls: number
+    expectOrderByIndex: boolean
+  }
+
+  const selectivePlanArb: fc.Arbitrary<SelectiveSnapshotPlan> = fc.record({
+    rowCount: fc.integer({ min: 80, max: 160 }),
+    targetAuthors: fc.uniqueArray(fc.integer({ min: 3, max: 60 }), {
+      minLength: 1,
+      maxLength: 4,
+    }),
+    direction: fc.constantFrom<`asc` | `desc`>(`asc`, `desc`),
+    limit: fc.constantFrom<number | undefined>(0, 1, 5, 25, undefined),
+    predicateKind: fc.constantFrom<SelectivePredicateKind>(
+      `selective-in`,
+      `selective-eq`,
+      `reversed-eq`,
+      `and-mixed`,
+      `and-selective-first`,
+      `and-value-first`,
+      `and-literal-eq-first`,
+      `null-eq-3vl`,
+      `null-in-3vl`,
+      `empty-in`,
+      `non-selective-eq`,
+      `high-match-small-limit`,
+      `tied-limit-one`,
+      `unindexed-optimistic-tie`,
+      `null-tie-selective`,
+    ),
+    reversedEqIndex: fc.boolean(),
+    autoEager: fc.boolean(),
+  })
+
+  function buildSelectiveRows(
+    plan: SelectiveSnapshotPlan,
+  ): Array<SelectiveRow> {
+    if (plan.predicateKind === `high-match-small-limit`) {
+      // 400 rows where the top 40 rows (by createdAt) all match authorId=1.
+      const total = 400
+      return Array.from({ length: total }, (_, i) => {
+        const id = i + 1
+        const isTop = plan.direction === `desc` ? id > total - 40 : id <= 40
+        return {
+          id,
+          status: `open` as const,
+          authorId: isTop ? 1 : id + 100,
+          createdAt: id,
+        }
+      })
+    }
+    if (plan.predicateKind === `tied-limit-one`) {
+      // Two matching rows tie at the top createdAt; other rows do not match.
+      return Array.from({ length: plan.rowCount }, (_, i) => {
+        const id = i + 1
+        const isTied = id === 1 || id === 2
+        return {
+          id,
+          status: `open` as const,
+          authorId: isTied ? 7 : id + 100,
+          createdAt: isTied
+            ? plan.direction === `desc`
+              ? 10_000
+              : 0
+            : id * 10,
+        }
+      })
+    }
+    if (plan.predicateKind === `null-tie-selective`) {
+      // A small selected bucket (about rowCount / 25 rows, under the bypass cap
+      // of size / 8) whose rows include several null createdAt values, so the
+      // selected rows tie on null. The other rows keep the generic shape.
+      return Array.from({ length: plan.rowCount }, (_, i) => {
+        const selected = i % 25 === 0
+        return {
+          id: i + 1,
+          status: (i + 1) % 3 === 0 ? `closed` : `open`,
+          authorId: selected
+            ? plan.targetAuthors[0]!
+            : (i % Math.floor(plan.rowCount / 2)) + 1,
+          createdAt:
+            selected && i % 2 === 0 ? null : ((i * 37) % plan.rowCount) + 1,
+        }
+      })
+    }
+    return Array.from({ length: plan.rowCount }, (_, i) => ({
+      id: i + 1,
+      status: (i + 1) % 3 === 0 ? `closed` : `open`,
+      // Include null authorIds, null createdAt (every seventh row), and
+      // multi-row author buckets.
+      authorId: i < 2 ? null : (i % Math.floor(plan.rowCount / 2)) + 1,
+      createdAt: i % 7 === 2 ? null : ((i * 37) % plan.rowCount) + 1,
+    }))
+  }
+
+  // Nulls come first in both directions; values compare by the direction.
+  // Only the terms matter to the allowed set, so equal terms are one tie group.
+  function compareSelectiveTerms(
+    a: number | null,
+    b: number | null,
+    direction: `asc` | `desc`,
+  ): number {
+    if (a === null || b === null) {
+      if (a === b) return 0
+      return a === null ? -1 : 1
+    }
+    return direction === `asc` ? a - b : b - a
+  }
+
+  function modelSelectiveOrderedSnapshot(
+    plan: SelectiveSnapshotPlan,
+  ): SelectiveExpectation {
+    if (plan.predicateKind === `unindexed-optimistic-tie`) {
+      // Synced rows 'm', 'z' plus optimistic insert 'a', all tied on v=1.
+      // Public iteration order is ['m', 'z', 'a']; LIMIT 2 must return ['m', 'z'].
+      return {
+        exactKeys: [`m`, `z`],
+        terms: [],
+        pool: [],
+        maxGetReads: Number.POSITIVE_INFINITY,
+        maxBucketKeysCalls: Number.POSITIVE_INFINITY,
+        expectOrderByIndex: false,
+      }
+    }
+
+    const rows = buildSelectiveRows(plan)
+    const effectiveLimit =
+      plan.predicateKind === `high-match-small-limit` ||
+      plan.predicateKind === `tied-limit-one`
+        ? 1
+        : plan.predicateKind === `non-selective-eq`
+          ? Math.min(plan.limit ?? 10, 10)
+          : plan.limit
+    const authorSet = new Set<number>(plan.targetAuthors)
+    const firstTarget = plan.targetAuthors[0]!
+
+    const filtered = rows.filter((item) => {
+      switch (plan.predicateKind) {
+        case `selective-in`:
+        case `null-in-3vl`:
+          return item.authorId !== null && authorSet.has(item.authorId)
+        case `selective-eq`:
+        case `reversed-eq`:
+        case `null-tie-selective`:
+          return item.authorId === firstTarget
+        case `and-mixed`:
+        case `and-selective-first`:
+        case `and-value-first`:
+        case `and-literal-eq-first`:
+          return item.status === `open` && item.authorId === firstTarget
+        case `null-eq-3vl`:
+        case `empty-in`:
+          return false
+        case `non-selective-eq`:
+          return item.status === `open`
+        case `high-match-small-limit`:
+          return item.authorId === 1
+        case `tied-limit-one`:
+          return item.authorId === 7
+        default:
+          return false
+      }
+    })
+
+    const terms = filtered
+      .map((r) => r.createdAt)
+      .sort((a, b) => compareSelectiveTerms(a, b, plan.direction))
+      .slice(0, effectiveLimit)
+
+    const isSelectiveWorkChecked =
+      (plan.predicateKind === `selective-in` ||
+        plan.predicateKind === `selective-eq` ||
+        plan.predicateKind === `reversed-eq` ||
+        plan.predicateKind === `null-tie-selective` ||
+        plan.predicateKind === `and-mixed` ||
+        plan.predicateKind === `and-selective-first` ||
+        plan.predicateKind === `and-value-first` ||
+        plan.predicateKind === `and-literal-eq-first`) &&
+      !plan.autoEager
+    const maxGetReads =
+      plan.predicateKind === `high-match-small-limit`
+        ? 16
+        : isSelectiveWorkChecked
+          ? Math.floor(rows.length / 2)
+          : Number.POSITIVE_INFINITY
+
+    return {
+      exactKeys: null,
+      terms,
+      pool: filtered.map((r) => r.id),
+      maxGetReads,
+      maxBucketKeysCalls:
+        plan.predicateKind === `non-selective-eq` && !plan.autoEager
+          ? 0
+          : Number.POSITIVE_INFINITY,
+      expectOrderByIndex: plan.autoEager,
+    }
+  }
+
+  function makeSelectiveCollection<
+    T extends object,
+    TKey extends string | number,
+  >(id: string, getKey: (row: T) => TKey, autoIndex: `off` | `eager`) {
+    let begin!: () => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
+    let commit!: () => void
+    let markReady!: () => void
+    const utils = {
+      begin: () => begin(),
+      write: (msg: { type: `insert` | `update` | `delete`; value: T }) =>
+        write(msg),
+      commit: () => commit(),
+      markReady: () => markReady(),
+    }
+    return createCollection<T, TKey, typeof utils>({
+      id,
+      getKey,
+      utils,
+      startSync: true,
+      autoIndex,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        rowUpdateMode: `full`,
+        sync: (methods) => {
+          begin = methods.begin
+          write = methods.write
+          commit = methods.commit
+          markReady = methods.markReady
+          return () => {}
+        },
+      },
+    })
+  }
+
+  async function driveSelectiveOrderedSnapshot(
+    plan: SelectiveSnapshotPlan,
+    observe: (checkpoint: string, value: unknown) => void,
+  ): Promise<void> {
+    if (plan.predicateKind === `unindexed-optimistic-tie`) {
+      const col = makeSelectiveCollection<{ id: string; v: number }, string>(
+        `sel-opt-tie`,
+        (r) => r.id,
+        `off`,
+      )
+      try {
+        col.utils.begin()
+        col.utils.write({ type: `insert`, value: { id: `m`, v: 1 } })
+        col.utils.write({ type: `insert`, value: { id: `z`, v: 1 } })
+        col.utils.commit()
+        col.utils.markReady()
+
+        const tx = createTransaction({
+          autoCommit: false,
+          mutationFn: async () => {},
+        })
+        void tx.when(`settled`).catch(() => undefined)
+        tx.mutate(() => {
+          col.insert({ id: `a`, v: 1 })
+        })
+
+        const actual =
+          col
+            .currentStateAsChanges({
+              orderBy: [
+                {
+                  expression: new PropRef([`v`]),
+                  compareOptions: {
+                    direction: plan.direction,
+                    nulls: `last`,
+                    stringSort: `lexical`,
+                  },
+                },
+              ],
+              limit: 2,
+            })
+            ?.map((c) => c.key) ?? []
+        tx.rollback()
+
+        observe(`reach`, `unindexed optimistic tie order`)
+        observe(`snapshot`, {
+          keys: actual,
+          getReads: 0,
+          bucketKeysCalls: 0,
+          bucketLookups: 0,
+          hasOrderByIndex: false,
+        } satisfies SelectiveObservation)
+      } finally {
+        await col.cleanup()
+      }
+      return
+    }
+
+    const rows = buildSelectiveRows(plan)
+    const effectiveLimit =
+      plan.predicateKind === `high-match-small-limit` ||
+      plan.predicateKind === `tied-limit-one`
+        ? 1
+        : plan.predicateKind === `non-selective-eq`
+          ? Math.min(plan.limit ?? 10, 10)
+          : plan.limit
+    const firstTarget = plan.targetAuthors[0]!
+    const where: Func<boolean> = (() => {
+      switch (plan.predicateKind) {
+        case `selective-in`:
+          return new Func(`in`, [
+            new PropRef([`authorId`]),
+            new Value([...plan.targetAuthors]),
+          ])
+        case `selective-eq`:
+          return new Func(`eq`, [
+            new PropRef([`authorId`]),
+            new Value(firstTarget),
+          ])
+        case `reversed-eq`:
+          return new Func(`eq`, [
+            new Value(firstTarget),
+            new PropRef([`authorId`]),
+          ])
+        case `and-mixed`:
+          return new Func(`and`, [
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+          ])
+        // The selective conjunct is the first argument, so a walk that skips
+        // the first argument reads every row.
+        case `and-selective-first`:
+          return new Func(`and`, [
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+          ])
+        // A literal conjunct precedes the selective one: the walk must step
+        // past a non-reference operand to reach the indexed equality.
+        case `and-value-first`:
+          return new Func(`and`, [
+            new Value(true),
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+          ])
+        // A literal equality conjunct is always true (1 = 1), so the walk must
+        // pass a predicate that names no column before the selective one.
+        case `and-literal-eq-first`:
+          return new Func(`and`, [
+            new Func(`eq`, [new Value(1), new Value(1)]),
+            new Func(`eq`, [new PropRef([`authorId`]), new Value(firstTarget)]),
+            new Func(`eq`, [new PropRef([`status`]), new Value(`open`)]),
+          ])
+        case `null-eq-3vl`:
+          return new Func(`eq`, [new PropRef([`authorId`]), new Value(null)])
+        case `null-in-3vl`:
+          return new Func(`in`, [
+            new PropRef([`authorId`]),
+            new Value([null, ...plan.targetAuthors]),
+          ])
+        case `empty-in`:
+          return new Func(`in`, [new PropRef([`authorId`]), new Value([])])
+        case `non-selective-eq`:
+          return new Func(`eq`, [new PropRef([`status`]), new Value(`open`)])
+        case `high-match-small-limit`:
+          return new Func(`eq`, [new PropRef([`authorId`]), new Value(1)])
+        case `tied-limit-one`:
+          return new Func(`eq`, [new PropRef([`authorId`]), new Value(7)])
+        case `null-tie-selective`:
+          return new Func(`eq`, [
+            new PropRef([`authorId`]),
+            new Value(firstTarget),
+          ])
+      }
+    })()
+
+    const orderSpec = [
+      {
+        expression: new PropRef([`createdAt`]),
+        compareOptions: {
+          direction: plan.direction,
+          nulls: `first` as const,
+          stringSort: `locale` as const,
+        },
+      },
+    ]
+
+    const col = makeSelectiveCollection<SelectiveRow, number>(
+      `sel-snap-${plan.predicateKind}`,
+      (r) => r.id,
+      plan.autoEager ? `eager` : `off`,
+    )
+
+    try {
+      if (!plan.autoEager) {
+        col.createIndex((r) => r.createdAt)
+        col.createIndex((r) => r.authorId)
+        col.createIndex((r) => r.status, {
+          options: plan.reversedEqIndex
+            ? {
+                compareOptions: {
+                  direction: `desc`,
+                  nulls: `first`,
+                },
+              }
+            : undefined,
+        })
+      }
+      col.utils.begin()
+      for (const r of rows) col.utils.write({ type: `insert`, value: r })
+      col.utils.commit()
+      col.utils.markReady()
+
+      let bucketKeysCalls = 0
+      if (plan.predicateKind === `non-selective-eq` && !plan.autoEager) {
+        const statusIndex = [...col.indexes.values()].find(
+          (idx) =>
+            idx.expression.type === `ref` &&
+            idx.expression.path[0] === `status`,
+        )
+        const openBucket =
+          statusIndex instanceof BTreeIndex
+            ? statusIndex[readExactBucket](`open`)
+            : undefined
+        if (openBucket) {
+          const origKeys = openBucket.keys.bind(openBucket)
+          openBucket.keys = (() => {
+            bucketKeysCalls++
+            return origKeys()
+          }) as typeof openBucket.keys
+        }
+      }
+
+      // Every exact-bucket lookup a read makes goes through an index's
+      // readExactBucket. A selective ordered read makes one for its equality
+      // conjunct before it decides whether to bypass the order index, so a
+      // lookup is the route's entry: the bypass ran.
+      let bucketLookups = 0
+      for (const idx of col.indexes.values()) {
+        const counted = idx as unknown as {
+          [readExactBucket]?: (value: unknown) => unknown
+        }
+        const lookup = counted[readExactBucket]
+        if (!lookup) continue
+        counted[readExactBucket] = (value: unknown) => {
+          bucketLookups++
+          return lookup.call(idx, value)
+        }
+      }
+
+      let getReads = 0
+      const origGet = col.get.bind(col)
+      col.get = (key) => {
+        getReads++
+        return origGet(key)
+      }
+
+      const read = (): SelectiveRead => {
+        try {
+          return (
+            col
+              .currentStateAsChanges({
+                where,
+                orderBy: orderSpec,
+                limit: effectiveLimit,
+              })
+              ?.map((c) => c.key) ?? []
+          )
+        } catch (error) {
+          return { threw: error instanceof Error ? error.name : String(error) }
+        }
+      }
+      const actual = read()
+
+      const hasOrderByIndex = [...col.indexes.values()].some(
+        (idx) =>
+          idx.expression.type === `ref` &&
+          idx.expression.path[0] === `createdAt`,
+      )
+
+      // Reach is route-level: a selective state counts only when the read
+      // made the selective lookup, not merely because its plan has that shape.
+      const routed = bucketLookups > 0
+      if (routed && plan.predicateKind === `selective-in`) {
+        observe(`reach`, `selective inArray ordered snapshot`)
+      } else if (routed && plan.predicateKind === `and-mixed`) {
+        observe(`reach`, `and-conjunct selective snapshot`)
+      } else if (routed && plan.predicateKind === `and-selective-first`) {
+        observe(`reach`, `and-selective-first snapshot`)
+      } else if (routed && plan.predicateKind === `and-value-first`) {
+        observe(`reach`, `and-value-first snapshot`)
+      } else if (routed && plan.predicateKind === `and-literal-eq-first`) {
+        observe(`reach`, `and-literal-eq-first snapshot`)
+      } else if (routed && plan.predicateKind === `null-tie-selective`) {
+        observe(`reach`, `null tie in selective bucket`)
+      } else if (
+        plan.predicateKind === `null-eq-3vl` ||
+        plan.predicateKind === `null-in-3vl`
+      ) {
+        observe(`reach`, `nullish 3VL ordered snapshot`)
+      } else if (
+        plan.predicateKind === `non-selective-eq` &&
+        plan.reversedEqIndex &&
+        !plan.autoEager
+      ) {
+        observe(`reach`, `reversed BTree non-selective zero-copy`)
+      } else if (plan.predicateKind === `high-match-small-limit`) {
+        observe(`reach`, `high-match small-limit order index wins`)
+      } else if (
+        plan.predicateKind === `tied-limit-one` &&
+        plan.direction === `desc`
+      ) {
+        observe(`reach`, `desc tied LIMIT 1 allowed set`)
+      }
+      if (plan.autoEager && plan.predicateKind === `selective-eq`) {
+        observe(`reach`, `autoIndex eager creates orderBy index`)
+      }
+
+      observe(`snapshot`, {
+        keys: actual,
+        getReads,
+        bucketKeysCalls,
+        bucketLookups,
+        hasOrderByIndex,
+      } satisfies SelectiveObservation)
+    } finally {
+      await col.cleanup()
+    }
+  }
+
+  function checkSelectiveOrderedSnapshot(
+    plan: SelectiveSnapshotPlan,
+    trace: ReadonlyArray<Observation>,
+    expected: SelectiveExpectation,
+  ): Verdict {
+    const entry = trace.find((item) => item.checkpoint === `snapshot`)
+    if (!entry) {
+      return violation(
+        `snapshot`,
+        `missing snapshot observation`,
+        `selective snapshot keys`,
+      )
+    }
+    const actual = entry.value as SelectiveObservation
+    if (expected.exactKeys !== null) {
+      const keyDiff = differs(
+        `snapshot.keys`,
+        `selective snapshot keys`,
+        actual.keys,
+        expected.exactKeys,
+      )
+      if (keyDiff) return keyDiff
+    } else {
+      // The allowed set of sorting.md: the sort terms come in order, and each
+      // returned key is a distinct matching row whose term is the one owed at
+      // its position. Tied rows may come in any order, and a limit that cuts
+      // through a tie may return any of its rows.
+      if (!Array.isArray(actual.keys)) {
+        return violation(
+          `snapshot.keys`,
+          `expected ${expected.terms.length} keys in sort order, read threw ${JSON.stringify(actual.keys)}`,
+          `selective snapshot keys`,
+        )
+      }
+      if (actual.keys.length !== expected.terms.length) {
+        return violation(
+          `snapshot.keys`,
+          `expected ${expected.terms.length} keys, observed ${actual.keys.length}`,
+          `selective snapshot keys`,
+        )
+      }
+      const pool = new Set(expected.pool)
+      const termOf = new Map(
+        buildSelectiveRows(plan).map((item) => [item.id, item.createdAt]),
+      )
+      const seen = new Set<number | string>()
+      for (let i = 0; i < actual.keys.length; i++) {
+        const key = actual.keys[i]!
+        if (typeof key !== `number` || !pool.has(key) || seen.has(key)) {
+          return violation(
+            `snapshot.keys`,
+            `position ${i} returned ${JSON.stringify(key)}, not a distinct matching row`,
+            `selective snapshot keys`,
+          )
+        }
+        seen.add(key)
+        if (termOf.get(key) !== expected.terms[i]) {
+          return violation(
+            `snapshot.keys`,
+            `position ${i} returned row ${key} with sort term ${JSON.stringify(termOf.get(key))}, expected ${JSON.stringify(expected.terms[i])}`,
+            `selective snapshot keys`,
+          )
+        }
+      }
+    }
+
+    if (expected.expectOrderByIndex && !actual.hasOrderByIndex) {
+      return violation(
+        `snapshot.autoIndex`,
+        `expected autoIndex:'eager' to create the orderBy index`,
+        `autoIndex eager orderBy index`,
+      )
+    }
+
+    if (actual.getReads > expected.maxGetReads) {
+      return violation(
+        `snapshot.getReads`,
+        `expected at most ${expected.maxGetReads} collection.get reads, observed ${actual.getReads}`,
+        `selective snapshot work`,
+      )
+    }
+
+    if (actual.bucketKeysCalls > expected.maxBucketKeysCalls) {
+      return violation(
+        `snapshot.bucketKeysCalls`,
+        `expected at most ${expected.maxBucketKeysCalls} exact-bucket .keys() calls, observed ${actual.bucketKeysCalls}`,
+        `non-selective zero-copy rejection`,
+      )
+    }
+    return pass
+  }
+
+  oracleProperty<
+    SelectiveSnapshotPlan,
+    SelectiveExpectation,
+    SelectiveSnapshotPlan
+  >({
+    id: `cursor.selective-ordered-snapshot`,
+    law: {
+      statement: `For every ordered currentStateAsChanges read, adding a non-orderBy equality/inArray index returns the rows that the read would return without it, in sort order: the sort terms of the returned rows are the terms of the first LIMIT matching rows, nulls first and then values in the requested direction, and each tied row may come in any order, a limit that cuts through a tie may return any of its rows. An unindexed read keeps Collection iteration order on ties. The read keeps autoIndex:'eager' orderBy index creation, bounds reads for both selective filters and small-LIMIT high-match predicates, and rejects non-selective BTreeIndex/ReverseIndex buckets in O(1) without copying keys.`,
+      authority: `docs/guides/sorting.md, "The sorting law" and "What a tie means" (lines 46-58): a scan and an index serving the same query agree on the order of unequal values; when terms tie, either row may come first, and a limit that cuts through a tie can select either row; an unindexed currentStateAsChanges snapshot keeps Collection iteration order for ties (lines 52-55). Limit and autoIndex work: packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work). Docs-settled, not maintainer-decided: the tie freedom follows the guide, and review may veto it.`,
+      limits: `Single-column numeric orderBy with nulls:'first', numeric equality/inArray predicates, collections of 80..400 rows, nulls in the orderBy column in at most about one row in seven, and a null tie in a selective bucket only in the null-tie-selective shape. Indexed reads only: the unindexed snapshot's tie promise is checked exactly by unindexed-optimistic-tie (sorting.md lines 52-55). Not decided here: sorting.md lines 56-57 say the ordered window "breaks ties by row key", which would pin indexed tie order to key order, while this allowed set accepts either order (maintainer question). Route entry is observed at the exact-bucket lookup of the where index, not at the bypass's return, so a bypass that returns wrong keys is caught by the keys check, not by reach. String equality and string orderBy are not generated.`,
+    },
+    owns: [
+      `src/collection/change-events.ts`,
+      `src/indexes/reverse-index.ts`,
+      `src/indexes/base-index.ts`,
+    ],
+    histories: {
+      arbitrary: selectivePlanArb,
+      runs: 100,
+      fixedSeeds: [fixedSeed],
+      states: [
+        `selective inArray ordered snapshot`,
+        `and-conjunct selective snapshot`,
+        `and-selective-first snapshot`,
+        `and-value-first snapshot`,
+        `and-literal-eq-first snapshot`,
+        `null tie in selective bucket`,
+        `nullish 3VL ordered snapshot`,
+        `reversed BTree non-selective zero-copy`,
+        `high-match small-limit order index wins`,
+        `desc tied LIMIT 1 allowed set`,
+        `unindexed optimistic tie order`,
+        `autoIndex eager creates orderBy index`,
+      ],
+      constructed: [
+        {
+          name: `selective inArray ordered snapshot`,
+          enters: [`selective inArray ordered snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `selective-in`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with non-selective status and selective authorId`,
+          enters: [`and-conjunct selective snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-mixed`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with selective authorId before non-selective status`,
+          enters: [`and-selective-first snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-selective-first`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with a literal before the selective authorId`,
+          enters: [`and-value-first snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-value-first`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `and-conjunct with a literal equality before the selective authorId`,
+          enters: [`and-literal-eq-first snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `and-literal-eq-first`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `nullish eq 3VL ordered snapshot`,
+          enters: [`nullish 3VL ordered snapshot`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `null-eq-3vl`,
+            limit: 25,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `reversed BTree non-selective eq zero-copy rejection`,
+          enters: [`reversed BTree non-selective zero-copy`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `non-selective-eq`,
+            reversedEqIndex: true,
+            autoEager: false,
+            limit: 5,
+          }),
+        },
+        {
+          name: `high-match small-limit uses orderBy index`,
+          enters: [`high-match small-limit order index wins`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `high-match-small-limit`,
+            limit: 1,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `desc tied LIMIT 1 is one of its allowed rows`,
+          enters: [`desc tied LIMIT 1 allowed set`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `tied-limit-one`,
+            direction: `desc`,
+            limit: 1,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `two null sort terms tie in a selective bucket and LIMIT 1 cuts them`,
+          enters: [`null tie in selective bucket`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `null-tie-selective`,
+            limit: 1,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `unindexed optimistic insert preserves public iteration order on ties`,
+          enters: [`unindexed optimistic tie order`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `unindexed-optimistic-tie`,
+            autoEager: false,
+          }),
+        },
+        {
+          name: `autoIndex eager still creates orderBy index on selective eq`,
+          enters: [`autoIndex eager creates orderBy index`],
+          build: (base): SelectiveSnapshotPlan => ({
+            ...base,
+            predicateKind: `selective-eq`,
+            autoEager: true,
+            limit: 5,
+          }),
+        },
+      ],
+    },
+    resolve: (plan) => plan,
+    model: modelSelectiveOrderedSnapshot,
+    driver: driveSelectiveOrderedSnapshot,
+    check: checkSelectiveOrderedSnapshot,
+    calibrations: [
+      {
+        name: `rejects wrong sorted keys`,
+        history: { constructed: `selective inArray ordered snapshot` },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: [-999],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a key order outside the allowed set`,
+        history: { constructed: `selective inArray ordered snapshot` },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: [
+                      ...((entry.value as SelectiveObservation)
+                        .keys as Array<number>),
+                    ].reverse(),
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a returned key that is not a matching row`,
+        history: {
+          constructed: `two null sort terms tie in a selective bucket and LIMIT 1 cuts them`,
+        },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: [1000, 2000],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects a thrown selective read`,
+        history: {
+          constructed: `and-conjunct with a literal before the selective authorId`,
+        },
+        law: `selective snapshot keys`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    keys: { threw: `TypeError` },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects full-index scan on selective inArray`,
+        history: { constructed: `selective inArray ordered snapshot` },
+        law: `selective snapshot work`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    getReads: 1000,
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects copying non-selective bucket keys`,
+        history: {
+          constructed: `reversed BTree non-selective eq zero-copy rejection`,
+        },
+        law: `non-selective zero-copy rejection`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `snapshot`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveObservation),
+                    bucketKeysCalls: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  oracleProperty<
+    { rowCount: number; tieScore: number },
+    { expectedKey: number }
+  >({
+    id: `cursor.custom-order-filter-parity`,
+    law: {
+      statement: `Adding a non-orderBy equality filter index must preserve the tie-breaking order of a custom ordered index reader on currentStateAsChanges({ where, orderBy, limit: 1 }).`,
+      authority: `packages/db/src/collection/change-events.ts custom index tie-order contract.`,
+      limits: `Custom ordered index returning key 2 before key 1 at a tied score across 32..64 rows.`,
+    },
+    owns: [`src/collection/change-events.ts`],
+    histories: {
+      arbitrary: fc.record({
+        rowCount: fc.integer({ min: 32, max: 64 }),
+        tieScore: fc.integer({ min: 1, max: 5 }),
+      }),
+      runs: 20,
+      fixedSeeds: [20261214],
+      states: [`custom-order-reader-tie`],
+      constructed: [
+        {
+          name: `custom ordered reader tie order preserved with filter index`,
+          enters: [`custom-order-reader-tie`],
+          build: (base) => ({ ...base, rowCount: 32, tieScore: 1 }),
+        },
+      ],
+    },
+    model: () => ({ expectedKey: 2 }),
+    driver: async (history, observe) => {
+      observe(`reach`, `custom-order-reader-tie`)
+      class CustomTieBTreeIndex extends BTreeIndex<number> {
+        override takeFromStart(
+          n: number,
+          filterFn?: (key: number) => boolean,
+        ): Array<number> {
+          const base = super.takeFromStart(n + 4, filterFn)
+          // Deliberately order key 2 ahead of key 1 on ties.
+          const idx1 = base.indexOf(1)
+          const idx2 = base.indexOf(2)
+          if (idx1 !== -1 && idx2 !== -1 && idx1 < idx2) {
+            base[idx1] = 2
+            base[idx2] = 1
+          }
+          return base.slice(0, n)
+        }
+      }
+      const makeCol = (withFilterIndex: boolean, suffix: string) => {
+        let b!: () => void
+        let w!: (m: any) => void
+        let c!: () => void
+        let m!: () => void
+        const col = createCollection<
+          { id: number; score: number; tag: number },
+          number
+        >({
+          id: `custom-tie-${suffix}-${history.rowCount}-${history.tieScore}`,
+          getKey: (r) => r.id,
+          startSync: true,
+          autoIndex: `off`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            sync: (s) => {
+              b = s.begin
+              w = s.write
+              c = s.commit
+              m = s.markReady
+              return () => {}
+            },
+          },
+        })
+        col.createIndex((r) => r.score, {
+          indexType: CustomTieBTreeIndex,
+          options: {
+            compareOptions: {
+              direction: `asc`,
+              nulls: `first`,
+              stringSort: `lexical`,
+            },
+          },
+        })
+        if (withFilterIndex) col.createIndex((r) => r.tag)
+        b()
+        for (let i = 1; i <= history.rowCount; i++) {
+          w({
+            type: `insert`,
+            value: {
+              id: i,
+              score: i <= 2 ? history.tieScore : history.tieScore + i,
+              tag: i <= 2 ? 1 : i + 100,
+            },
+          })
+        }
+        c()
+        m()
+        return col
+      }
+      const baseline = makeCol(false, `base`)
+      const indexed = makeCol(true, `idx`)
+      try {
+        const readOpts = {
+          where: new Func(`eq`, [new PropRef([`tag`]), new Value(1)]),
+          orderBy: [
+            {
+              expression: new PropRef([`score`]),
+              compareOptions: {
+                direction: `asc` as const,
+                nulls: `first` as const,
+                stringSort: `lexical` as const,
+              },
+            },
+          ],
+          limit: 1,
+        }
+        const baseKey = baseline.currentStateAsChanges(readOpts)?.[0]?.key
+        const idxKey = indexed.currentStateAsChanges(readOpts)?.[0]?.key
+        observe(`result`, { baseKey, idxKey })
+      } finally {
+        await baseline.cleanup()
+        await indexed.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((item) => item.checkpoint === `result`)
+      if (!entry) {
+        return violation(
+          `result`,
+          `missing result`,
+          `custom order reader parity`,
+        )
+      }
+      const actual = entry.value as { baseKey: unknown; idxKey: unknown }
+      if (
+        actual.baseKey !== expected.expectedKey ||
+        actual.idxKey !== expected.expectedKey
+      ) {
+        return violation(
+          `result.key`,
+          `expected baseKey=${expected.expectedKey} and idxKey=${expected.expectedKey}, got baseKey=${String(actual.baseKey)}, idxKey=${String(actual.idxKey)}`,
+          `custom order reader parity`,
+        )
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects filter index overriding custom reader tie order`,
+        history: {
+          constructed: `custom ordered reader tie order preserved with filter index`,
+        },
+        law: `custom order reader parity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as { baseKey: unknown; idxKey: unknown }),
+                    idxKey: 1,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
+  })
+
+  type SelectiveEdgeHistory = {
+    scenario:
+      | `qualified-shadow-index`
+      | `throwing-date-literal`
+      | `nullish-tie-nulls-first`
+      | `nullish-tie-nulls-last`
+    rowCount: number
+  }
+
+  // The keys an indexed read may return: `count` of them, each drawn from
+  // `allowed`. A nullish tie allows either tied row (sorting.md, "What a tie
+  // means"); the other scenarios have one correct row or none.
+  type SelectiveEdgeExpected = { allowed: Array<number>; count: number }
+
+  type SelectiveEdgeObs = {
+    baseKeys: Array<number>
+    indexedKeys: Array<number>
+    baseThrew: boolean
+    indexedThrew: boolean
+  }
+
+  oracleProperty<SelectiveEdgeHistory, SelectiveEdgeExpected>({
+    id: `cursor.selective-edge-parity`,
+    law: {
+      statement: `For every ordered snapshot with a non-orderBy filter index, explicitly qualified PropRefs strip their source alias consistently with single-row evaluation, throwing equality literals return empty without throwing, and an indexed desc read of a nullish tie returns one of its tied rows under both nulls:'first' and nulls:'last'.`,
+      authority: `Single-row evaluator PropRef path rule (evaluators.ts) and predicate error isolation (change-events.ts). Nullish ties: docs/guides/sorting.md, "What a tie means": across plans either row may come first, and both reads here are indexed (the orderBy index serves them), so either tied row is allowed. Docs-settled, not maintainer-decided; review may veto it.`,
+      limits: `8..32 row collections comparing orderBy-index-only baseline against orderBy + filter-index snapshots. Only indexed reads are compared, so the unindexed tie promise (Collection iteration order, sorting.md "Some operations make a stronger promise") is not exercised here.`,
+    },
+    owns: [
+      `src/collection/change-events.ts`,
+      `src/indexes/reverse-index.ts#ReverseIndex.take`,
+      `src/indexes/reverse-index.ts#ReverseIndex.takeFromStart`,
+    ],
+    histories: {
+      arbitrary: fc.record({
+        scenario: fc.constantFrom<SelectiveEdgeHistory[`scenario`]>(
+          `qualified-shadow-index`,
+          `throwing-date-literal`,
+          `nullish-tie-nulls-first`,
+          `nullish-tie-nulls-last`,
+        ),
+        rowCount: fc.integer({ min: 8, max: 32 }),
+      }),
+      runs: 25,
+      fixedSeeds: [20261215],
+      states: [
+        `qualified-shadow-index`,
+        `throwing-date-literal`,
+        `nullish-tie-nulls-first`,
+        `nullish-tie-nulls-last`,
+      ],
+      constructed: [
+        {
+          name: `qualified PropRef with shadowing nested index matches unindexed baseline`,
+          enters: [`qualified-shadow-index`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `qualified-shadow-index`,
+            rowCount: 8,
+          }),
+        },
+        {
+          name: `throwing Date literal in indexed ordered snapshot isolates error`,
+          enters: [`throwing-date-literal`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `throwing-date-literal`,
+            rowCount: 16,
+          }),
+        },
+        {
+          name: `desc nullish tie with nulls:first returns one of its tied rows`,
+          enters: [`nullish-tie-nulls-first`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `nullish-tie-nulls-first`,
+            rowCount: 16,
+          }),
+        },
+        {
+          name: `desc nullish tie with nulls:last returns one of its tied rows`,
+          enters: [`nullish-tie-nulls-last`],
+          build: (base): SelectiveEdgeHistory => ({
+            ...base,
+            scenario: `nullish-tie-nulls-last`,
+            rowCount: 16,
+          }),
+        },
+      ],
+    },
+    model: (history): SelectiveEdgeExpected => {
+      if (history.scenario === `throwing-date-literal`)
+        return { allowed: [], count: 0 }
+      // Rows 1 (null) and 2 (undefined) tie on the nullish order term.
+      if (
+        history.scenario === `nullish-tie-nulls-first` ||
+        history.scenario === `nullish-tie-nulls-last`
+      )
+        return { allowed: [1, 2], count: 1 }
+      return { allowed: [1], count: 1 }
+    },
+    driver: async (history, observe) => {
+      type EdgeRow = {
+        id: number
+        score: number | null | undefined
+        tag: string
+        source?: { tag: string }
+      }
+      const makeCol = (withFilterIndex: boolean, suffix: string) => {
+        let b!: () => void
+        let w!: (m: { type: `insert`; value: EdgeRow }) => void
+        let c!: () => void
+        let m!: () => void
+        const col = createCollection<EdgeRow, number>({
+          id: `sel-edge-${history.scenario}-${suffix}-${history.rowCount}`,
+          getKey: (r) => r.id,
+          startSync: true,
+          autoIndex: `off`,
+          defaultIndexType: BTreeIndex,
+          sync: {
+            sync: ({ begin, write, commit, markReady }) => {
+              b = begin
+              w = write
+              c = commit
+              m = markReady
+              return () => {}
+            },
+          },
+        })
+        const isNullish =
+          history.scenario === `nullish-tie-nulls-first` ||
+          history.scenario === `nullish-tie-nulls-last`
+        const nullsOpt =
+          history.scenario === `nullish-tie-nulls-last` ? `last` : `first`
+        // The nullish histories index ascending and read descending. A
+        // descending index would be read natively, and the reverse reader
+        // that orders nullish ties would never run.
+        col.createIndex((r) => r.score, {
+          options: isNullish
+            ? { compareOptions: { direction: `asc`, nulls: nullsOpt } }
+            : undefined,
+        })
+        if (withFilterIndex) {
+          if (history.scenario === `qualified-shadow-index`) {
+            col.createIndex((r) => r.source!.tag)
+          } else {
+            col.createIndex((r) => r.tag)
+          }
+        }
+        b()
+        for (let i = 1; i <= history.rowCount; i++) {
+          if (isNullish) {
+            w({
+              type: `insert`,
+              value: {
+                id: i,
+                score: i === 1 ? null : i === 2 ? undefined : i,
+                tag: i <= 2 ? `pick` : `other`,
+              },
+            })
+          } else {
+            w({
+              type: `insert`,
+              value: {
+                id: i,
+                score: i,
+                tag: i === 1 ? `pick` : `other`,
+                source: { tag: `other` },
+              },
+            })
+          }
+        }
+        c()
+        m()
+        return col
+      }
+
+      const baseline = makeCol(false, `base`)
+      const indexed = makeCol(true, `idx`)
+      try {
+        let where: BasicExpression<boolean>
+        let direction: `asc` | `desc` = `asc`
+        let nulls: `first` | `last` = `first`
+        if (history.scenario === `qualified-shadow-index`) {
+          where = new Func(`eq`, [
+            new PropRef([`source`, `tag`], `source`),
+            new Value(`pick`),
+          ])
+        } else if (history.scenario === `throwing-date-literal`) {
+          const badDate = new Date(0)
+          badDate.getTime = () => {
+            throw new Error(`bad date literal`)
+          }
+          where = new Func(`eq`, [new PropRef([`tag`]), new Value(badDate)])
+        } else {
+          where = new Func(`eq`, [new PropRef([`tag`]), new Value(`pick`)])
+          direction = `desc`
+          nulls =
+            history.scenario === `nullish-tie-nulls-last` ? `last` : `first`
+        }
+        const readOpts = {
+          where,
+          orderBy: [
+            {
+              expression: new PropRef([`score`]),
+              compareOptions: {
+                direction,
+                nulls,
+                stringSort: `locale` as const,
+              },
+            },
+          ],
+          limit: 1,
+        }
+        const runRead = (col: typeof baseline) => {
+          try {
+            const changes = col.currentStateAsChanges(readOpts)
+            return {
+              keys: Array.isArray(changes)
+                ? changes.map((change) => change.key)
+                : [],
+              threw: false,
+            }
+          } catch {
+            return { keys: [] as Array<number>, threw: true }
+          }
+        }
+        const baseRes = runRead(baseline)
+        const idxRes = runRead(indexed)
+        observe(`reach`, history.scenario)
+        observe(`result`, {
+          baseKeys: baseRes.keys,
+          indexedKeys: idxRes.keys,
+          baseThrew: baseRes.threw,
+          indexedThrew: idxRes.threw,
+        } satisfies SelectiveEdgeObs)
+      } finally {
+        await baseline.cleanup()
+        await indexed.cleanup()
+      }
+    },
+    check: (_history, trace, expected) => {
+      const entry = trace.find((e) => e.checkpoint === `result`)
+      if (!entry) {
+        return violation(`result`, `missing result`, `selective edge parity`)
+      }
+      const actual = entry.value as SelectiveEdgeObs
+      if (actual.baseThrew || actual.indexedThrew) {
+        return violation(
+          `result.threw`,
+          `unexpected throw: base=${actual.baseThrew} indexed=${actual.indexedThrew}`,
+          `selective edge parity`,
+        )
+      }
+      const allowed = new Set(expected.allowed)
+      for (const [checkpoint, keys] of [
+        [`result.baseKeys`, actual.baseKeys],
+        [`result.indexedKeys`, actual.indexedKeys],
+      ] as const) {
+        if (
+          keys.length !== expected.count ||
+          !keys.every((key) => allowed.has(key))
+        ) {
+          return violation(
+            checkpoint,
+            `expected ${expected.count} key from [${expected.allowed.join(`, `)}], observed [${keys.join(`, `)}]`,
+            `selective edge parity`,
+          )
+        }
+      }
+      return pass
+    },
+    calibrations: [
+      {
+        name: `rejects a nullish-tie read that returns a row outside the tie`,
+        history: {
+          constructed: `desc nullish tie with nulls:first returns one of its tied rows`,
+        },
+        law: `selective edge parity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveEdgeObs),
+                    baseKeys: [3],
+                    indexedKeys: [3],
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects shadowing nested index hiding root qualified PropRef match`,
+        history: {
+          constructed: `qualified PropRef with shadowing nested index matches unindexed baseline`,
+        },
+        law: `selective edge parity`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as SelectiveEdgeObs),
+                    indexedKeys: [],
+                  },
+                }
+              : entry,
           ),
       },
     ],
@@ -4317,14 +5753,19 @@ oracleProperty({
   law: {
     statement: `For every ordered snapshot whose custom collation deletes a row of the Collection during currentStateAsChanges, the snapshot returns the ordered answer of the Collection after the delete or throws CollectionChangedDuringSnapshotError, and never returns a change whose row is missing; a snapshot whose collation deleted no row returns the answer before it.`,
     authority: `Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: a snapshot whose comparator deletes a row mid-read throws, and does not return { key, value: undefined }. StringCollationConfig: custom comparators must remain deterministic and immutable. cursor.filtered-bounded-scan: the snapshot is the ordered prefix of the visible rows.`,
-    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction or by a sync commit, alone or with 600 deletes of absent keys, at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside.`,
+    limits: `One to six rows with distinct one-letter names, ascending or descending, limits 1 to 4 or none; the collation deletes one synced row in an open optimistic transaction or by a sync commit, alone or with 600 deletes of absent keys, at its first, second or third call, on an unindexed scan, a BTreeIndex built before the read with the collation, or the eager index the first read builds. Inserts and updates by the collation, a WHERE, other optimistic rows, a subscription's snapshot request and the index's state after the read are outside. A read through a BTreeIndex built before it runs no collation (its take walks the leaves), so that route is generated but has no required reach (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22: a collation only sorts; detection is owed where a read can be overtaken).`,
   },
   owns: [`src/collection/change-events.ts#currentStateAsChanges`],
   histories: {
     arbitrary: deletingCase,
     runs: 100,
     fixedSeeds: [24910015],
-    states: Object.values(deletingStates),
+    // An index read is generated but has no required reach: a BTree take
+    // walks its leaves without calling the collation, so no delete can
+    // overtake it (decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-22).
+    states: Object.values(deletingStates).filter(
+      (state) => state !== deletingStates.index,
+    ),
     constructed: [
       {
         name: `a bounded scan deletes its first row`,
@@ -4337,12 +5778,6 @@ oracleProperty({
         enters: [deletingStates.unbounded],
         build: (history): DeletingCase =>
           deleteAt(history, { route: `scan`, limit: undefined }),
-      },
-      {
-        name: `an index read deletes its first row`,
-        enters: [deletingStates.index],
-        build: (history): DeletingCase =>
-          deleteAt(history, { route: `index`, limit: 2 }),
       },
       {
         name: `an eager first read deletes its first row`,
@@ -4429,7 +5864,7 @@ oracleProperty({
     {
       name: `returns the answer before the delete`,
       law: deletingLaw,
-      history: { constructed: `an index read deletes its first row` },
+      history: { constructed: `an eager first read deletes its first row` },
       corrupt: (trace, history) =>
         trace.map((entry) =>
           entry.checkpoint === `snapshot returned`

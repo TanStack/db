@@ -147,7 +147,7 @@ function objectParts(input: object): ObjectParts {
     if (input instanceof Map) return [MAP_MARKER, [], [...input.entries()]]
     if (input instanceof Set) return [SET_MARKER, [], [...input.values()]]
   }
-  return input instanceof Array
+  return Array.isArray(input)
     ? [ARRAY_MARKER, [input.length], input]
     : [OBJECT_MARKER, [], input]
 }
@@ -382,6 +382,7 @@ const MAX_IDENTITY_DEPTH = 4
 export function structuralIdentity(
   value: unknown,
   depth = 0,
+  memo?: Map<object, Array<string | null>>,
 ): string | undefined {
   switch (typeof value) {
     case `number`:
@@ -401,6 +402,8 @@ export function structuralIdentity(
       if (value === null) return `!`
       if (depth >= MAX_IDENTITY_DEPTH || isReferenceHashedObject(value))
         return undefined
+      const cached = memo?.get(value)?.[depth]
+      if (cached !== undefined) return cached === null ? undefined : cached
       const [marker, header, body] = objectParts(value)
       // equalHashValues compares headers with ===: a NaN header is never
       // equal to another value's, and a non-primitive header (a RegExp's
@@ -418,17 +421,35 @@ export function structuralIdentity(
       }
       if (!body) return head
       if (enumerableSymbols(body).length > 0) return undefined
+      const nextMemo = memo ?? new Map<object, Array<string | null>>()
       let parts = ``
+      let result: string | undefined
+      let eligible = true
       for (const key of Object.keys(body).sort()) {
         const part = structuralIdentity(
           (body as Record<string, unknown>)[key],
           depth + 1,
+          nextMemo,
         )
-        if (part === undefined) return undefined
+        if (part === undefined) {
+          eligible = false
+          break
+        }
         parts += `${key.length}:${key}=${part}|`
       }
-      // An array's header is its length, so a hole differs from undefined.
-      return `${head}:${parts.length}:${parts}`
+      if (eligible) {
+        // An array's header is its length, so a hole differs from undefined.
+        result = `${head}:${parts.length}:${parts}`
+      }
+      if (depth > 0) {
+        let slots = nextMemo.get(value)
+        if (!slots) {
+          slots = []
+          nextMemo.set(value, slots)
+        }
+        slots[depth] = result ?? null
+      }
+      return result
     }
     default:
       return undefined

@@ -1,12 +1,16 @@
-import { normalizeWindowCount } from '@tanstack/db-ivm'
+import { compareKeys, normalizeWindowCount } from '@tanstack/db-ivm'
+import { compareKeysReversed } from '../utils/array-utils.js'
+import { ReverseIndex } from '../indexes/reverse-index.js'
 import { compileSingleRowExpression } from '../query/compiler/public-evaluators.js'
 import { toBooleanPredicate } from '../query/compiler/evaluators.js'
 import {
   ensureCollectionIndexForField,
   findCollectionIndex,
   optimizeCollectionExpression,
+  readExactBucket,
   supportsOrderedIndexStructure,
   supportsOrderedRange,
+  usesBuiltInOrder,
 } from '../indexes/index-runtime.js'
 import { PropRef, getPropRefPropertyPath } from '../query/ir.js'
 import { equalityConjunct, readPath } from '../query/equality-conjunct.js'
@@ -25,7 +29,8 @@ import type {
   SubscribeChangesOptions,
 } from '../types'
 import type { CollectionImpl } from './index.js'
-import type { BasicExpression } from '../query/ir.js'
+import type { KeyBucket } from '../indexes/base-index.js'
+import type { BasicExpression, Func } from '../query/ir.js'
 import type { WithVirtualProps } from '../virtual-props.js'
 
 /**
@@ -207,6 +212,58 @@ export function currentStateAsChanges<
         )
 
         if (index) {
+          // When `where` has a selective indexed eq/inArray filter on a
+          // different field than `orderBy`, sorting those few matching keys
+          // avoids walking the full orderBy index. Only a built-in
+          // BTree/ReverseIndex order index is bypassed: a custom ordered index
+          // owns its own tie order.
+          const collectionSize = (collection as { size?: number }).size
+          const isBuiltInOrderIndex =
+            (index as { readonly [usesBuiltInOrder]?: boolean })[
+              usesBuiltInOrder
+            ] === true
+          if (options.where && collectionSize && isBuiltInOrderIndex) {
+            if (limit === 0) return []
+            const maxKeys = Math.min(
+              Math.floor(collectionSize / 8),
+              limit === undefined ? Infinity : Math.max(limit * 2, 16),
+            )
+            const selectiveKeys = lookupSelectiveNonOrderByKeys(
+              options.where,
+              collection,
+              fieldPath,
+              maxKeys,
+            )
+            if (selectiveKeys) {
+              const compareValues = makeComparator(compareOpts)
+              const extractTerm = compileSingleRowExpression(
+                new PropRef(fieldPath),
+              )
+              const reversed = index instanceof ReverseIndex
+              const matched: Array<{ key: TKey; term: unknown }> = []
+              for (const key of selectiveKeys) {
+                const value = collection.get(key)
+                if (value === undefined || whereFilter?.(value) === false)
+                  continue
+                matched.push({
+                  key,
+                  term: extractTerm(value as Record<string, unknown>),
+                })
+              }
+              matched.sort(
+                (a, b) =>
+                  compareValues(a.term, b.term) ||
+                  (reversed && a.term != null
+                    ? compareKeysReversed(a.key, b.key)
+                    : compareKeys(a.key, b.key)),
+              )
+              return collect(
+                undefined,
+                matched.slice(0, limit).map(({ key }) => key),
+              )
+            }
+          }
+
           // Use index optimization: take the keys that match the filter and
           // limit. An index holds exactly the visible keys, so each key it
           // returns has a row.
@@ -369,4 +426,101 @@ export function createFilteredCallback<
     }
     return false
   }
+}
+
+/**
+ * Keys of a selective indexed `eq`/`in` conjunct on a field other than the
+ * order field, or undefined when no conjunct is selective enough: at most
+ * `maxKeys` keys.
+ */
+function lookupSelectiveNonOrderByKeys<
+  T extends object,
+  TKey extends string | number,
+>(
+  expr: BasicExpression<boolean>,
+  collection: CollectionLike<T, TKey>,
+  orderByPath: ReadonlyArray<string> | undefined,
+  maxKeys: number,
+): Iterable<TKey> | undefined {
+  // Depth-first, left to right, on an explicit stack: a deep conjunction
+  // must not overflow the call stack.
+  const pending: Array<BasicExpression<boolean>> = [expr]
+  while (pending.length > 0) {
+    const node = pending.pop()!
+    if (node.type === `func` && node.name === `and`) {
+      for (let i = node.args.length - 1; i >= 0; i--)
+        pending.push(node.args[i] as BasicExpression<boolean>)
+      continue
+    }
+    const match = selectiveEqualityKeys(node, collection, orderByPath, maxKeys)
+    if (match) return match
+  }
+  return undefined
+}
+
+function selectiveEqualityKeys<T extends object, TKey extends string | number>(
+  expr: BasicExpression<boolean>,
+  collection: CollectionLike<T, TKey>,
+  orderByPath: ReadonlyArray<string> | undefined,
+  maxKeys: number,
+): Iterable<TKey> | undefined {
+  // A non-function operand has no name, so the name check below rejects it.
+  const func = expr as Func<boolean>
+  if ((func.name !== `eq` && func.name !== `in`) || func.args.length !== 2)
+    return undefined
+  // The arity check above makes both operands expressions: the builder lowers
+  // every argument, undefined included, to one.
+  const a = func.args[0]!
+  const b = func.args[1]!
+  const refArg =
+    a.type === `ref`
+      ? a
+      : func.name === `eq` && b.type === `ref`
+        ? b
+        : undefined
+  const valArg = refArg === a ? b : a
+  if (!refArg || valArg.type !== `val`) return undefined
+  const propPath = getPropRefPropertyPath(refArg)
+  if (
+    orderByPath &&
+    propPath.length === orderByPath.length &&
+    propPath.every((seg, i) => seg === orderByPath[i])
+  ) {
+    return undefined
+  }
+  const index = findCollectionIndex(
+    collection,
+    propPath,
+    undefined,
+    (candidate) => candidate.supports(`eq`),
+  )
+  if (!index) return undefined
+  const values =
+    func.name === `eq`
+      ? [valArg.value]
+      : Array.isArray(valArg.value)
+        ? valArg.value
+        : undefined
+  if (!values) return undefined
+  let total = 0
+  const buckets: Array<KeyBucket<TKey>> = []
+  for (const val of values) {
+    let bucket: KeyBucket<TKey>
+    try {
+      bucket = index[readExactBucket]?.(val) ?? index.lookup(`eq`, val)
+    } catch {
+      return undefined
+    }
+    if (bucket.size === 0) continue
+    total += bucket.size
+    if (total > maxKeys) return undefined
+    buckets.push(bucket)
+  }
+  if (buckets.length === 0) return []
+  if (buckets.length === 1) return buckets[0]!.keys()
+  const combined = new Set<TKey>()
+  for (const bucket of buckets) {
+    for (const key of bucket.keys()) combined.add(key)
+  }
+  return combined
 }
