@@ -18,7 +18,10 @@
 import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
-import { createFilterFunctionFromExpression } from '../collection/change-events.js'
+import {
+  createFilterFunctionFromExpression,
+  lookupSelectiveKeys,
+} from '../collection/change-events.js'
 import {
   readExactBucket,
   reversedRangeOperation,
@@ -53,6 +56,9 @@ export interface OptimizationResult<TKey> {
    */
   isExact: boolean
 }
+
+// Rechecking this many rows costs less than one read of a broad range.
+const MAX_RECHECKED_KEYS = 64
 
 type IndexedMatch<TKey> = {
   matchingKeys: KeyBucket<TKey>
@@ -168,19 +174,9 @@ function findPredicateIndex<T extends object, TKey extends string | number>(
  */
 function intersectSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
   const result = new Set<T>()
-  if (sets.length === 0) return result
-  let smallestIndex = 0
-  for (let i = 1; i < sets.length; i++) {
-    if (sets[i]!.size < sets[smallestIndex]!.size) smallestIndex = i
-  }
-  const smallest = sets[smallestIndex]!
-  if (smallest.size === 0) return result
-  keys: for (const key of smallest.keys()) {
-    for (let index = 0; index < sets.length; index++) {
-      if (index !== smallestIndex && !sets[index]!.has(key)) continue keys
-    }
-    result.add(key)
-  }
+  const [smallest, ...others] = sets.sort((a, b) => a.size - b.size)
+  for (const key of smallest!.keys())
+    if (others.every((set) => set.has(key))) result.add(key)
   return result
 }
 
@@ -529,6 +525,14 @@ function optimizeLogicalExpression<
 ): IndexedMatch<TKey> | undefined {
   const matchingSets: Array<KeyBucket<TKey>> = []
   const conjunction = expression.name === `and`
+  // When an equality leaves few rows, the caller rechecks those. Gathering a
+  // range's keys first could visit every row and exclude no more.
+  const selectiveKeys =
+    conjunction &&
+    lookupSelectiveKeys(expression, collection, undefined, MAX_RECHECKED_KEYS)
+  if (selectiveKeys)
+    return { matchingKeys: new Set(selectiveKeys), isExact: false }
+
   let coveredArgIndices: Set<number> | undefined
   let isExact = true
 

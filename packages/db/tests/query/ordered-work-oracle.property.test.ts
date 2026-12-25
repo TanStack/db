@@ -88,6 +88,7 @@ import { include } from '../../src/query/index.js'
 import {
   and,
   eq,
+  gt,
   gte,
   isNull,
   isUndefined,
@@ -10747,9 +10748,15 @@ oracleProperty<EagerOrdPlan, Array<EagerOrdStepExp>, EagerOrdPlan>({
  * intersecting a broad indexed conjunct (N rows) with a selective conjunct (S
  * rows) visits O(min(N, S)) keys regardless of order, and unioning K indexed
  * `eq` arms borrows each exact bucket directly instead of copying K sets.
+ *
+ * The broad conjunct can be a range: `rank > 0` admits every row, and an index
+ * answers it by gathering all N keys, while `sel = 1` leaves S. An ordered
+ * window sends this shape after a delete. It asks for the rows that tie its
+ * boundary, so the loader joins that equality to the query's own filter, and a
+ * filter that is itself an `and` puts the range one level down.
  */
 type LogicalIndexWorkHistory = {
-  kind: `and-broad-first` | `and-selective-first` | `or-eq-arms`
+  kind: (typeof logicalIndexWorkStates)[number]
   broadCount: number
   selectiveCount: number
   orArms: number
@@ -10764,11 +10771,14 @@ type LogicalIndexWorkObs = {
 const logicalIndexWorkStates = [
   `and-broad-first`,
   `and-selective-first`,
+  `and-range-first`,
+  `and-range-last`,
+  `and-nested-range`,
   `or-eq-arms`,
 ] as const
 
 const logicalIndexWorkArb: fc.Arbitrary<LogicalIndexWorkHistory> = fc.record({
-  kind: fc.constantFrom(`and-broad-first`, `and-selective-first`, `or-eq-arms`),
+  kind: fc.constantFrom(...logicalIndexWorkStates),
   broadCount: fc.integer({ min: 150, max: 350 }),
   selectiveCount: fc.integer({ min: 2, max: 8 }),
   orArms: fc.integer({ min: 2, max: 5 }),
@@ -10888,6 +10898,7 @@ async function driveLogicalIndexWork(
         broad: number
         sel: number
         arm: number
+        rank: number
       },
       number
     >({
@@ -10901,6 +10912,7 @@ async function driveLogicalIndexWork(
     col.createIndex((r) => r.broad)
     col.createIndex((r) => r.sel)
     col.createIndex((r) => r.arm)
+    col.createIndex((r) => r.rank)
     const perArm = Math.floor(history.broadCount / (history.orArms + 1))
     const rows = Array.from({ length: history.broadCount }, (_, i) => {
       const id = i + 1
@@ -10910,22 +10922,26 @@ async function driveLogicalIndexWork(
         broad: 1,
         sel: id <= history.selectiveCount ? 1 : id + 100,
         arm,
+        rank: id,
       }
     })
     col.insert(rows)
 
     const broadEq = eq(new PropRef([`broad`]), new Value(1))
     const selEq = eq(new PropRef([`sel`]), new Value(1))
+    const broadRange = gt(new PropRef([`rank`]), new Value(0))
     const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
       eq(new PropRef([`arm`]), new Value(arm)),
     )
     const [firstOrArm, secondOrArm, ...restOrArms] = orArmExprs
-    const expr =
-      history.kind === `and-broad-first`
-        ? and(broadEq, selEq)
-        : history.kind === `and-selective-first`
-          ? and(selEq, broadEq)
-          : or(firstOrArm!, secondOrArm!, ...restOrArms)
+    const expr = {
+      'and-broad-first': and(broadEq, selEq),
+      'and-selective-first': and(selEq, broadEq),
+      'and-range-first': and(broadRange, selEq),
+      'and-range-last': and(selEq, broadRange),
+      'and-nested-range': and(and(broadEq, broadRange), selEq),
+      'or-eq-arms': or(firstOrArm!, secondOrArm!, ...restOrArms),
+    }[history.kind]
 
     const {
       result,
@@ -10997,6 +11013,21 @@ oracleProperty<
           broadCount: 300,
           selectiveCount: 3,
         }),
+      },
+      {
+        name: `AND with a broad range first`,
+        enters: [`and-range-first`],
+        build: (base) => ({ ...base, kind: `and-range-first` }),
+      },
+      {
+        name: `AND with a broad range last`,
+        enters: [`and-range-last`],
+        build: (base) => ({ ...base, kind: `and-range-last` }),
+      },
+      {
+        name: `AND with a broad range in a nested AND`,
+        enters: [`and-nested-range`],
+        build: (base) => ({ ...base, kind: `and-nested-range` }),
       },
       {
         name: `OR of equality arms`,
