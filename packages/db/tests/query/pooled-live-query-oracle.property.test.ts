@@ -1,6 +1,21 @@
 /**
  * # Does a pooled live query publish what its live-query Collection would?
  *
+ * This oracle owns a pooled live query's promise to publish what its
+ * live-query Collection publishes, checked on each peer's wholesale snapshot,
+ * granular changes and detached reader after every step. It owns
+ * `createPooledLiveQuery`, `createLiveQueryObserver`,
+ * `createLiveQueryCollection` and `createCollection`.
+ *
+ * ```ts
+ * createLiveQueryObserver(createPooledLiveQuery(q.where(eq(row.f, 1))), { mode: 'wholesale' })
+ *   // → the live-query Collection's rows in its order, with the same values and status
+ *   // → the source rows whose `f` equals 1 under `eq`: a Date equal to 1 matches, nullish never does
+ * createLiveQueryObserver(view, { mode: 'granular' })
+ *   // → the live-query Collection's granular changes, by type, key, value and previous value
+ * source.cleanup({ dependents: true }) // → a peer mounted then shows `cleaned-up` with no rows, through restart and later writes
+ * ```
+ *
  * Law and source: a live query that filters one source Collection by
  * `eq(field, literal)` conjuncts, plus any conjuncts that read only its row,
  * is served from a partition of that source shared by every query with the

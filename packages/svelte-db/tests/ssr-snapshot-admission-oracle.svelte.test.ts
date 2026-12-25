@@ -1,4 +1,23 @@
 // @vitest-environment node
+/**
+ * This oracle owns Svelte's server receipt of the shared SSR admission law:
+ * what `render` from `svelte/server` returns or throws for a `useLiveQuery`
+ * over a `DbClient`, and whether a second server render from the transported
+ * state reproduces it. It owns `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * render(App, { props: { client: server } })       // → throws an SSR preload/hydration error, when the server holds rows or readiness that no preparation transports
+ *                                                  // → HTML with the rows and status that transport backs, otherwise
+ * render(App, { props: { client: browser } }).body // → the server render's HTML, after browser.hydrate(server.dehydrate())
+ * ```
+ *
+ * Svelte supplies its own server host for the shared SSR admission judgment.
+ * Source actions and legal histories are the same as React's receiving driver;
+ * expected rejection, rows and status come only from the shared model. Compare
+ * the two server renders to check server-side transport reconstruction only.
+ * The actual browser branch is checked by ssr-snapshot-handoff-oracle.svelte.test.ts;
+ * hydration.svelte.test.ts separately owns normal browser/effect handoff.
+ */
 import { render } from 'svelte/server'
 import { BTreeIndex, DbClient, Query, collectionOptions } from '@tanstack/db'
 import {
@@ -17,14 +36,6 @@ import { peopleQuery } from './ssr-test-utils'
 import type { Observation, Verdict } from '../../db/tests/oracle-config'
 import type { SsrSnapshotHistory } from '../../db/tests/ssr-snapshot-admission-oracle'
 
-/**
- * Svelte supplies its own server host for the shared SSR admission judgment.
- * Source actions and legal histories are the same as React's receiving driver;
- * expected rejection, rows and status come only from the shared model. Compare
- * the two server renders to check server-side transport reconstruction only.
- * The actual browser branch is checked by ssr-snapshot-handoff-oracle.svelte.test.ts;
- * hydration.svelte.test.ts separately owns normal browser/effect handoff.
- */
 const admissionStates = [
   `cold-loading`,
   `unbacked-ready-empty`,

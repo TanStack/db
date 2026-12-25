@@ -1,3 +1,29 @@
+/**
+ * # Which ordered window does a truncate replay publish?
+ *
+ * This oracle owns the public window of an ordered live query across source
+ * truncates, replays and adapter faults, checked on the query's rows, status,
+ * request errors and `setWindow` results at each history cut. It owns
+ * `createCollection`, `createLiveQueryCollection`, the Collection
+ * subscription, ordered snapshots, `BTreeIndex` and the ordered source loader.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(({ row }) => row.rank).limit(n))
+ *                              // → the source's first n rows by rank, status 'ready', when no load failed
+ * truncate()                   // → the rows the query showed, until the replay succeeds, when the query was ready
+ *                              // → those rows, status 'ready' and the request error listed, when the replay fails
+ * live.utils.setWindow(window) // → literal true or a thenable; a superseded move settles after the newest one
+ * unloadSubset(options)        // → its error is reported uncaught and never rejects a window move, when it throws
+ * ```
+ *
+ * Contract: ARCHITECTURE.md, "Ordered requests, continuation, and recovery"
+ * and the truncate-replay rules (law 9). A truncate replays the demands that
+ * a subscription holds, and a failed replay keeps the prior public rows. The
+ * generated ordered-window histories below are checked by `checkOrderedReplay`.
+ * The fixed-scenario replay tests that compared literal row sets were moved to
+ * load-subset-replay-refinement.test.ts, because their expectations were written
+ * values, not a model.
+ */
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -35,18 +61,6 @@ import type {
   ReplayDriverScope,
   createReplayDriverObservation,
 } from './replay-driver-observation.js'
-
-/**
- * # Which ordered window does a truncate replay publish?
- *
- * Contract: ARCHITECTURE.md, "Ordered requests, continuation, and recovery"
- * and the truncate-replay rules (law 9). A truncate replays the demands that
- * a subscription holds, and a failed replay keeps the prior public rows. The
- * generated ordered-window histories below are checked by `checkOrderedReplay`.
- * The fixed-scenario replay tests that compared literal row sets were moved to
- * load-subset-replay-refinement.test.ts, because their expectations were written
- * values, not a model.
- */
 
 /**
  * # Ordered windows across truncate replays with adapter faults
@@ -5057,7 +5071,10 @@ const registerOrderedWindowReplay = () => {
     // copied from production or a source-wide error order.
     oracleProperty({
       id: 'replay.subscription-error-order',
-      law: orderedReplayLaw,
+      law: {
+        ...orderedReplayLaw,
+        limits: `${orderedReplayLaw.limits} The error-order matrix also varies the window offset (0 and 1). It is a legal route to the sibling-replay reach state: removing a parent with a retained acquisition now narrows its logical request, so the earlier route, a replay of the removed key, is gone (ARCHITECTURE, lazy-demand contraction).`,
+      },
       owns: [
         'src/collection/index.ts#createCollection',
         'src/collection/subscription.ts',
@@ -6018,37 +6035,39 @@ async function runErrorOrderMatrix(
   for (const direction of [`asc`, `desc`] as const) {
     for (const joined of [false, `some`, `none`, `inner`] as const) {
       for (const limit of [1, 2, 3] as const) {
-        for (const markers of [false, true]) {
-          for (const newest of [false, true]) {
-            const observed = await checkOrderedReplay(
-              [
-                { type: `hold` },
-                markers
-                  ? { type: `truncateMarkers` }
-                  : { type: `truncate`, armAfterStart: false },
-                { type: `window`, offset: 0, limit },
-                { type: `settle`, ok: false, newest },
+        for (const offset of [0, 1] as const) {
+          for (const markers of [false, true]) {
+            for (const newest of [false, true]) {
+              const observed = await checkOrderedReplay(
+                [
+                  { type: `hold` },
+                  markers
+                    ? { type: `truncateMarkers` }
+                    : { type: `truncate`, armAfterStart: false },
+                  { type: `window`, offset, limit },
+                  { type: `settle`, ok: false, newest },
+                  {
+                    type: `settle`,
+                    ok: false,
+                    newest: !newest,
+                    keepHolding: false,
+                  },
+                ],
                 {
-                  type: `settle`,
-                  ok: false,
-                  newest: !newest,
-                  keepHolding: false,
+                  ...ordinaryOrderedScenario,
+                  direction,
+                  joined,
+                  limit,
+                  markerMode: `on-demand`,
+                  includes: true,
                 },
-              ],
-              {
-                ...ordinaryOrderedScenario,
-                direction,
-                joined,
-                limit,
-                markerMode: `on-demand`,
-                includes: true,
-              },
-            )
-            for (const state of [
-              `ownReplayFailureComparisons`,
-              `siblingReplayFailureComparisons`,
-            ] as const) {
-              if (observed[state] > 0) record(state)
+              )
+              for (const state of [
+                `ownReplayFailureComparisons`,
+                `siblingReplayFailureComparisons`,
+              ] as const) {
+                if (observed[state] > 0) record(state)
+              }
             }
           }
         }

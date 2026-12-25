@@ -1,6 +1,21 @@
 /**
  * Source ID reuse contract for React's derived live-query identity.
  *
+ * This oracle owns how React's live-query hooks bind a Collection ID to one
+ * source object, release deferred sync starts after a rejected render, and
+ * keep inline options until query identity changes, checked on the rows or
+ * error at each rerender and on an independent reader's start. It owns
+ * `src/DbProvider.tsx#DbProvider`, `src/useLiveQuery.ts#useLiveQuery`,
+ * `src/useLiveInfiniteQuery.ts#useLiveInfiniteQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery((q) => q.from({ row: sourceB }))  // → throws before it returns sourceA's rows, when the mounted hook saw sourceA under that ID
+ *                                                // → accepted, for the same object or a fresh ID
+ * useLiveQuery({ query, getKey })                // → keeps its Collection and options until query identity changes
+ * collection.startSyncImmediate()                // → starts once with complete rows, when a rejected render had deferred its start
+ * ```
+ *
  * A Collection ID names one source object for the lifetime of a mounted
  * derived-identity hook in one DbClient scope. Re-rendering that hook with a different object under
  * the same ID must reject before it can return rows from the old source.

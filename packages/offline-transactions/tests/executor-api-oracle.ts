@@ -1,15 +1,20 @@
-import fc from 'fast-check'
-import { createCollection } from '@tanstack/db'
-import { vi } from 'vitest'
-import { startOfflineExecutor } from '../src/OfflineExecutor'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import { FakeStorageAdapter, gate, turn } from './harness'
-import { cleanupOfflineOracle } from './oracle-lifecycle'
-import type { Transaction } from '@tanstack/db'
-import type { Observation } from '../../db/tests/oracle-property'
-import type { OfflineMutationFnParams, OnlineDetector } from '../src/types'
-
 /**
+ * This oracle owns the executor's mutation entry points and outbox controls,
+ * checked on the provider's input, caller promises, Collection rows, the outbox
+ * and the counts. It owns `OfflineExecutor`'s `createOfflineTransaction`,
+ * `createOfflineAction`, `mutationFn`, `persistTransaction`, `removeFromOutbox`,
+ * `peekOutbox`, `clearOutbox`, `getPendingCount` and `getRunningCount`.
+ *
+ * ```ts
+ * executor.createOfflineTransaction({ mutationFnName: 'missing' }) // → throws at creation, before any mutation; so does createOfflineAction
+ * tx.commit()                    // → the named function receives the authored mutations, idempotencyKey and metadata
+ *                                // → optimistic rows stay until the provider settles; the commit settles with its answer
+ *                                // → a durable outbox row on the leader only; a follower uses core's direct path
+ * executor.removeFromOutbox(id)  // → peekOutbox() no longer lists id; after clearOutbox() it lists none
+ * executor.getRunningCount()     // → 1 while the provider is held; getPendingCount() counts every queued or running submission
+ * tx.commit()                    // → rejects, after a fatal storage failure refused durable admission
+ * ```
+ *
  * Executor entry points preserve the authored mutation and submission options.
  * The leader uses durable admission; a follower uses core's direct mutation path.
  * Both keep optimism while the provider is held and settle with its answer.
@@ -29,6 +34,16 @@ import type { OfflineMutationFnParams, OnlineDetector } from '../src/types'
  * synchronous onMutate, and nonempty custom idempotency keys. Manual removal
  * supplies no invented cancellation or queued-caller settlement promise.
  */
+import fc from 'fast-check'
+import { createCollection } from '@tanstack/db'
+import { vi } from 'vitest'
+import { startOfflineExecutor } from '../src/OfflineExecutor'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import { FakeStorageAdapter, gate, turn } from './harness'
+import { cleanupOfflineOracle } from './oracle-lifecycle'
+import type { Transaction } from '@tanstack/db'
+import type { Observation } from '../../db/tests/oracle-property'
+import type { OfflineMutationFnParams, OnlineDetector } from '../src/types'
 
 class ApiDetector implements OnlineDetector {
   online = true

@@ -928,8 +928,16 @@ export class CollectionConfigBuilder<
         this.currentSyncConfig === config &&
         this.currentSyncState === syncState
 
-      // Don't run if the live query is in an error state
-      if (this.failedRun) {
+      // A query whose first load failed publishes nothing, but its graph still
+      // turns source changes into lazy demand: a parent added or removed then
+      // creates or releases the child demand a restart acquires. A crashed
+      // query runs no graph. syncFn sets the live query before any sync state
+      // exists, so it is always defined here.
+      const demandOnly = this.failedRun !== undefined
+      if (
+        demandOnly &&
+        this.liveQueryCollection!._lifecycle.status !== `error`
+      ) {
         return
       }
 
@@ -958,6 +966,7 @@ export class CollectionConfigBuilder<
             }
             if (!isCurrentSyncRun()) return
           }
+          if (demandOnly) return
           // A synchronous loader can write while this graph run is active.
           // Process that input before publishing, even if this turn began empty.
           this.loadMoreFn?.()
@@ -1733,7 +1742,8 @@ export class CollectionConfigBuilder<
         lazyCallbacks.setDemand = (
           plan: Parameters<typeof collectionSubscriber.setDemand>[1],
           keys: ReadonlySet<unknown>,
-        ) => collectionSubscriber.setDemand(subscription, plan, keys)
+          delta?: Parameters<typeof collectionSubscriber.setDemand>[3],
+        ) => collectionSubscriber.setDemand(subscription, plan, keys, delta)
         lazyCallbacks.readonlyKeys = true
         for (const plan of lazyCallbacks.plans ?? []) {
           // A window requested before start with a nonzero offset can drop

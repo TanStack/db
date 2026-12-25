@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the public `distinct()` promise of unordered and ordered
+ * live-query Collections over values whose hashes collide, checked on
+ * `query.toArray` after each applied source transaction. It owns
+ * `createCollection` and `createLiveQueryCollection`.
+ *
+ * ```ts
+ * createLiveQueryCollection({ query: (q) => q.from({ row }).select(...).distinct() }).toArray
+ *   // → one row for each selected value with positive support, colliding values kept apart
+ *   // → a value keeps its one row while duplicates come and go, and returns after its last row is removed and reinserted
+ * ```
+ *
  * Receiving witness for distinct-incrementalization-oracle's unique-selection
  * law. The same grammar/model checks public rows after each applied source
  * transaction. Both unordered and ordered live-query Collections must preserve
@@ -37,7 +48,7 @@ const values = distinctCollisionValues(hash)
 type Plan = { worlds: DistinctHistory; requiredStates: ReadonlyArray<string> }
 type ReceivingOptions = Omit<
   OraclePropertyOptions<DistinctRecipe, ReadonlyArray<string>, Plan>,
-  `id` | `histories`
+  `id` | `histories` | `owns`
 > & {
   histories: Omit<GeneratedHistories<DistinctRecipe>, `runs` | `fixedSeeds`>
 }

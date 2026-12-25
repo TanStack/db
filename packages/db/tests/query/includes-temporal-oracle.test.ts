@@ -1,3 +1,78 @@
+/**
+ * # Which child acquisitions control initial-query readiness and publication?
+ *
+ * This oracle owns which child acquisitions decide a live query's initial
+ * readiness and what it publishes meanwhile, checked on `live.isReady()`, the
+ * preload promise, the visible rows, request keys, release signals and errors
+ * at each named boundary. It owns `createLiveQueryCollection`, `queryOnce`,
+ * `createEffect`, `createCollection`, the basic index, the subset demand
+ * controller, the query builder's source subscriptions and the join compiler.
+ *
+ * ```ts
+ * await live.preload()  // → fulfills once every reachable child demand is served by a settled current load, with its sync writes applied
+ *                       // → does not wait for an undemanded child of an empty outer relation, or for demand no longer reachable
+ *                       // → an obsolete load's late settlement adds no child row and settles no readiness, in either order
+ * live.isReady()        // → for an on-demand source, true once its current demand settles, while its Collection is still loading
+ * live.toArray          // → while a child load is pending, each delivered child prefix under its parent, and isReady() false
+ * ```
+ *
+ * Parent routes can appear, disappear, and return. Their correlated child
+ * demand changes with them. A settled Promise does not identify current work.
+ * The model follows logical demand incarnations and applies these laws:
+ *
+ * 1. Successful current acquisitions must cover every reachable child demand
+ *    before initial-query readiness, with their establishing sync writes applied.
+ * 2. Demand that is no longer reachable cannot block initial-query readiness.
+ * 3. An obsolete acquisition cannot publish request-scoped rows, satisfy
+ *    current demand, or complete the current preload.
+ * 4. A subset-load promise fulfills only after its establishing sync writes apply.
+ * 5. Failure belongs to the demand that failed. Retired failure cannot poison
+ *    a later demand or keep unrelated graph work private.
+ * 6. Growth loads only uncovered keys. Churn replaces fragmented coverage only
+ *    after the complete current union applies; failure preserves prior coverage.
+ *    A static parent filter seeds child demand before parent delivery when
+ *    no enclosing window suppresses that demand.
+ * 7. Source Collection readiness gates initial-query readiness only for an
+ *    eager source. An on-demand source, including one
+ *    whose Collection readiness lags its settled subsets, gates it through
+ *    demand alone. An Effect with `skipInitial` ends suppression at the same
+ *    point.
+ *
+ * No one state machine mirrors the production controller. The declared models
+ * cover initial-query readiness (Model A), the current demand of scheduled
+ * acquisitions, release reentry, and source readiness (Model D). Each model
+ * records only the public facts needed for its law. Fixed scenarios for churn,
+ * cancellation, failed replay, and progressive delivery have literal
+ * expectations and no model; they live in includes-temporal.test.ts.
+ * "Demand incarnation" is a model label for one interval of active logical
+ * demand on a route. Reactivation starts another interval; the label does not
+ * imply one physical acquisition or one provider transport. The fast/late
+ * phase is a fixture clock around source startup, not an ordered query window.
+ * fast-check schedules current and obsolete completions in new orders, while
+ * fixed scheduler orders cover both directions.
+ *
+ * The production drivers use real Collections, compiled includes, applied
+ * receipts, release callbacks, replay barriers, and source writes. They observe
+ * live-query Collection readiness, preload settlement, visible rows, request
+ * keys, release signals, and errors at each named boundary. Observation fields
+ * named `ready` record `live.isReady()`; `preloadSettled` records whether the
+ * preload promise fulfilled or rejected. The live-query architecture remains
+ * the contract source.
+ *
+ * The fragmented-demand checks (requested key unions, abort signals, and
+ * retained rows after rejection) are fixed scenarios with literal expectations.
+ * They moved unchanged to includes-temporal.test.ts as supplemental coverage.
+ *
+ * Known omissions: these controlled adapters establish core demand and graph
+ * behavior, not that a real provider honors abort or supplies the same applied
+ * receipts. The scheduled history has two demand incarnations; it does not
+ * establish arbitrary route churn or transport completion order. This file
+ * does not judge framework render timing; the React Suspense test checks that
+ * Suspense and `isReady` release together over a lagging source, and other
+ * framework adapters rely on the same Collection readiness without their own
+ * witness.
+ */
+
 import { fc } from '@fast-check/vitest'
 import { afterAll, beforeAll, describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -60,66 +135,6 @@ import type {
   ProgressivePost,
   User,
 } from './includes-temporal-support.js'
-
-/**
- * # Which child acquisitions control initial-query readiness and publication?
- *
- * Parent routes can appear, disappear, and return. Their correlated child
- * demand changes with them. A settled Promise does not identify current work.
- * The model follows logical demand incarnations and applies these laws:
- *
- * 1. Successful current acquisitions must cover every reachable child demand
- *    before initial-query readiness, with their establishing sync writes applied.
- * 2. Demand that is no longer reachable cannot block initial-query readiness.
- * 3. An obsolete acquisition cannot publish request-scoped rows, satisfy
- *    current demand, or complete the current preload.
- * 4. A subset-load promise fulfills only after its establishing sync writes apply.
- * 5. Failure belongs to the demand that failed. Retired failure cannot poison
- *    a later demand or keep unrelated graph work private.
- * 6. Growth loads only uncovered keys. Churn replaces fragmented coverage only
- *    after the complete current union applies; failure preserves prior coverage.
- *    A static parent filter seeds child demand before parent delivery when
- *    no enclosing window suppresses that demand.
- * 7. Source Collection readiness gates initial-query readiness only for an
- *    eager source. An on-demand source, including one
- *    whose Collection readiness lags its settled subsets, gates it through
- *    demand alone. An Effect with `skipInitial` ends suppression at the same
- *    point.
- *
- * No one state machine mirrors the production controller. The declared models
- * cover initial-query readiness (Model A), the current demand of scheduled
- * acquisitions, release reentry, and source readiness (Model D). Each model
- * records only the public facts needed for its law. Fixed scenarios for churn,
- * cancellation, failed replay, and progressive delivery have literal
- * expectations and no model; they live in includes-temporal.test.ts.
- * "Demand incarnation" is a model label for one interval of active logical
- * demand on a route. Reactivation starts another interval; the label does not
- * imply one physical acquisition or one provider transport. The fast/late
- * phase is a fixture clock around source startup, not an ordered query window.
- * fast-check schedules current and obsolete completions in new orders, while
- * fixed scheduler orders cover both directions.
- *
- * The production drivers use real Collections, compiled includes, applied
- * receipts, release callbacks, replay barriers, and source writes. They observe
- * live-query Collection readiness, preload settlement, visible rows, request
- * keys, release signals, and errors at each named boundary. Observation fields
- * named `ready` record `live.isReady()`; `preloadSettled` records whether the
- * preload promise fulfilled or rejected. The live-query architecture remains
- * the contract source.
- *
- * The fragmented-demand checks (requested key unions, abort signals, and
- * retained rows after rejection) are fixed scenarios with literal expectations.
- * They moved unchanged to includes-temporal.test.ts as supplemental coverage.
- *
- * Known omissions: these controlled adapters establish core demand and graph
- * behavior, not that a real provider honors abort or supplies the same applied
- * receipts. The scheduled history has two demand incarnations; it does not
- * establish arbitrary route churn or transport completion order. This file
- * does not judge framework render timing; the React Suspense test checks that
- * Suspense and `isReady` release together over a lagging source, and other
- * framework adapters rely on the same Collection readiness without their own
- * witness.
- */
 
 function createColdComments(): {
   collection: Collection<Comment>

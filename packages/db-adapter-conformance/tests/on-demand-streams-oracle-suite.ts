@@ -1,4 +1,18 @@
 /**
+ * This oracle owns a receiving adapter's promise that each on-demand query
+ * owns its provider streams and settles only on applied rows, checked on the
+ * source Collection's health and on each query after every load, failure,
+ * retirement and cleanup. It owns the production entry that each receiving
+ * host passes as `owns`.
+ *
+ * ```ts
+ * createLiveQueryCollection(query).preload() // → fulfills only after its stream's rows have applied
+ *                                            // → rejects with the mapper's own error, when getSubscriptions throws; peers stay usable
+ * query.cleanup()                            // → source health stays unhealthy, while another ready query retains a failed stream
+ * collection.cleanup()                       // → no provider stream keeps running for the ended sync run
+ * subscription.requestSnapshot(options)      // → holds no SDK lease afterwards and never becomes success, when its signal aborts
+ * ```
+ *
  * Shared registration for on-demand stream ownership and applied settlement.
  * Every fixed regression and randomized construction uses the same model,
  * public production composition and comparison. Five fresh constructions per

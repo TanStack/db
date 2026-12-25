@@ -1,3 +1,41 @@
+/**
+ * # Captured references survive alias shadowing
+ *
+ * This oracle owns the rows of live queries whose nested queries reuse an
+ * ancestor's alias, checked on the public rows after initial publication and
+ * after each write. It owns `createLiveQueryCollection`, the query builder,
+ * `getQueryIR`, `getQueryIdentity`, `optimizeQuery`, `createCollection`,
+ * `BasicIndex` and `createFilterFunctionFromExpression`.
+ *
+ * ```ts
+ * new Query().from({ lock: locks }).select(({ lock: parent }) => ({
+ *   children: toArray(new Query().from({ lock: votes }).where(({ lock }) => eq(lock.lockId, parent.id))),
+ * }))
+ *   // → each parent's children are the votes whose lockId is its id: `parent` names the outer lock, `lock` the child vote
+ *   // → the same rows for any child alias, equality operand order, or QueryRef, union or join placement
+ *   // → an implicit joined child keeps the alias the user wrote as its key
+ *   // → rows that follow source roles after later writes, for eager and on-demand children
+ * ```
+ *
+ * Proposed revision of ARCHITECTURE.md §Identity and law 1: a structured
+ * query may reuse an ancestor's alias. A reference captured by an earlier
+ * callback still names its original source. A child source with that alias
+ * remains the child, regardless of equality operand order or query placement.
+ * The public row keeps the alias the user wrote; an implicit joined child has
+ * that alias as a key. Same-scope and union-branch duplicates remain illegal.
+ *
+ * This finite oracle covers eager and on-demand children, direct and recursive
+ * child plans, an implicit join, and writes after initial publication. Each
+ * ancestor/descendant source declaration starts from a fresh Query; a builder
+ * may be placed in sibling include, QueryRef, union-branch, or joined-QueryRef
+ * scopes without changing the rows. The
+ * QueryRef and union paths use an inner captured name predicate beside a
+ * required outer key correlation. Neither predicate implies the other. The
+ * union has a nonempty right branch. It does not claim arbitrary expression
+ * trees, callback equivalence under renaming, or every asynchronous acquisition
+ * schedule. The primary scope oracle owns broader alias and source-history
+ * generation.
+ */
 import { describe, expect } from 'vitest'
 import {
   Query,
@@ -34,29 +72,6 @@ import type {
   Lock,
   Vote,
 } from './includes-alias-shadowing-support.js'
-
-/**
- * # Captured references survive alias shadowing
- *
- * Proposed revision of ARCHITECTURE.md §Identity and law 1: a structured
- * query may reuse an ancestor's alias. A reference captured by an earlier
- * callback still names its original source. A child source with that alias
- * remains the child, regardless of equality operand order or query placement.
- * The public row keeps the alias the user wrote; an implicit joined child has
- * that alias as a key. Same-scope and union-branch duplicates remain illegal.
- *
- * This finite oracle covers eager and on-demand children, direct and recursive
- * child plans, an implicit join, and writes after initial publication. Each
- * ancestor/descendant source declaration starts from a fresh Query; a builder
- * may be placed in sibling include, QueryRef, union-branch, or joined-QueryRef
- * scopes without changing the rows. The
- * QueryRef and union paths use an inner captured name predicate beside a
- * required outer key correlation. Neither predicate implies the other. The
- * union has a nonempty right branch. It does not claim arbitrary expression
- * trees, callback equivalence under renaming, or every asynchronous acquisition
- * schedule. The primary scope oracle owns broader alias and source-history
- * generation.
- */
 
 type Form = `direct` | `queryRef` | `union` | `joinedImplicit`
 type OperandOrder = `childFirst` | `parentFirst`

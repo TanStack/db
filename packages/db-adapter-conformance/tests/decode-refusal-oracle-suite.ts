@@ -1,4 +1,20 @@
-/** Campaigns share the decoder admission judgment across receiving hosts. */
+/**
+ * This oracle owns a receiving adapter's promise that its authored decoder
+ * admits one coherent batch or refuses it whole, checked on the source
+ * Collection and its live query after each initial and live delivery. It
+ * owns the production entry that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * createCollection(options)                  // → each decoded row keeps its id and its Date and boolean values
+ *                                            // → no row of a delivery published, when the decoder refuses any row of it
+ * collection.preload()                       // → rejects with a loading error, when the eager initial delivery is refused
+ * createLiveQueryCollection(query).preload() // → rejects while the on-demand source stays ready, when its cold initial input is refused
+ * collection.health.error                    // → a sync error with the ready rows kept, when a live delivery is refused
+ * ```
+ *
+ * Campaigns share the decoder admission judgment across receiving hosts.
+ * The law and its limits are stated in `decode-refusal-oracle.ts`.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { observeDecodeRefusal } from './decode-refusal-driver'
 import {

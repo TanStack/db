@@ -1,33 +1,16 @@
-import { describe, expect, vi } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import { hash, registerOpaqueHash } from '../src/hashing/hash.js'
-import {
-  differs,
-  oracleProperty,
-  pass,
-} from '../../db/tests/oracle-property.js'
-// The values module imports `hash.js` before the colliding copy is built: the
-// support module resets the module registry under a replayed random tape, so
-// a later first import of `hash.js` would get colliding markers too.
-import { MODULES, realize } from './hash-identity-values.js'
-import { colliding } from './hash-collision-support.js'
-import {
-  canon,
-  identity,
-  nodes,
-  num,
-  pairArb,
-} from './hash-identity-grammar-oracle.js'
-import type { Pair, Spec } from './hash-identity-grammar-oracle.js'
-import type { Module } from './hash-identity-values.js'
-import type {
-  ConstructedHistory,
-  Observation,
-  Verdict,
-} from '../../db/tests/oracle-property.js'
-
 /**
  * # Which values share D2 value identity?
+ *
+ * This oracle owns D2 value identity for acyclic values, checked on what
+ * `equalHashValues` and `hash` return or throw. It owns `hash`,
+ * `equalHashValues`, and `registerOpaqueHash` in `src/hashing/hash.ts`.
+ *
+ * ```ts
+ * equalHashValues(a, b) // → true exactly when a and b have the same D2 value identity, either way round
+ * hash(a)               // → the same digest as hash(b), when a and b have the same identity
+ * hash(a)               // → a different digest from hash(b), when the identities differ (native module)
+ * hash(value)           // → throws a RangeError that names the cap, one step past the depth or work cap
+ * ```
  *
  * `hash` fingerprints a value, and `equalHashValues` compares two values
  * without a digest (`topKBatch` uses it to cancel a retraction against its
@@ -144,6 +127,33 @@ import type {
  *   through other carriers, and pairs that differ only in a back-edge target,
  *   would need a bisimulation model.
  */
+import { describe, expect, vi } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import { hash, registerOpaqueHash } from '../src/hashing/hash.js'
+import {
+  differs,
+  oracleProperty,
+  pass,
+} from '../../db/tests/oracle-property.js'
+// The values module imports `hash.js` before the colliding copy is built: the
+// support module resets the module registry under a replayed random tape, so
+// a later first import of `hash.js` would get colliding markers too.
+import { MODULES, realize } from './hash-identity-values.js'
+import { colliding } from './hash-collision-support.js'
+import {
+  canon,
+  identity,
+  nodes,
+  num,
+  pairArb,
+} from './hash-identity-grammar-oracle.js'
+import type { Pair, Spec } from './hash-identity-grammar-oracle.js'
+import type { Module } from './hash-identity-values.js'
+import type {
+  ConstructedHistory,
+  Observation,
+  Verdict,
+} from '../../db/tests/oracle-property.js'
 
 // ---------------------------------------------------------------------------
 // Value specs, the identity model (`identity`, `canon`), and the grammar

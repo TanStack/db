@@ -1,3 +1,39 @@
+/**
+ * # When are two loadSubset demands the same, and when do they share work?
+ *
+ * This oracle owns runtime sharing and retry for loadSubset demands, checked
+ * on how many times the wrapped loader starts and on the promises that
+ * `DeduplicatedLoadSubset.loadSubset(options)` returns. It owns
+ * `src/query/subset-dedupe.ts`.
+ *
+ * ```ts
+ * dedupe.loadSubset(options)  // → starts the loader once for a completed demand; a repeat starts nothing
+ *                             // → a new start when any one axis differs: a predicate value, order, offset, limit or cursor
+ *                             // → the same promise as an identical in-flight demand, and only then
+ *                             // → the same rejection for every waiter, then a fresh start on the next attempt
+ * ```
+ *
+ * Exact demand identity includes predicate values, order terms and comparison
+ * options, offset, limit, and cursor boundary. Equal demands share one physical
+ * acquisition; distinct demands do not. Rejection reaches every waiter, then
+ * leaves the demand retryable. `refetch` starts fresh work for the same request
+ * data. Requests with separate abort signals cannot share in-flight work.
+ *
+ * The model is the demand-identity rule: a completed demand starts once, and
+ * only identical in-flight demands share a promise. The checks run the
+ * deduplicating loader over generated demand traces and compare each start
+ * count and promise identity with that rule. The identity model uses an
+ * independent SQL expression evaluator for nullish comparisons, and it does not
+ * use the production fingerprint as the expected value.
+ *
+ * Authority: the exact-request contract in
+ * `packages/db/src/query/live/ARCHITECTURE.md` (Demand grouping and ownership).
+ * The plain-record fingerprint models equality of request data, not source
+ * coverage or row ownership. This file owns runtime sharing and retry for equal
+ * and distinct demands. `ir-stable-identity-oracle.test.ts` owns demand-key
+ * construction. The applied-settlement and cancellation law, which needs real
+ * transactions and sync receipts, is in `load-subset.test.ts`.
+ */
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createDeferred } from '../../src/deferred.js'
@@ -23,31 +59,6 @@ import type {
   LoadSubsetOptions,
   LoadSubsetRequestResult,
 } from '../../src/types.js'
-
-/**
- * # When are two loadSubset demands the same, and when do they share work?
- *
- * Exact demand identity includes predicate values, order terms and comparison
- * options, offset, limit, and cursor boundary. Equal demands share one physical
- * acquisition; distinct demands do not. Rejection reaches every waiter, then
- * leaves the demand retryable. `refetch` starts fresh work for the same request
- * data. Requests with separate abort signals cannot share in-flight work.
- *
- * The model is the demand-identity rule: a completed demand starts once, and
- * only identical in-flight demands share a promise. The checks run the
- * deduplicating loader over generated demand traces and compare each start
- * count and promise identity with that rule. The identity model uses an
- * independent SQL expression evaluator for nullish comparisons, and it does not
- * use the production fingerprint as the expected value.
- *
- * Authority: the exact-request contract in
- * `packages/db/src/query/live/ARCHITECTURE.md` (Demand grouping and ownership).
- * The plain-record fingerprint models equality of request data, not source
- * coverage or row ownership. This file owns runtime sharing and retry for equal
- * and distinct demands. `ir-stable-identity-oracle.test.ts` owns demand-key
- * construction. The applied-settlement and cancellation law, which needs real
- * transactions and sync receipts, is in `load-subset.test.ts`.
- */
 
 type ConcurrentExactScenario = {
   trace: ReadonlyArray<ExactDemand>

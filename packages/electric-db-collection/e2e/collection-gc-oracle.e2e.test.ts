@@ -1,4 +1,36 @@
 // @vitest-environment node
+/**
+ * This file receives the shared GC retention law on a real Electric path: a
+ * Collection from `electricCollectionOptions` whose `onInsert` awaits a real
+ * PostgreSQL confirmation, checked against the shared model at each GC cut and
+ * at each writer's settlement. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.insert(row)  // → status stays short of 'cleaned-up' past the unheld GC deadline, while onInsert awaits utils.awaitTxId(txid) for an uncommitted PostgreSQL transaction
+ * tx.when('settled')      // → fulfills only after that transaction's COMMIT is acknowledged, and the row shows without pending writes
+ *                         // → a sibling writer's transaction stays persisting and keeps the Collection after the first one settles
+ * the host's requestIdleCallback runs with time, gcTime after the last settlement // → status 'cleaned-up' at that first usable idle opportunity
+ * the host's requestIdleCallback runs with no time left                          // → the Collection keeps its rows and its idle request
+ * ```
+ *
+ * The shared GC model owns retention and retirement. This receiving driver
+ * supplies a real PostgreSQL transaction and the installed Electric SDK. An
+ * assigned but uncommitted txid cannot be acknowledged by the Electric stream.
+ * The mutation handler awaits that txid while elapsed time crosses the deadline
+ * that would retire an unheld Collection. Committing PostgreSQL releases real
+ * confirmation; caller settlement must preserve the source row and renew GC.
+ *
+ * Only host idle delivery is controlled. Real elapsed timers and provider I/O
+ * run normally. Chromium's separate driver owns native idle provenance. These
+ * twelve histories cross small/ordinary gcTime and absent/last subscribers with
+ * one writer or two independently committed writers in both orders. A completed
+ * writer must not end its sibling's retention hold. Settlement order names the
+ * local optimistic transactions, independently of PostgreSQL txid assignment.
+ * The source keys follow SQL
+ * COMMIT actions, never Collection reads. Arbitrary provider recovery, native
+ * browser/provider composition and persisted wrappers remain outside this path.
+ */
 import { createCollection } from '@tanstack/db'
 import { afterAll, inject, vi } from 'vitest'
 import { createDeferred } from '../../db/src/deferred'
@@ -18,24 +50,6 @@ import type {
   GcObservation,
 } from '../../db/tests/collection-gc-retention-oracle'
 
-/**
- * The shared GC model owns retention and retirement. This receiving driver
- * supplies a real PostgreSQL transaction and the installed Electric SDK. An
- * assigned but uncommitted txid cannot be acknowledged by the Electric stream.
- * The mutation handler awaits that txid while elapsed time crosses the deadline
- * that would retire an unheld Collection. Committing PostgreSQL releases real
- * confirmation; caller settlement must preserve the source row and renew GC.
- *
- * Only host idle delivery is controlled. Real elapsed timers and provider I/O
- * run normally. Chromium's separate driver owns native idle provenance. These
- * twelve histories cross small/ordinary gcTime and absent/last subscribers with
- * one writer or two independently committed writers in both orders. A completed
- * writer must not end its sibling's retention hold. Settlement order names the
- * local optimistic transactions, independently of PostgreSQL txid assignment.
- * The source keys follow SQL
- * COMMIT actions, never Collection reads. Arbitrary provider recovery, native
- * browser/provider composition and persisted wrappers remain outside this path.
- */
 const idleHost = vi.hoisted(() => {
   const callbacks = new Map<number, IdleRequestCallback>()
   let nextId = 0

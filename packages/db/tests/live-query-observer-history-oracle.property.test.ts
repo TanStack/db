@@ -1,3 +1,30 @@
+/**
+ * This oracle owns how a live-query observer delivers publications to its
+ * listeners and owns its subscription channels, checked on each listener's
+ * calls, raw batches and rows, the observer's snapshots, and its channel count
+ * after every command. It owns `src/live-query-observer.ts`.
+ *
+ * ```ts
+ * observer.subscribe(listener)  // → each publication reaches the listeners eligible when it starts, in subscription order; a nested one follows it
+ *                               // → owns no channel when attachment throws; the next call attaches it and any peer that returned
+ * stop()                        // → retires the channel even when a notification throws; a later subscribe gets one channel
+ * observer.getServerSnapshot()  // → the hydration seed's status, even after a provider error before attachment
+ * fail(error)                   // → after subscribe returned, the listener and the error snapshot see it before fail returns
+ * ```
+ *
+ * The file holds four laws, each stated in the block beside its grammar:
+ * hydration error timing (the SSR first-view and ordinary runtime-error
+ * contracts), release failure and partial attachment (the observer's
+ * subscribe and dispose handle ownership contract), and publication
+ * eligibility, whose independent model is an eligibility ledger with the
+ * contract and ownership table below. The driver calls the real
+ * `createLiveQueryObserver` over a controlled Collection, in granular and
+ * wholesale modes.
+ *
+ * Limits: one row per publication and at most one nested publication per
+ * command; controlled empty sources and controlled collaborator failures;
+ * hydration, multi-row layout, and framework scheduling have their own owners.
+ */
 import { fc } from '@fast-check/vitest'
 import { describe, expect, vi } from 'vitest'
 import { DbClient } from '../src/client.js'

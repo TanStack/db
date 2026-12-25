@@ -1,13 +1,22 @@
 /**
  * # Live queries recover after a Query Collection's failed first load
  *
- * Law (RULES R9; TLA+ NewQ, decision F1 (b); the core law and its model are
- * in packages/db/tests/source-health-oracle.test.ts): a live query whose
- * first load failed because a source Collection failed its first load
- * reloads itself once that source's reload commits. So every live query over
- * a Query Collection recovers when the app retries, whichever consumer it
- * retries through: the Collection's own `reload()` or one live query's
- * `reload()`. A live query over such a live query recovers with it.
+ * This oracle owns recovery after an eager Query Collection's first load
+ * fails, checked on Collection status and each live query's rows and status
+ * after preload and retry. It owns `src/query.ts#queryCollectionOptions`.
+ *
+ * ```ts
+ * first.preload() // → every live query shows 'error' and no rows when the first fetch fails
+ * items.reload()  // → every live query shows 'ready' and item 1 when the retry succeeds
+ * first.reload()  // → every reader recovers, including a query over the filtered peer
+ * ```
+ *
+ * Why does retrying one live query also recover its peers? They share the
+ * source Collection. For every live query that failed its first load because
+ * the source failed its own, the query reloads itself when the source's
+ * reload commits. The same rule applies to a query over a peer (RULES R9,
+ * TLA+ NewQ, decision F1 (b), ARCHITECTURE law 16). The core model lives in
+ * packages/db/tests/source-health-oracle.test.ts.
  *
  * This is the receiving path of #2482: Query Collection's eager sync run
  * fails its first load when its `queryFn` throws with `retry: false`, and

@@ -1,4 +1,17 @@
 /**
+ * This oracle owns two promises against a real local Convex backend: a
+ * paginated Collection mirrors the backend's complete task list, and a durable
+ * offline mutation applies once across a process crash. It owns
+ * `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+ * `src/pagination.ts#subscribePages` and `src/offline.ts`.
+ *
+ * ```ts
+ * createCollection(convexPaginatedCollectionOptions({ query, pageSize: 4 })).preload() // → the rows of tasks:all
+ * client.mutation(write, task)                                                         // → the Collection again equals tasks:all, after an insert, move, deletion or server split
+ * executor.createOfflineAction({ mutationFnName: `save` })(draft)                      // → after a SIGKILL and replay, the server applied it once with one receipt
+ *                                                                                      // → the replayed Collection holds the draft row, or lacks it after a delete
+ * ```
+ *
  * Receiving oracle for the Convex provider boundary. Automatic pagination must
  * match an independent unpaginated server query after each committed mutation.
  * The first driver uses real server-assigned cursors, both SDK clients, and
@@ -212,6 +225,10 @@ async function loadPagesThroughWrites({
 
 oracleProperty({
   id: `convex.backend-pages`,
+  owns: [
+    `src/paginated-options.ts#convexPaginatedCollectionOptions`,
+    `src/pagination.ts#subscribePages`,
+  ],
   law: {
     statement: `A paginated Convex Collection mirrors the backend's complete task list after preload and after each insert, move, deletion and server split.`,
     authority: `The real-backend contract stated at the top of this file; docs/collections/convex-collection.md; docs/contributing/oracle-coverage.md.`,
@@ -536,6 +553,7 @@ for (const operation of [`insert`, `update`, `delete`] as const) {
   }
   oracleProperty({
     id: backendProperties[operation],
+    owns: [`src/offline.ts`],
     law: {
       statement: `Durable ${operation} restores once across known and uncertain acknowledgement histories.`,
       authority: `Existing Convex native-value and durable replay contract above; docs/contributing/oracle-coverage.md.`,

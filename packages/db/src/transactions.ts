@@ -93,6 +93,7 @@ export class TransactionScope {
     try {
       transactionScopedScheduler.flush(transaction.id)
     } finally {
+      transactionScopedScheduler.clear(transaction.id)
       if (!contextAlreadyCleared) this.clearTransactionContext(transaction)
     }
   }
@@ -339,8 +340,161 @@ export function getActiveTransaction(): Transaction | undefined {
 }
 
 // TransactionWithMutations is an Omit-based structural view of Transaction,
-// so the settlement cannot be a private class field.
+// so the settlement and mutation key index cannot be private class fields.
 const transactionSettlements = new WeakMap<object, unknown>()
+const transactionMutationIndices = new WeakMap<object, Map<string, number>>()
+const transactionCaptureCallbacks = new WeakMap<object, () => void>()
+const transactionExternalEdits = new WeakSet<object>()
+
+/**
+ * @internal Consumes whether `transaction.applyMutations()` mutated
+ * `transaction.mutations` directly outside `CollectionMutationsManager`.
+ */
+export function consumeExternalTransactionEdits(transaction: object): boolean {
+  if (!transactionExternalEdits.has(transaction)) return false
+  transactionExternalEdits.delete(transaction)
+  return true
+}
+
+function getMutationIndices(transaction: object): Map<string, number> {
+  let indices = transactionMutationIndices.get(transaction)
+  if (!indices) {
+    indices = new Map()
+    transactionMutationIndices.set(transaction, indices)
+  }
+  return indices
+}
+
+function rebuildMutationIndicesFor(
+  transaction: Transaction<any>,
+): Map<string, number> {
+  const indices = getMutationIndices(transaction)
+  indices.clear()
+  for (let index = 0; index < transaction.mutations.length; index++) {
+    indices.set(transaction.mutations[index]!.globalKey, index)
+  }
+  return indices
+}
+
+/**
+ * @internal Merge `mutations` into `transaction.mutations` in O(|mutations|)
+ * via a WeakMap-backed globalKey-to-index map. Returns the merged entries when
+ * every touched key stays active without downgrading its optimistic flag, or
+ * `null` when the caller must perform a full optimistic recomputation.
+ */
+export function applyTransactionMutationsAndCollect<T extends object>(
+  transaction: Transaction<T>,
+  mutations: Array<PendingMutation<any>>,
+  rebuildIndices: boolean = false,
+): Array<PendingMutation<T>> | null {
+  transactionCaptureCallbacks.get(transaction)?.()
+  let indices = getMutationIndices(transaction)
+  if (rebuildIndices || indices.size !== transaction.mutations.length) {
+    indices = rebuildMutationIndicesFor(transaction)
+  }
+
+  // Stage every merge before mutating `transaction.mutations` or `indices` so
+  // a thrown invalid combination (e.g. delete + update) leaves state atomic,
+  // cancel+revive appends in sequential handler order, and bulk cancellations
+  // compact once in O(N) instead of splicing per key.
+  const stagedByKey = new Map<
+    string,
+    { mutation: PendingMutation<T> | null; replaceExisting: boolean }
+  >()
+  let requiresFullRecompute = false
+
+  for (const newMutation of mutations) {
+    const globalKey = newMutation.globalKey
+    const staged = stagedByKey.get(globalKey)
+    let existingMutation: PendingMutation<T> | undefined
+    let replaceExisting: boolean
+    if (staged !== undefined) {
+      existingMutation = staged.mutation ?? undefined
+      replaceExisting = staged.replaceExisting
+    } else {
+      let existingIndex = indices.get(globalKey)
+      if (
+        existingIndex !== undefined &&
+        transaction.mutations[existingIndex]?.globalKey !== globalKey
+      ) {
+        // Public `tx.mutations` was reordered externally; resync once.
+        indices = rebuildMutationIndicesFor(transaction)
+        existingIndex = indices.get(globalKey)
+      }
+      existingMutation =
+        existingIndex !== undefined
+          ? transaction.mutations[existingIndex]
+          : undefined
+      replaceExisting = existingIndex !== undefined
+    }
+
+    const mergeResult = existingMutation
+      ? mergePendingMutations(existingMutation, newMutation)
+      : newMutation
+
+    if (mergeResult === null) {
+      requiresFullRecompute = true
+      stagedByKey.delete(globalKey)
+      stagedByKey.set(globalKey, { mutation: null, replaceExisting: false })
+    } else {
+      if (existingMutation?.optimistic && !mergeResult.optimistic) {
+        requiresFullRecompute = true
+      }
+      if (staged !== undefined && staged.mutation === null) {
+        // Key was canceled earlier in this batch and is now revived: append
+        // after intermediate keys to preserve sequential handler order.
+        stagedByKey.delete(globalKey)
+        stagedByKey.set(globalKey, {
+          mutation: mergeResult,
+          replaceExisting: false,
+        })
+      } else {
+        stagedByKey.set(globalKey, {
+          mutation: mergeResult,
+          replaceExisting,
+        })
+      }
+    }
+  }
+
+  const mergedResults: Array<PendingMutation<T>> = []
+  let canceledIndices: Set<number> | undefined
+
+  for (const [globalKey, entry] of stagedByKey) {
+    const existingIndex = indices.get(globalKey)
+    if (entry.mutation === null) {
+      if (existingIndex !== undefined) {
+        ;(canceledIndices ??= new Set()).add(existingIndex)
+        indices.delete(globalKey)
+      }
+    } else if (entry.replaceExisting && existingIndex !== undefined) {
+      transaction.mutations[existingIndex] = entry.mutation
+      mergedResults.push(entry.mutation)
+    } else {
+      if (existingIndex !== undefined) {
+        ;(canceledIndices ??= new Set()).add(existingIndex)
+      }
+      indices.set(globalKey, transaction.mutations.length)
+      transaction.mutations.push(entry.mutation)
+      mergedResults.push(entry.mutation)
+    }
+  }
+
+  if (canceledIndices) {
+    // Compact surviving entries in one linear O(N) pass and refresh indices.
+    let write = 0
+    for (let read = 0; read < transaction.mutations.length; read++) {
+      if (canceledIndices.has(read)) continue
+      const mutation = transaction.mutations[read]!
+      transaction.mutations[write] = mutation
+      indices.set(mutation.globalKey, write)
+      write++
+    }
+    transaction.mutations.length = write
+  }
+
+  return requiresFullRecompute ? null : mergedResults
+}
 
 function settlementFor<T extends object>(
   transaction: Transaction<T>,
@@ -359,7 +513,6 @@ class Transaction<T extends object = Record<string, unknown>> {
    */
   public readonly collections: Set<Collection<any, any, any, any, any>> =
     new Set()
-  private captureMutations?: () => void
   public autoCommit: boolean
   public createdAt: Date
   public sequenceNumber: number
@@ -488,11 +641,11 @@ class Transaction<T extends object = Record<string, unknown>> {
     }
 
     let previousMutations: Array<PendingMutation<T>> | undefined
-    const captureOuter = this.captureMutations
-    this.captureMutations = () => {
+    const captureOuter = transactionCaptureCallbacks.get(this)
+    transactionCaptureCallbacks.set(this, () => {
       captureOuter?.()
       previousMutations ??= [...this.mutations]
-    }
+    })
     let contextAlreadyCleared = false
     try {
       callback()
@@ -504,8 +657,13 @@ class Transaction<T extends object = Record<string, unknown>> {
       const touched = new Set(
         [...before, ...this.mutations].map((mutation) => mutation.collection),
       )
-      if (previousMutations)
-        this.mutations.splice(0, this.mutations.length, ...previousMutations)
+      if (previousMutations) {
+        this.mutations.length = 0
+        for (const mutation of previousMutations) {
+          this.mutations.push(mutation)
+        }
+        rebuildMutationIndicesFor(this)
+      }
       // Restoration publishes outside the failed callback's transaction
       // context. A subscriber's new write must not join this transaction.
       registeredScopes.add(getTransactionScope(this))
@@ -529,7 +687,8 @@ class Transaction<T extends object = Record<string, unknown>> {
         )
       throw error
     } finally {
-      this.captureMutations = captureOuter
+      if (captureOuter) transactionCaptureCallbacks.set(this, captureOuter)
+      else transactionCaptureCallbacks.delete(this)
       registeredScopes.add(getTransactionScope(this))
       for (const scope of registeredScopes) {
         scope.unregisterTransaction(this, contextAlreadyCleared)
@@ -565,36 +724,13 @@ class Transaction<T extends object = Record<string, unknown>> {
    * @param mutations - Array of new mutations to apply
    */
   applyMutations(mutations: Array<PendingMutation<any>>): void {
-    this.captureMutations?.()
-    // Merge via a globalKey-keyed map rather than a findIndex scan per
-    // mutation, which is O(n²) for bulk operations (e.g. inserting many rows
-    // in one call). Map preserves insertion order, matching the previous
-    // replace-in-place / remove / append semantics.
-    const merged = new Map<string, PendingMutation<any>>()
-    for (const mutation of this.mutations) {
-      merged.set(mutation.globalKey, mutation)
+    applyTransactionMutationsAndCollect(this, mutations, true)
+    transactionExternalEdits.add(this)
+    for (const collection of this.collections) {
+      collection._state.invalidateOptimisticOverlay()
     }
-
-    for (const newMutation of mutations) {
-      const globalKey = newMutation.globalKey
-      const existingMutation = merged.get(globalKey)
-
-      const mergeResult = existingMutation
-        ? mergePendingMutations(existingMutation, newMutation)
-        : newMutation
-      if (mergeResult === null) {
-        // Remove the mutation (e.g., delete after insert cancels both).
-        merged.delete(globalKey)
-      } else {
-        // Insert the new mutation or replace it with the merged result.
-        merged.set(globalKey, mergeResult)
-      }
-    }
-
-    // Rebuild in place to preserve the array's identity for external holders
-    this.mutations.length = 0
-    for (const mutation of merged.values()) {
-      this.mutations.push(mutation)
+    for (const mutation of mutations) {
+      mutation.collection._state.invalidateOptimisticOverlay()
     }
   }
 
@@ -687,6 +823,9 @@ class Transaction<T extends object = Record<string, unknown>> {
     for (const mutation of this.mutations) collections.add(mutation.collection)
     const settled = this.state === `completed` || this.state === `failed`
     if (settled) this.collections.clear()
+    for (const collection of collections) {
+      collection._state.invalidateOptimisticOverlay()
+    }
     const errors: Array<unknown> = []
     for (const collection of collections) {
       try {

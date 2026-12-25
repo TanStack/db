@@ -1,27 +1,17 @@
-import { fc } from '@fast-check/vitest'
-import { describe, expect } from 'vitest'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-  rejectAt,
-} from '../oracle-assertion-adapter.js'
-import {
-  createLiveQueryCollection,
-  eq,
-  materialize,
-} from '../../src/query/index.js'
-import { BasicIndex } from '../../src/indexes/basic-index.js'
-import { runTrace } from '../trace-runner.js'
-import { oracleProperty } from '../oracle-config.js'
-import { registerIncludesProperty } from './includes-registration-oracle.js'
-import { createControlledCollection } from './includes-oracle-helpers.js'
-import { cleanupQuery } from './includes-query-shape-support.js'
-import type { TraceDriver, TraceProjection } from '../trace-runner.js'
-
 /**
  * # Which distinctions determine the shape of an included result?
+ *
+ * This oracle owns three distinctions that decide the shape of an included or
+ * joined result, checked on the live-query Collection's rows after preload and
+ * after every source write. It owns `createCollection`,
+ * `createLiveQueryCollection` and the basic index.
+ *
+ * ```ts
+ * q.from({ parent }).innerJoin({ child }, on).select(({ parent }) => ({ id: parent.id })) // → the parent row stays while any child contributes, and leaves with the last one
+ * materialize(joined.where(({ order }) => eq(order.partId, part.id)))                     // → the rows correlated through the joined alias, not through the source
+ * materialize(q.from({ author }).where(({ author }) => eq(author.id, post.authorId)).findOne()) // → undefined when post.authorId is null or unmatched
+ * write({ type: 'update', value: { id: 1, authorId: 7 } })                                // → the author shows again once the key returns from null, through a fresh route
+ * ```
  *
  * Incremental query state can look correct while losing a semantic distinction
  * that a later change exposes. This suite isolates three such distinctions:
@@ -51,6 +41,28 @@ import type { TraceDriver, TraceProjection } from '../trace-runner.js'
  * Collection is compared after preload and after every source write by
  * runTrace, which preserves the first divergent checkpoint.
  */
+
+import { fc } from '@fast-check/vitest'
+import { describe, expect } from 'vitest'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+  rejectAt,
+} from '../oracle-assertion-adapter.js'
+import {
+  createLiveQueryCollection,
+  eq,
+  materialize,
+} from '../../src/query/index.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { runTrace } from '../trace-runner.js'
+import { oracleProperty } from '../oracle-config.js'
+import { registerIncludesProperty } from './includes-registration-oracle.js'
+import { createControlledCollection } from './includes-oracle-helpers.js'
+import { cleanupQuery } from './includes-query-shape-support.js'
+import type { TraceDriver, TraceProjection } from '../trace-runner.js'
 
 function rowsById<T extends { id: number }>(rows: Array<T>): Map<number, T> {
   return new Map(rows.map((row) => [row.id, row]))

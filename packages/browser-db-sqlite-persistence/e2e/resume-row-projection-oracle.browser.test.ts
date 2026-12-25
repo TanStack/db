@@ -1,5 +1,15 @@
 // @vitest-environment node
 /**
+ * This receiver owns SQLite's resume row projection over real worker OPFS,
+ * checked on the resume snapshots the page returns for every selector. It owns
+ * `../db-sqlite-persistence-core/src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * adapter.loadResumeSnapshot(collectionId, { includeRows: true, rowKeys: [1, `1`] }) // → exactly the stored rows with those authored keys, with their metadata
+ * adapter.loadResumeSnapshot(collectionId, { includeRows: true })                    // → every stored row
+ * adapter.loadResumeSnapshot(collectionId, { includeRows: false })                   // → no rows, the same collection-wide resume facts
+ * ```
+ *
  * A projected resume read returns the requested storage rows, with their
  * metadata, and keeps every collection-wide certification fact unchanged.
  * Worker SQL receives the Node owner's independent judgment. This receiver

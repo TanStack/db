@@ -1,4 +1,16 @@
 /**
+ * This oracle owns the cross-tab publications of IndexedDB Collections over
+ * generated histories of writes, deletes, clears, imports, deliveries, and
+ * restarts: each Collection's publications refine one coherent history of
+ * whole effects, checked on its rows, change events, and statuses. It owns
+ * `createCollection`, `createIndexedDB`, and `indexedDBCollectionOptions`.
+ *
+ * ```ts
+ * tabA.insert(row); tabA.update(key, draft); tabA.delete(key) // → tab B publishes each effect whole, in a coherent order, once its notification arrives
+ * tabA.utils.clearObjectStore(); tabA.utils.importData(rows)   // → tab B publishes the replacement whole, never a partial row
+ * tabB.cleanup(); tabB.preload()                               // → tab B restores the durable rows
+ * ```
+ *
  * Generated refinement of the cross-tab model (cross-tab-oracle.ts).
  *
  * Histories author from each Collection's expected public snapshot, delay peer

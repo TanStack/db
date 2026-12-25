@@ -8,6 +8,7 @@ import type { ValueIdentity } from '../equality-value-identity.js'
 import type { CollectionSubscription } from '../../collection/subscription.js'
 import type {
   LazyCollectionCallbacks,
+  LazyDemandDelta,
   LazyDemandPlan,
 } from '../compiler/joins.js'
 import type { BasicExpression } from '../ir.js'
@@ -23,7 +24,8 @@ type DemandSegment = {
 
 type DemandState = {
   keys: Map<string, unknown>
-  rawKeys: ReadonlySet<unknown>
+  immutableKeys?: ReadonlySet<unknown>
+  mutableKeys?: ReadonlySet<unknown>
   segments: Array<DemandSegment>
 }
 
@@ -35,8 +37,12 @@ export type DemandUpdate = {
 
 /**
  * Keeps lazy subset requests aligned with the current relation of demanded
- * keys. Growth loads only new keys. Churn replaces fragmented coverage after
- * the replacement applies, so prior coverage remains live in the meantime.
+ * keys. For on-demand sources, growth loads only new keys and churn replaces
+ * fragmented coverage after the replacement applies, keeping prior coverage
+ * live in the meantime. While the query is in error, a segment holding a removed
+ * key releases at once (ARCHITECTURE, "Demand grouping and ownership"). For eager
+ * non-deferred sources (all rows local), newly added keys are snapshotted
+ * directly without retaining segment churn.
  */
 export class SubsetDemandController {
   private readonly states = new Map<string, DemandState>()
@@ -79,18 +85,71 @@ export class SubsetDemandController {
   }
 
   /**
-   * Aligns lazy demand with `keys`. Callers must pass a fresh `ReadonlySet`
-   * whenever membership changes; reusing an identical reference short-circuits
-   * canonicalization while no segment is failed.
+   * Aligns lazy demand with `keys`. When `delta` is supplied by an internal
+   * caller, unchanged batches short-circuit in O(1) and eager collections
+   * request only newly added keys without rebuilding the full demanded key set.
    */
   setDemand(
     subscription: CollectionSubscription,
     plan: LazyDemandPlan,
     keys: ReadonlySet<unknown>,
+    delta?: LazyDemandDelta,
+    releaseRemoved = false,
   ): DemandUpdate {
     const previous = this.states.get(plan.id)
+    const unchangedByRef =
+      delta !== undefined
+        ? previous?.mutableKeys === keys &&
+          delta.added.length === 0 &&
+          delta.removed.length === 0
+        : previous?.immutableKeys === keys
+    if (
+      previous &&
+      unchangedByRef &&
+      !previous.segments.some((segment) => segment.state === `failed`)
+    ) {
+      return { changed: false, empty: keys.size === 0, ready: true }
+    }
+
+    // Eager collections already hold all rows locally and never replay or
+    // unload server-side subset demands; load only newly added keys.
+    const isEager =
+      subscription.isEagerSync &&
+      !subscription.isDeferringAcquisition() &&
+      (!previous || previous.segments.length === 0)
+    const requestEager = (values: ReadonlyArray<unknown>) => {
+      if (values.length === 0) return
+      const where = inArray(new PropRef(plan.path), [...values])
+      subscription.requestSnapshot({
+        where,
+        trackLoadSubsetPromise: false,
+        onUnoptimized: () => this.warnUnoptimized(plan),
+      })
+      subscription.releaseSnapshot(where)
+    }
+    if (isEager && delta && (!previous || previous.mutableKeys === keys)) {
+      if (keys.size === 0) {
+        this.states.delete(plan.id)
+        return { changed: previous !== undefined, empty: true, ready: true }
+      }
+      const toRequest =
+        !previous && delta.added.length !== keys.size ? [...keys] : delta.added
+      if (previous) {
+        previous.mutableKeys = keys
+        previous.immutableKeys = undefined
+      } else {
+        this.states.set(plan.id, {
+          keys: new Map(),
+          mutableKeys: keys,
+          segments: [],
+        })
+      }
+      requestEager(toRequest)
+      return { changed: true, empty: false, ready: true }
+    }
+
     const nextKeys =
-      previous?.rawKeys === keys
+      delta === undefined && previous?.immutableKeys === keys
         ? previous.keys
         : canonicalizeKeys(keys, this.valueIdentity)
     if (
@@ -101,15 +160,30 @@ export class SubsetDemandController {
           segment.state === `failed` && intersects(segment.keys, nextKeys),
       )
     ) {
-      previous.rawKeys = keys
+      if (delta === undefined) {
+        previous.immutableKeys = keys
+        previous.mutableKeys = undefined
+      } else {
+        previous.mutableKeys = keys
+        previous.immutableKeys = undefined
+      }
       return { changed: false, empty: nextKeys.size === 0, ready: true }
     }
 
+    const removedKeys = previous
+      ? [...previous.keys.keys()].filter((key) => !nextKeys.has(key))
+      : []
+    // While the query is in error, a removed key releases its demand at once:
+    // a segment that still holds it goes now, and its other keys are requested
+    // again, so a restart does not acquire it (maintainer decision,
+    // 2026-12-23). Otherwise a segment that still intersects the demand keeps
+    // its acquisition (ARCHITECTURE, lazy-demand contraction).
     const segments = (previous?.segments ?? []).filter(
       (segment) =>
         segment.state !== `failed` &&
         intersects(segment.keys, nextKeys) &&
-        (!segment.replaces || equalKeySets(segment.keys, nextKeys)),
+        (!segment.replaces || equalKeySets(segment.keys, nextKeys)) &&
+        !(releaseRemoved && removedKeys.some((key) => segment.keys.has(key))),
     )
     const retired = (previous?.segments ?? []).filter(
       (segment) => !segments.includes(segment),
@@ -120,7 +194,12 @@ export class SubsetDemandController {
         segment.state === `failed` &&
         equalKeySets(segment.keys, nextKeys),
     )
-    const state: DemandState = { keys: nextKeys, rawKeys: keys, segments }
+    const state: DemandState = {
+      keys: nextKeys,
+      immutableKeys: delta === undefined ? keys : undefined,
+      mutableKeys: delta !== undefined ? keys : undefined,
+      segments,
+    }
     this.states.set(plan.id, state)
     // A key the plan no longer needs shows no request error.
     for (const key of previous?.keys.keys() ?? [])
@@ -136,18 +215,39 @@ export class SubsetDemandController {
       return { changed: true, empty: true, ready: true }
     }
 
+    if (isEager) {
+      requestEager(
+        [...nextKeys]
+          .filter(([key]) => !previous?.keys.has(key))
+          .map(([, value]) => value),
+      )
+      return { changed: true, empty: false, ready: true }
+    }
+
     const added = new Map(nextKeys)
     for (const segment of segments)
       for (const key of segment.keys.keys()) added.delete(key)
-    const removed = previous
-      ? [...previous.keys.keys()].some((key) => !nextKeys.has(key))
-      : false
+    const removed = removedKeys.length > 0
     const replace =
       retryReplacement || (removed && (added.size > 0 || segments.length > 1))
     const requestedKeys = replace ? nextKeys : added
     // A replacement alone decides the demand: the segments it supersedes are
     // released, and aborted, once it settles.
     let replacement: DemandSegment | undefined
+    // A kept segment that holds a removed key keeps its acquisition; its logical
+    // request narrows to the current keys, so a replay or reload loads only them.
+    const narrowKept = (): void => {
+      for (const segment of segments) {
+        if (!removedKeys.some((key) => segment.keys.has(key))) continue
+        const kept = new Map(
+          [...segment.keys].filter(([key]) => nextKeys.has(key)),
+        )
+        const where = inArray(new PropRef(plan.path), [...kept.values()])
+        subscription.narrowSnapshot(segment.where, where)
+        segment.keys = kept
+        segment.where = where
+      }
+    }
     try {
       if (requestedKeys.size > 0) {
         const segment = createSegment(plan, requestedKeys)
@@ -171,6 +271,7 @@ export class SubsetDemandController {
               ? `Subset demand snapshot did not start`
               : codedMessage(159),
           )
+        narrowKept()
         if (replace) {
           subscription.replaceSnapshots(
             segment.where,
@@ -185,7 +286,7 @@ export class SubsetDemandController {
             this.finishReplacement(subscription, plan.id, segment)
           }
         }
-      }
+      } else narrowKept()
     } finally {
       releaseSegments(subscription, retired)
     }

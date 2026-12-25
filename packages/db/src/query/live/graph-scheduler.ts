@@ -18,7 +18,12 @@ export function scheduleQueryGraphRun(
 ): void {
   const deps = [...dependencies]
   if (contextId !== undefined) {
-    for (const dep of deps) dep.scheduleGraphRun({ contextId })
+    if (transactionScopedScheduler.markTraversedDeps(contextId, jobId, deps)) {
+      return
+    }
+    for (const dep of deps) {
+      dep.scheduleGraphRun({ contextId })
+    }
   }
   transactionScopedScheduler.schedule({
     contextId,

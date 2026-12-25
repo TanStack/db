@@ -1,4 +1,15 @@
 /**
+ * This oracle owns how `topKBatch` folds same-key changes in one batch,
+ * checked on the entries it returns and on the rows an ordered top-K graph
+ * retains after each drain. It owns `src/operators/topKState.ts#topKBatch`.
+ *
+ * ```ts
+ * topKBatch([new MultiSet(changes)]) // → no entry for a key whose retracted and inserted versions are equal values
+ *                                    // → the old version's retraction before the new version's insertion, when they differ
+ *                                    // → each source key's retraction and insertion, without reading unrelated payload getters
+ * topKWithFractionalIndex(...)       // → retains the exact new source row with unit weight, after a replacement
+ * ```
+ *
  * Same-key batches consolidate equal row values, retract old versions before
  * adding replacements, and retain the correct row in an ordered graph. The
  * authored value relations below state equivalence independently of hashing.

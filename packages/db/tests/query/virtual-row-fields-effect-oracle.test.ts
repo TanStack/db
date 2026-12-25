@@ -1,6 +1,19 @@
 /**
  * # Do Effects deliver the source metadata a query explicitly selects?
  *
+ * This oracle owns the source metadata and current values that an Effect
+ * delivers, checked on the `onBatch` and named-handler ledgers after each
+ * action cut and after disposal. It owns `createEffect`, `createCollection`
+ * and `createTransaction`.
+ *
+ * ```ts
+ * createEffect({ query: (q) => q.from({ todo: todos }).select(({ todo }) => ({ observedOrigin: todo.$origin })), onBatch, onEnter, onUpdate, onExit })
+ *   // → each batch and named handler delivers the selected source metadata of the visible source rows
+ *   // → an update's previousValue is the value before the batch, with exact multiplicity in both channels
+ *   // → an occurrence absent from the source snapshots never receives onUpdate
+ *   // → no delta event after the Effect is disposed
+ * ```
+ *
  * VirtualRowProps permits selecting source metadata. EffectConfig promises the
  * query's complete deltas through onBatch and once per row through the named
  * handlers; DeltaEvent gives updates the value before the batch. Authority:

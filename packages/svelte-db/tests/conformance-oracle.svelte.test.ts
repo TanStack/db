@@ -1,4 +1,19 @@
 /**
+ * This oracle owns Svelte's `useLiveQuery` under the shared binding laws: its
+ * rows, status, retention, pooling, query identity, result shape and window
+ * moves, checked after `flushSync()` inside `$effect.root`, also through a
+ * `DbClient` and the hook's dependency list. It owns
+ * `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * const query = useLiveQuery((q) => q.from({ items }).where(({ items }) => gt(items.age, minAge)), [() => minAge])
+ * query.data                                         // → its live-query Collection's rows for the current minAge, after each settled change
+ * useLiveQuery(() => null).status                    // → 'disabled', with data, state and collection undefined
+ * useLiveQuery({ query, pool: pooledLiveQueries })   // → one source subscription shared with the other pooled bindings
+ * useLiveQuery((q) => q.from({ items }).groupBy(team).select(...)) // → QueryCompilationError, then no rows
+ * dispose()                                          // → the adapter-owned Collection, with gcTime 1, has no subscriber and retires
+ * ```
+ *
  * Svelte receiving driver for the shared conformance oracles. Each oracle's
  * law, history grammar, model, and check live in its shared module under
  * packages/db/tests/conformance/; this file supplies Svelte's conformance
@@ -9,6 +24,9 @@
 import { DbClient } from '@tanstack/db'
 import { afterAll } from 'vitest'
 import { registerBindingRowsOracle } from '../../db/tests/conformance/binding-rows-oracle'
+import { registerIndexingConfigOracle } from '../../db/tests/conformance/indexing-config-oracle'
+import { registerPublicFieldOracle } from '../../db/tests/conformance/public-field-oracle'
+import { registerRowSnapshotOracle } from '../../db/tests/conformance/row-snapshot-oracle'
 import { registerBindingRetentionOracle } from '../../db/tests/conformance/binding-retention-oracle'
 import {
   registerQueryIdentityOracle,
@@ -37,6 +55,15 @@ registerStatusOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerBindingRowsOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerIndexingConfigOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerRowSnapshotOracle(svelteDriver, {
+  owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
+})
+registerPublicFieldOracle(svelteDriver, {
   owns: [`src/useLiveQuery.svelte.ts#useLiveQuery`],
 })
 registerQueryIdentityOracle(svelteDriver, {

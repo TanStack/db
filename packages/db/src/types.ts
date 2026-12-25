@@ -317,6 +317,16 @@ export type CursorExpressions = {
    * without it.
    */
   lastKey?: string | number
+  /**
+   * The boundary: the value of the leading order term that the cursor
+   * continues from, from which `whereFrom` and `whereCurrent` are built.
+   * Core sets it on every cursor it sends. An adapter that orders with
+   * core's comparator can select the boundary's tie group and the rows after
+   * it by that comparator, which also orders values of different kinds that
+   * WHERE comparison cannot. A caller that sets it builds both expressions
+   * from it.
+   */
+  boundary?: unknown
 }
 
 /**
@@ -1364,6 +1374,12 @@ export interface CurrentStateAsChangesOptions {
   /** Pre-compiled expression for filtering the current state */
   where?: BasicExpression<boolean>
   orderBy?: OrderBy
+  /**
+   * The number of rows to return, which needs `orderBy`. It is a PostgreSQL
+   * window count, as for `query.limit()`: a fraction rounds to the nearest
+   * integer with halves away from zero, and a count that rounds below zero,
+   * NaN, an infinity, or 2^63 or more throws `RangeError`.
+   */
   limit?: number
   optimizedOnly?: boolean
 }

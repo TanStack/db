@@ -1,4 +1,14 @@
 /**
+ * This oracle owns a native Query Collection's Date window move, checked on
+ * the public window and the provider requests at both public cuts. It owns
+ * `src/query.ts` and `src/query-extensions.ts`, the `owns` list that
+ * `refetch-ordered-prefix-oracle.test.ts` passes.
+ *
+ * ```ts
+ * live.utils.setWindow({ offset, limit }) // → the independently ordered public window, with Date order values
+ *                                         // → its provider requests count the complete confirmed source prefix within the source predicate
+ * ```
+ *
  * Native Query Collections receive the primary Date window-move law through
  * their real QueryClient, QueryObserver application and applied subset loads.
  * The core owner supplies the history grammar, source-prefix plan, measured

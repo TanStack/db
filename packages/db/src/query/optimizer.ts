@@ -414,8 +414,15 @@ function applySingleLevelOptimization(query: QueryIR): QueryIR {
   if (!query.join || query.join.length === 0) {
     // Only optimize if there are multiple WHERE clauses to combine
     if (query.where.length > 1) {
-      // Combine multiple WHERE clauses into a single AND expression
+      // Combine multiple WHERE clauses into a single AND expression.
+      // Empty conjunctions (`and()`) are the identity `true`.
       const splitWhereClauses = splitAndClauses(query.where)
+      if (splitWhereClauses.length === 0) {
+        return {
+          ...query,
+          where: [],
+        }
+      }
       const combinedWhere = combineWithAnd(splitWhereClauses)
 
       return {
@@ -504,30 +511,26 @@ function splitAndClauses(
   whereClauses: Array<Where>,
 ): Array<BasicExpression<boolean>> {
   const result: Array<BasicExpression<boolean>> = []
+  const stack: Array<BasicExpression<boolean>> = []
 
-  for (const whereClause of whereClauses) {
-    const clause = getWhereExpression(whereClause)
-    result.push(...splitAndClausesRecursive(clause))
+  for (let i = whereClauses.length - 1; i >= 0; i--) {
+    stack.push(getWhereExpression(whereClauses[i]!))
+  }
+
+  while (stack.length > 0) {
+    const clause = stack.pop()!
+    if (clause.type === `func` && clause.name === `and`) {
+      const args = clause.args as Array<BasicExpression<boolean>>
+      for (let i = args.length - 1; i >= 0; i--) {
+        stack.push(args[i]!)
+      }
+    } else {
+      // Preserve non-AND clauses as-is (including OR clauses)
+      result.push(clause)
+    }
   }
 
   return result
-}
-
-// Helper function for recursive splitting of BasicExpression arrays
-function splitAndClausesRecursive(
-  clause: BasicExpression<boolean>,
-): Array<BasicExpression<boolean>> {
-  if (clause.type === `func` && clause.name === `and`) {
-    // Recursively split nested AND clauses to handle complex expressions
-    const result: Array<BasicExpression<boolean>> = []
-    for (const arg of clause.args as Array<BasicExpression<boolean>>) {
-      result.push(...splitAndClausesRecursive(arg))
-    }
-    return result
-  } else {
-    // Preserve non-AND clauses as-is (including OR clauses)
-    return [clause]
-  }
 }
 
 /**
@@ -571,10 +574,11 @@ function analyzeWhereClause(
   let hasNamespaceOnlyRef = false
   let hasExternalBinding = false
 
-  /**
-   * Recursively collect all table aliases referenced in an expression
-   */
-  function collectSources(expr: BasicExpression | any): void {
+  // Iteratively collect all table aliases referenced in the expression so deep
+  // nested AND/OR trees do not overflow the JavaScript call stack.
+  const stack: Array<BasicExpression | any> = [clause]
+  while (stack.length > 0) {
+    const expr = stack.pop()!
     switch (expr.type) {
       case `ref`:
         if (
@@ -599,24 +603,18 @@ function analyzeWhereClause(
         }
         break
       case `func`:
-        // Recursively analyze function arguments (e.g., eq, gt, and, or)
+      case `agg`:
         if (expr.args) {
-          expr.args.forEach(collectSources)
+          for (let i = expr.args.length - 1; i >= 0; i--) {
+            stack.push(expr.args[i])
+          }
         }
         break
       case `val`:
         // Values don't reference any sources
         break
-      case `agg`:
-        // Aggregates can reference sources in their arguments
-        if (expr.args) {
-          expr.args.forEach(collectSources)
-        }
-        break
     }
   }
-
-  collectSources(clause)
 
   return {
     expression: clause,
@@ -754,13 +752,7 @@ function applyOptimizations(
 
   // Combine within each group to avoid extra filters and nested ANDs.
   const combineRemaining = (clauses: Array<Where>): Where | undefined =>
-    clauses.length > 1
-      ? combineWithAnd(
-          clauses.flatMap((clause) =>
-            splitAndClausesRecursive(getWhereExpression(clause)),
-          ),
-        )
-      : clauses[0]
+    clauses.length > 1 ? combineWithAnd(splitAndClauses(clauses)) : clauses[0]
   const regularWhere = combineRemaining(remainingWhereClauses)
   const residualWhere = combineRemaining(residualWhereClauses)
   const finalWhere: Array<Where> = [
@@ -951,14 +943,22 @@ function remapWhereForSubquery(
   const firstFromAlias = getFirstFromAlias(subquery)
   if (firstFromAlias === undefined) return undefined
 
-  const remapExpression = (expression: BasicExpression): BasicExpression => {
+  const hasNamespacedResult =
+    subquery.join !== undefined || subquery.from.type === `unionFrom`
+
+  // Iterative post-order rewrite so deep pushed-down AND/OR trees do not
+  // overflow the JavaScript call stack.
+  type Frame = {
+    expr: Func
+    nextArgIndex: number
+    remappedArgs: Array<BasicExpression>
+  }
+  const remapLeaf = (expression: BasicExpression): BasicExpression => {
     if (expression instanceof PropRef) {
       if (expression.path[0] !== outerAlias) return expression
 
       const field = expression.path[1]
       const projected = field ? subquery.select?.[field] : undefined
-      const hasNamespacedResult =
-        subquery.join !== undefined || subquery.from.type === `unionFrom`
       const innerPath =
         projected instanceof PropRef
           ? [...projected.path, ...expression.path.slice(2)]
@@ -968,15 +968,48 @@ function remapWhereForSubquery(
 
       return new PropRef(innerPath)
     }
-
-    if (expression instanceof Func) {
-      return new Func(expression.name, expression.args.map(remapExpression))
-    }
-
     return expression
   }
 
-  return remapExpression(whereClause) as BasicExpression<boolean>
+  if (!(whereClause instanceof Func)) {
+    return remapLeaf(whereClause) as BasicExpression<boolean>
+  }
+
+  const stack: Array<Frame> = [
+    {
+      expr: whereClause,
+      nextArgIndex: 0,
+      remappedArgs: new Array<BasicExpression>(whereClause.args.length),
+    },
+  ]
+  let completed: BasicExpression = whereClause
+
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!
+    if (top.nextArgIndex < top.expr.args.length) {
+      const arg = top.expr.args[top.nextArgIndex]!
+      if (arg instanceof Func) {
+        stack.push({
+          expr: arg,
+          nextArgIndex: 0,
+          remappedArgs: new Array<BasicExpression>(arg.args.length),
+        })
+      } else {
+        top.remappedArgs[top.nextArgIndex] = remapLeaf(arg)
+        top.nextArgIndex++
+      }
+    } else {
+      stack.pop()
+      completed = new Func(top.expr.name, top.remappedArgs)
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1]!
+        parent.remappedArgs[parent.nextArgIndex] = completed
+        parent.nextArgIndex++
+      }
+    }
+  }
+
+  return completed as BasicExpression<boolean>
 }
 
 function isSafeToPushIntoExistingSubquery(

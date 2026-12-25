@@ -1,5 +1,5 @@
 /**
- * Publication rows at the shared conformance suite's settled cut.
+ * Publication rows at a conformance driver's settled cut.
  *
  * The authority is contract.ts's reactive source-swap law and public binding
  * result law, plus publication-log.ts's end-of-turn observation cut. Empty
@@ -7,9 +7,10 @@
  * recorded turn must contain only the selected input's rows; once the driver
  * has settled, the final turn must contain the source model's complete rows.
  *
- * The source-ID histories of suite.ts supply those rows independently of the
- * hook; pooling-oracle.ts applies the same law with its own model. This check does not infer readiness from production output.
- * Limits: the tiny list-query histories in suite.ts, selected values at the
+ * The caller supplies those rows independently of the hook; pooling-oracle.ts
+ * and query-identity-oracle.ts apply the same law with their own models. This
+ * check does not infer readiness from production output.
+ * Limits: tiny list-query histories, selected values at the
  * final cut and ID membership at earlier cuts. It does not judge findOne,
  * arbitrary scheduling, status traces, or changes hidden within one turn.
  */

@@ -1,5 +1,26 @@
 // @vitest-environment node
 /**
+ * This oracle owns an Electric Collection's shared receiving promises in a
+ * real Chromium page: snapshot delivery, eager live-source conformance, field
+ * parser refusal, mutation confirmation, eager reload, held initial receipts
+ * and terminal initial-gate failure. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()   // → the rows, status and health that the eager live-source model states at each delivery
+ *                        // → no row of a response publishes, when its field parser throws
+ * collection.reload()    // → the complete result replaces the retained rows; rejects when the initial gate fails terminally
+ * collection.insert(row) // → the transaction settles as the handler's promise settles
+ * collection.cleanup()   // → no detached rejection after cleanup settles, while the initial receipt is held
+ * ```
+ *
+ * Each shared module states its full law: `sdk-snapshot-receiving-oracle-suite.ts`,
+ * `eager-live-source-property-oracle.ts`, `sdk-decoder-oracle-suite.ts`,
+ * `cross-adapter-mutation-registration-oracle.ts`,
+ * `eager-reload-oracle-suite.ts` and `initial-receipt-oracle-suite.ts`. This
+ * receiver adds the Chromium host, with worker and OPFS storage for the
+ * receipt.
+ *
  * Chromium receives the same complete-result reload grammar, model, checks,
  * generated reach obligations and calibrations as Node. The real ShapeStream
  * consumes controlled HTTP; this is not a real Electric server witness.

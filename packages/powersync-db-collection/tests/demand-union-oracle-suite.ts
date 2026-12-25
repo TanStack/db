@@ -1,4 +1,18 @@
-/** Node and Chromium share the same generated predicate-union judgment. */
+/**
+ * This oracle owns native PowerSync's on-demand promise that source rows
+ * follow the union of active demands, checked on the source Collection's rows
+ * after real SQLite reads and change callbacks consume provider work. It owns
+ * the production entry that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * subscription.requestSnapshot({ where })    // → the source holds exactly the rows that some active predicate supports
+ * subscription.requestSnapshot({ limit: 2 }) // → with no predicate, supports every row, even with a limit
+ * subscription.unsubscribe()                 // → keeps rows another active demand supports, with their live values
+ *                                            // → removes rows only the retired demand supported
+ * ```
+ *
+ * Node and Chromium share the same generated predicate-union judgment.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import {
   unionHistoryArb,

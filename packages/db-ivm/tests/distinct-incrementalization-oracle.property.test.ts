@@ -1,4 +1,15 @@
 /**
+ * This oracle owns `distinct`'s incremental output when distinct values share
+ * a real digest, checked on the weighted output after each graph run. It owns
+ * `src/operators/distinct.ts#distinct`.
+ *
+ * ```ts
+ * input.pipe(distinct(([, value]) => value)) // → one unit row for each selected value with positive support
+ * input.pipe(distinct())                     // → the same, with the whole [key, value] row as the selected value
+ * input.sendData(batch); graph.run()         // → the weighted difference of the full recomputations before and after
+ * input.sendData(batch); graph.run()         // → the same output whether the batch arrives whole or one unit at a time
+ * ```
+ *
  * Distinct obeys incremental/full-recompute equivalence across real digest
  * collisions. The independent model and original weighted-delta, retained-row,
  * and atomic/unit-split comparisons stay in the named shared helpers. The two
@@ -47,7 +58,7 @@ const policy = {
 type Plan = { worlds: DistinctHistory; requiredStates: ReadonlyArray<string> }
 type CellOptions = Omit<
   OraclePropertyOptions<DistinctRecipe, ReadonlyArray<string>, Plan>,
-  `id` | `histories`
+  `id` | `histories` | `owns`
 > & {
   histories: Omit<GeneratedHistories<DistinctRecipe>, `runs` | `fixedSeeds`>
 }

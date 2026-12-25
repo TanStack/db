@@ -1,4 +1,14 @@
 /**
+ * This oracle owns an eager Query Collection's promise for a Query document it
+ * shares with an on-demand peer, checked on its rows, status and health after
+ * each delivery settles. It owns `src/query.ts#queryCollectionOptions`,
+ * `src/query-sync.ts` and `src/query-extensions.ts#recordOrderedPage`.
+ *
+ * ```ts
+ * queryClient.fetchQuery({ queryKey: sharedKey, queryFn }) // → the eager Collection shows the rows its select extracts, with no health problem or detached failure
+ *                                                          // → the same, whether the peer's ordered request metadata is kept or omitted
+ * ```
+ *
  * A successful shared Query document must apply its eager selected rows without
  * a health problem or detached failure. Query's `select` extracts a Collection's
  * own row array; another Collection's ordered request metadata does not change

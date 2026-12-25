@@ -10,7 +10,7 @@ import {
   makeComparator,
   normalizeValue,
 } from '../utils/comparison.js'
-import { codedMessage, codedWarning, devBuild } from '../error-message.js'
+import { codedMessage, devBuild } from '../error-message.js'
 import {
   countOrderedPrefixRows,
   findIndexForField,
@@ -92,7 +92,7 @@ export interface IndexComparisonOptions {
   compareOptions?: CompareOptions
 }
 
-export type KeyBucket<TKey> = Pick<Set<TKey>, `keys` | `has`>
+export type KeyBucket<TKey> = Pick<Set<TKey>, `keys` | `has` | `size`>
 
 /** The read-side surface consumers use on a resolved (possibly reversed) index. */
 export type IndexReader<TKey extends string | number = string | number> = Pick<
@@ -212,11 +212,14 @@ export abstract class BaseIndex<
     this.expression = expression
     this.compareOptions = options?.compareOptions ?? DEFAULT_COMPARE_OPTIONS
     this.hasCustomComparator = options?.compareFn != null
-    this.compareFn = makeCheckedComparator(
-      options?.compareFn
-        ? (a, b) => options.compareFn(normalizeValue(a), normalizeValue(b))
-        : makeComparator(this.compareOptions, `index`),
-    )
+    const customCompare = options?.compareFn
+    const compare = customCompare
+      ? (a: any, b: any) => customCompare(normalizeValue(a), normalizeValue(b))
+      : makeComparator(this.compareOptions, `index`)
+    this.compareFn =
+      customCompare || this.compareOptions.stringSort === `custom`
+        ? makeCheckedComparator(compare)
+        : compare
     this.name = name
     this.supportedOperations = new Set<IndexOperation>(indexableOperations)
     this.initialize(options)
@@ -459,13 +462,3 @@ export type IndexConstructor<TKey extends string | number = string | number> =
     name?: string,
     options?: any,
   ) => BaseIndex<TKey>
-
-/** A row being removed whose expression throws: warn, and skip the row. */
-export function warnRemovalFailure(key: unknown, error: unknown): void {
-  console.warn(
-    devBuild() && process.env.NODE_ENV !== `production`
-      ? `Failed to evaluate index expression for key ${key} during removal:`
-      : codedWarning(216, { key }),
-    error,
-  )
-}

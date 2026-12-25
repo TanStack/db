@@ -1,10 +1,11 @@
 /**
  * This is a test-only no-peek continuation experiment, not the shipped opaque
- * pagination contract. `cursor-pagination/NO-PEEK-RESULTS.md` states the
- * candidate rule: a fact may replace the extra output row only when it names
- * the same complete publication and output prefix; otherwise the candidate
- * requests that row. The full-relation model in `cursor-pagination/model-oracle.ts`
- * supplies expected rows and `hasNextPage`.
+ * pagination contract. `packages/query-db-collection/tests/cursor-pagination/NO-PEEK-RESULTS.md`
+ * states the candidate rule: a fact may replace the extra output row only when
+ * it names the same complete publication and output prefix; otherwise the
+ * candidate requests that row. The full-relation model in
+ * `query-db-collection/tests/cursor-pagination/model-oracle.ts` supplies
+ * expected rows and `hasNextPage`.
  *
  * Fixed histories use an immutable, unique-id ordered source. A narrow bridge
  * feeds facts to the candidate after the real live-query window settles. The
@@ -13,26 +14,32 @@
  * check their named settlement and fallback cuts against the reference. This
  * test does not exercise a second graph publication or claim generic compiler
  * eligibility or an implemented public API.
+ *
+ * ```ts
+ * createLiveQueryWindowController(live, { pageSize: 3 }).preload()  // → resolves once the window holds 3 rows
+ * createLiveQueryWindowController(live, { pageSize: 3 }).getSnapshot().hasNextPage // → true when a fourth row exists
+ * live.utils.setWindow({ offset: 0, limit: 3 })                      // → true, or a promise that settles the window
+ * ```
  */
+import { describe, expect } from 'vitest'
 import {
   BasicIndex,
   createCollection,
   createLiveQueryCollection,
-} from '@tanstack/db'
-import { describe, expect } from 'vitest'
-import { createDeferred } from '../../db/src/deferred.js'
-import { createLiveQueryWindowController } from '../../db/src/live-query-window-controller.js'
-import { oracleProperty } from '../../db/tests/oracle-property.js'
+} from '../src/index.js'
+import { createDeferred } from '../src/deferred.js'
+import { createLiveQueryWindowController } from '../src/live-query-window-controller.js'
+import { expectedWindow } from '../../query-db-collection/tests/cursor-pagination/model-oracle.js'
+import { createNoPeekDemandModel } from '../../query-db-collection/tests/cursor-pagination/no-peek.js'
+import { createFactTransport } from '../../query-db-collection/tests/cursor-pagination/no-peek-transport.js'
 import {
   forwardAssertionJudgment,
   recordAssertionJudgment,
   recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import { expectedWindow } from './cursor-pagination/model-oracle.js'
-import { createNoPeekDemandModel } from './cursor-pagination/no-peek.js'
-import { createFactTransport } from './cursor-pagination/no-peek-transport.js'
-import type { Row } from './cursor-pagination/model-oracle.js'
-import type { PrefixPublication } from './cursor-pagination/no-peek.js'
+} from './oracle-assertion-adapter.js'
+import { oracleProperty } from './oracle-property.js'
+import type { Row } from '../../query-db-collection/tests/cursor-pagination/model-oracle.js'
+import type { PrefixPublication } from '../../query-db-collection/tests/cursor-pagination/no-peek.js'
 
 const scope = { group: undefined, descending: false }
 
@@ -266,16 +273,26 @@ function runNoPeekCase(noPeekCase: NoPeekCase): Promise<void> {
 }
 
 describe(`no-peek bridge at real graph publication`, () => {
-  // What this oracle owns: nothing in src/. The candidate under test is the
-  // test-only experiment in cursor-pagination/no-peek.ts, and the live-query
-  // window controller it drives belongs to the db package.
+  // What this oracle owns: the gap report judges the live-query window
+  // controller's factory, preload, getSnapshot (through snapshotFrom, where
+  // hasNextPage is computed), and the collection's setWindow, which the
+  // fixtures settle before reading rows. The candidate itself is test-only
+  // (query-db-collection/tests/cursor-pagination/no-peek.ts), so it is not
+  // owned here.
   oracleProperty({
     id: `cursor-pagination.no-peek-bridge`,
     law: {
       statement: `The no-peek candidate replaces the extra output row only with a fact that names the same complete publication and output prefix; its rows and hasNextPage equal the full-relation reference at each named settlement and fallback cut.`,
-      authority: `cursor-pagination/NO-PEEK-RESULTS.md, the candidate rule; the full-relation model in cursor-pagination/model-oracle.ts.`,
+      authority: `query-db-collection/tests/cursor-pagination/NO-PEEK-RESULTS.md, the candidate rule; the full-relation model in query-db-collection/tests/cursor-pagination/model-oracle.ts.`,
       limits: `Fixed histories over an immutable unique-id ordered source; no second graph publication, generic compiler eligibility or public API claim.`,
     },
+    owns: [
+      `src/live-query-window-controller.ts#createLiveQueryWindowController`,
+      `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.preload`,
+      `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.getSnapshot`,
+      `src/live-query-window-controller.ts#LiveQueryWindowControllerImpl.snapshotFrom`,
+      `src/query/live/collection-config-builder.ts#CollectionConfigBuilder.setWindow`,
+    ],
     histories: noPeekCases,
     label: ({ name }) => name,
     resolve: (noPeekCase) => ({ noPeekCase }),

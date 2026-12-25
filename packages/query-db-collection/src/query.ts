@@ -829,15 +829,49 @@ function createQueryRuntime(
     throw new GetKeyRequiredError()
   }
 
+  // Maps each physical Query's `queryHash` to the logical subset hashes whose
+  // observers resolve to it, keeping fetch-start attribution O(1). Backed by a
+  // reverse lookup so observer retirement prunes entries eagerly (zero leak).
+  const physicalToLogicalHashes = new Map<string, Set<string>>()
+  const logicalToPhysicalHash = new Map<string, string>()
+
+  const removePhysicalIndex = (logicalHash: string): void => {
+    const physicalHash = logicalToPhysicalHash.get(logicalHash)
+    if (physicalHash === undefined) return
+    logicalToPhysicalHash.delete(logicalHash)
+    const logicals = physicalToLogicalHashes.get(physicalHash)
+    if (logicals) {
+      logicals.delete(logicalHash)
+      if (logicals.size === 0) physicalToLogicalHashes.delete(physicalHash)
+    }
+  }
+
   /** State object to hold error tracking and observer reference */
-  const observers = new Map<
+  class IndexedObserverMap extends Map<
     string,
     QueryObserver<Array<any>, any, Array<any>, Array<any>, any>
-  >()
+  > {
+    override delete(key: string): boolean {
+      removePhysicalIndex(key)
+      return super.delete(key)
+    }
+    override clear(): void {
+      physicalToLogicalHashes.clear()
+      logicalToPhysicalHash.clear()
+      super.clear()
+    }
+  }
+  const observers = new IndexedObserverMap()
   const state: QueryCollectionState = { observers }
   const getQueryCache = (): QueryCache => queryClient.getQueryCache()
-  const findCachedQuery = (queryKey: QueryKey): AnyQuery | undefined =>
-    getQueryCache().find({ queryKey, exact: true })
+  const findCachedQuery = (targetKey: QueryKey): AnyQuery | undefined => {
+    const queryHash = queryClient.defaultQueryOptions({
+      queryKey: targetKey,
+    }).queryHash
+    return queryHash
+      ? getQueryCache().get(queryHash)
+      : getQueryCache().find({ queryKey: targetKey, exact: true })
+  }
   const getQuery = (
     observer: QueryObserver<Array<any>, any, Array<any>, Array<any>, any>,
   ): AnyQuery => observer.getCurrentQuery()
@@ -932,7 +966,9 @@ function createQueryRuntime(
   }
 
   const captureFetchResult = (query: AnyQuery, fetchStart: number): void => {
-    for (const hashedQueryKey of getLogicalHashes(query)) {
+    const logicals = physicalToLogicalHashes.get(query.queryHash)
+    if (!logicals) return
+    for (const hashedQueryKey of logicals) {
       const observer = observers.get(hashedQueryKey)
       if (!observer || getQuery(observer) !== query) continue
       const result = getResult(observer)
@@ -1601,10 +1637,22 @@ function createQueryRuntime(
           fetchStartGenerations.set(hashedKey, fetchStart)
           // Query Core can coalesce distinct logical subset keys into one
           // physical Query. Every observer must use that fetch's position.
-          observers.forEach((observer, logicalHash) => {
-            if (getQuery(observer) === query)
-              fetchStartGenerations.set(logicalHash, fetchStart)
-          })
+          const logicals = physicalToLogicalHashes.get(query.queryHash)
+          if (logicals) {
+            for (const logicalHash of logicals) {
+              const observer = observers.get(logicalHash)
+              if (!observer) {
+                logicals.delete(logicalHash)
+                continue
+              }
+              if (getQuery(observer) === query) {
+                fetchStartGenerations.set(logicalHash, fetchStart)
+              }
+            }
+            if (logicals.size === 0) {
+              physicalToLogicalHashes.delete(query.queryHash)
+            }
+          }
           queryCollectionCurrentFetchStarts.set(query, fetchStart)
           const obsoleteFetchStarts = [
             ...(fetchApplicationRecords.get(query)?.keys() ?? []),
@@ -1785,7 +1833,15 @@ function createQueryRuntime(
       Array<any>,
       any
     >(queryClient, defaulted)
+    removePhysicalIndex(hashedQueryKey)
     observers.set(hashedQueryKey, localObserver)
+    logicalToPhysicalHash.set(hashedQueryKey, localQuery.queryHash)
+    let logicalSet = physicalToLogicalHashes.get(localQuery.queryHash)
+    if (!logicalSet) {
+      logicalSet = new Set()
+      physicalToLogicalHashes.set(localQuery.queryHash, logicalSet)
+    }
+    logicalSet.add(hashedQueryKey)
     const physicalFetchStart = queryCollectionCurrentFetchStarts.get(localQuery)
     if (
       physicalFetchStart !== undefined &&

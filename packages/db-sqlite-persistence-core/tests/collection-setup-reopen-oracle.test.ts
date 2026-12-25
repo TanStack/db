@@ -1,20 +1,17 @@
-import { SQLiteCorePersistenceAdapter, createPersistedTableName } from '../src'
-import {
-  differs,
-  oracleProperty,
-  pass,
-  violation,
-} from '../../db/tests/oracle-property.js'
-import type { PersistedTx, SQLiteDriver } from '../src'
-import type { Observation as TraceEntry } from '../../db/tests/oracle-property.js'
-
-// Node 22 omits node:sqlite from builtinModules, which Vitest uses to
-// externalize imports in jsdom. Load the real built-in directly.
-const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
-type DatabaseSync = InstanceType<typeof DatabaseSync>
-
 /**
  * # Does reopening a persisted Collection repair setup without redoing it?
+ *
+ * This oracle owns what a reopened persisted Collection's first read leaves
+ * behind and costs: its schema objects, bookkeeping rows and stored rows, and
+ * the driver calls of that read. It owns `src/sqlite-core-adapter.ts`.
+ *
+ * ```ts
+ * const adapter = new SQLiteCorePersistenceAdapter({ driver })
+ * await adapter.loadSubset(todos, options) // → schema objects exactly those of a fresh install (type, name, table, SQL)
+ *                                          // → both bookkeeping rows exist and stored rows are unchanged
+ *                                          // → no DDL or writes, at most one driver call over a cached read, when all nine setup facts hold
+ *                                          // → no stored rows, setup still complete, when the schema version changed
+ * ```
  *
  * Authority: the SQLite core adapter's per-Collection setup contract. Every
  * public adapter operation first ensures the Collection's row table,
@@ -67,6 +64,20 @@ type DatabaseSync = InstanceType<typeof DatabaseSync>
  * The property is `sqlite-persistence.setup-reopen` on `oracleProperty`,
  * enumerated over all 140 starting states, each its own test.
  */
+import { SQLiteCorePersistenceAdapter, createPersistedTableName } from '../src'
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+} from '../../db/tests/oracle-property.js'
+import type { PersistedTx, SQLiteDriver } from '../src'
+import type { Observation as TraceEntry } from '../../db/tests/oracle-property.js'
+
+// Node 22 omits node:sqlite from builtinModules, which Vitest uses to
+// externalize imports in jsdom. Load the real built-in directly.
+const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
+type DatabaseSync = InstanceType<typeof DatabaseSync>
 
 type Row = { id: string; title: string }
 
