@@ -10791,6 +10791,9 @@ const logicalIndexWorkStates = [
   `and-nested-range`,
   `and-range-eighth`,
   `and-narrow-range`,
+  `and-two-bounds`,
+  `and-small-collection`,
+  `or-eq-range`,
   `or-eq-arms`,
 ] as const
 
@@ -10805,7 +10808,9 @@ const logicalIndexWorkArb: fc.Arbitrary<LogicalIndexWorkHistory> = fc.record({
  * The rows of one history, and how many of them pass `sel = 1`. An eighth is
  * the largest share that this oracle calls selective beside a broad range. The
  * narrow range needs an equality that is broad in rows and small in share, so
- * its collection is larger.
+ * its collection is larger. In the small collection the equality passes 50
+ * rows: few in number, but a seventh of the rows or more, so the range beside
+ * it is still the side to read.
  */
 function logicalIndexRows(history: LogicalIndexWorkHistory): {
   count: number
@@ -10815,15 +10820,23 @@ function logicalIndexRows(history: LogicalIndexWorkHistory): {
     const selected = Math.floor(history.broadCount / 8)
     return { count: selected * 8, selected }
   }
+  if (history.kind === `and-small-collection`) {
+    return { count: history.broadCount, selected: 50 }
+  }
+  const larger =
+    history.kind === `and-narrow-range` || history.kind === `and-two-bounds`
   return {
-    count: history.broadCount * (history.kind === `and-narrow-range` ? 5 : 1),
+    count: history.broadCount * (larger ? 5 : 1),
     selected: history.selectiveCount,
   }
 }
 
-/** The narrow range passes ids 1 to this bound, of which only 10 is a tenth. */
+/**
+ * The narrow range passes ids 1 to this bound. With two bounds it passes more
+ * rows, so that a second read of the same range would show in the work.
+ */
 const narrowBound = (history: LogicalIndexWorkHistory) =>
-  history.selectiveCount + 10
+  history.selectiveCount + (history.kind === `and-two-bounds` ? 65 : 10)
 
 /**
  * Counts the Set and Map operations that an index-optimizer call performs.
@@ -10975,6 +10988,10 @@ async function driveLogicalIndexWork(
     const broadEq = eq(new PropRef([`broad`]), new Value(1))
     const selEq = eq(new PropRef([`sel`]), new Value(1))
     const broadRange = gt(new PropRef([`rank`]), new Value(1))
+    const narrowRange = lte(
+      new PropRef([`rank`]),
+      new Value(narrowBound(history)),
+    )
     const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
       eq(new PropRef([`arm`]), new Value(arm)),
     )
@@ -10988,8 +11005,15 @@ async function driveLogicalIndexWork(
       'and-range-eighth': and(broadRange, selEq),
       'and-narrow-range': and(
         eq(new PropRef([`tenth`]), new Value(0)),
-        lte(new PropRef([`rank`]), new Value(narrowBound(history))),
+        narrowRange,
       ),
+      'and-two-bounds': and(
+        eq(new PropRef([`tenth`]), new Value(0)),
+        broadRange,
+        narrowRange,
+      ),
+      'and-small-collection': and(selEq, narrowRange),
+      'or-eq-range': or(selEq, narrowRange),
       'or-eq-arms': or(firstOrArm!, secondOrArm!, ...restOrArms),
     }[history.kind]
 
@@ -11041,7 +11065,7 @@ oracleProperty<
   law: {
     statement: `For every indexed AND intersection regardless of conjunct order, optimizeExpressionWithIndexes visits O(min bucket size) keys, and for every indexed OR of eq arms, unioning borrows exact buckets without copying intermediate Sets.`,
     authority: `AGENTS.md Algorithm Efficiency rule and src/utils/index-optimization.ts.`,
-    limits: `Single-collection BTreeIndex lookups with 150..350 broad rows, 2..8 selective rows, and 2..5 OR equality arms. Beside a broad range, also a selective equality of exactly one row in eight; beside a range of 12..18 rows, an equality of one row in ten in 750..1750 rows. A larger equality beside a broad range, and two ranges on different fields, carry no bound.`,
+    limits: `Single-collection BTreeIndex lookups with 150..350 broad rows, 2..8 selective rows, and 2..5 OR equality arms. Beside a broad range, also a selective equality of exactly one row in eight; beside a range of 12..18 rows, an equality of one row in ten in 750..1750 rows, or of 50 rows in 150..350. Two bounds that leave 67..73 rows, beside an equality of 75..175 rows. OR of an equality and a range. A larger equality beside a broad range, and two ranges on different fields, carry no bound.`,
   },
   owns: [`src/utils/index-optimization.ts`],
   histories: {
@@ -11096,6 +11120,21 @@ oracleProperty<
         build: (base) => ({ ...base, kind: `and-narrow-range` }),
       },
       {
+        name: `AND of two bounds on one field`,
+        enters: [`and-two-bounds`],
+        build: (base) => ({ ...base, kind: `and-two-bounds` }),
+      },
+      {
+        name: `AND with a narrow range in a small collection`,
+        enters: [`and-small-collection`],
+        build: (base) => ({ ...base, kind: `and-small-collection` }),
+      },
+      {
+        name: `OR of an equality and a range`,
+        enters: [`or-eq-range`],
+        build: (base) => ({ ...base, kind: `or-eq-range` }),
+      },
+      {
         name: `OR of equality arms`,
         enters: [`or-eq-arms`],
         build: (base) => ({
@@ -11122,20 +11161,40 @@ oracleProperty<
         maxSetAddOps: totalMatched + 12,
       }
     }
+    const { selected } = logicalIndexRows(history)
+    const bound = narrowBound(history)
+    if (history.kind === `or-eq-range`) {
+      // Every row that passes the equality also passes the range, so the
+      // union holds the range's rows once each. It reads the equality's
+      // bucket in place, and gathers the range's keys before it joins them.
+      return {
+        rows: ids(1, bound),
+        maxKeys: bound,
+        maxSetHasOps: selected + bound * 2 + 12,
+        maxSetAddOps: selected + bound * 2 + 8,
+      }
+    }
     // The smaller side of the AND bounds the read, never the broad one.
-    const narrow = history.kind === `and-narrow-range`
-    const smaller = narrow
-      ? narrowBound(history)
-      : logicalIndexRows(history).selected
-    // Both equalities hold for ids 1 to `smaller`. The broad range drops id 1.
-    const equalitiesOnly =
-      history.kind === `and-broad-first` ||
-      history.kind === `and-selective-first`
+    const [rows, smaller] = (
+      {
+        'and-broad-first': [ids(1, selected), selected],
+        'and-selective-first': [ids(1, selected), selected],
+        // The broad range drops id 1.
+        'and-range-first': [ids(2, selected), selected],
+        'and-range-last': [ids(2, selected), selected],
+        'and-nested-range': [ids(2, selected), selected],
+        'and-range-eighth': [ids(2, selected), selected],
+        'and-narrow-range': [[10], bound],
+        'and-two-bounds': [ids(1, bound).filter((id) => id % 10 === 0), bound],
+        'and-small-collection': [ids(1, bound), bound],
+      } satisfies Record<string, [Array<number>, number]>
+    )[history.kind]
     return {
-      rows: narrow ? [10] : ids(equalitiesOnly ? 1 : 2, smaller),
+      rows,
       maxKeys: smaller,
       maxSetHasOps: smaller * 4 + 12,
-      maxSetAddOps: smaller * 2 + 12,
+      // One read of the smaller side, and one fresh Set for the result.
+      maxSetAddOps: smaller + rows.length + 8,
     }
   },
   driver: (history, observe) => driveLogicalIndexWork(history, observe, false),
