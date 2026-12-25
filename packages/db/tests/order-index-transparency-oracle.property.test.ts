@@ -33,12 +33,13 @@ import { fc } from '@fast-check/vitest'
 import { describe } from 'vitest'
 import { createCollection } from '../src/collection/index.js'
 import { BTreeIndex } from '../src/indexes/btree-index.js'
+import { readExactBucket } from '../src/indexes/index-runtime.js'
 import { Func, PropRef, Value } from '../src/query/ir.js'
 import { mockSyncCollectionOptions } from './utils'
 import { oracleProperty, pass, violation } from './oracle-config.js'
 import type { BasicExpression } from '../src/query/ir.js'
 
-type Row = { priority: number; group: `x` | `y` }
+type Row = { priority: number; group: `x` | `y` | `z` }
 
 const keyOf = (row: Row) => `r${row.priority}`
 
@@ -47,7 +48,7 @@ type Transparency = {
   direction: `asc` | `desc`
   /** The physical direction of the BTree index on `priority`. */
   indexDirection: `asc` | `desc`
-  whereGroup: `x` | null
+  whereGroup: `x` | `z` | null
   limit: number | undefined
 }
 
@@ -59,6 +60,8 @@ type Reads = {
   unindexed: Read
   /** Row reads each route served during the read, after the setup. */
   rowReads: { indexed: number; unindexed: number }
+  /** Exact-bucket lookups the indexed read made: the selective bypass ran. */
+  bucketLookups: number
 }
 
 const limitArb = fc.oneof(
@@ -68,10 +71,18 @@ const limitArb = fc.oneof(
   fc.integer({ min: 1, max: 8 }),
 )
 
+// `z` is rare, so a filter on it can select a bucket under the bypass cap of
+// size / 8 (see change-events.ts), while `x` and `y` are too large to qualify.
 const rowsArb: fc.Arbitrary<Array<Row>> = fc.uniqueArray(
   fc.record({
     priority: fc.integer({ min: -30, max: 30 }),
-    group: fc.constantFrom(`x` as const, `y` as const),
+    group: fc.constantFrom(
+      `x` as const,
+      `y` as const,
+      `x` as const,
+      `y` as const,
+      `z` as const,
+    ),
   }),
   { selector: (row) => row.priority, minLength: 1, maxLength: 40 },
 )
@@ -80,13 +91,25 @@ const transparencyArb: fc.Arbitrary<Transparency> = fc.record({
   rows: rowsArb,
   direction: fc.constantFrom(`asc` as const, `desc` as const),
   indexDirection: fc.constantFrom(`asc` as const, `desc` as const),
-  whereGroup: fc.constantFrom(null, `x` as const),
+  whereGroup: fc.constantFrom(null, `x` as const, `z` as const),
   limit: limitArb,
 })
 
 const fixedRows: Array<Row> = Array.from({ length: 12 }, (_, i) => ({
   priority: i - 4,
   group: i % 3 === 0 ? (`x` as const) : (`y` as const),
+}))
+
+// Forty rows, two of them `z`: the `z` bucket (2) fits under size / 8 (5), so
+// an indexed read filtered on `z` takes the selective bypass.
+const smallBucketRows: Array<Row> = Array.from({ length: 40 }, (_, i) => ({
+  priority: i - 20,
+  group:
+    i === 7 || i === 30
+      ? (`z` as const)
+      : i % 2 === 0
+        ? (`x` as const)
+        : (`y` as const),
 }))
 
 // The model's own window count: halves round away from zero. A limit that is
@@ -129,7 +152,12 @@ function build(id: string, history: Transparency, indexed: boolean) {
   return collection
 }
 
-/** Counts the row reads that a collection serves from this call on. */
+/**
+ * Counts the row reads that a collection serves from this call on: each public
+ * read method, and each stored-row scan at the source, which an unindexed
+ * snapshot takes through `_state.visitEntriesPassing` rather than through the
+ * public methods.
+ */
 function countRowReads(collection: ReturnType<typeof build>): () => number {
   let reads = 0
   const get = collection.get.bind(collection)
@@ -152,14 +180,44 @@ function countRowReads(collection: ReturnType<typeof build>): () => number {
     reads++
     return has(key)
   }
+  const state = (
+    collection as unknown as {
+      _state: { visitEntriesPassing: (...args: Array<unknown>) => unknown }
+    }
+  )._state
+  const visit = state.visitEntriesPassing.bind(state)
+  state.visitEntriesPassing = (...args) => {
+    reads++
+    return visit(...args)
+  }
   return () => reads
+}
+
+/** Counts the exact-bucket lookups that every index of a collection serves. */
+function countBucketLookups(
+  collection: ReturnType<typeof build>,
+): () => number {
+  let lookups = 0
+  for (const index of collection.indexes.values()) {
+    const counted = index as unknown as {
+      [readExactBucket]?: (value: unknown) => unknown
+    }
+    const lookup = counted[readExactBucket]
+    if (!lookup) continue
+    counted[readExactBucket] = (value: unknown) => {
+      lookups++
+      return lookup.call(index, value)
+    }
+  }
+  return () => lookups
 }
 
 function readKeys(
   collection: ReturnType<typeof build>,
   history: Transparency,
-): { read: Read; rowReads: number } {
+): { read: Read; rowReads: number; bucketLookups: number } {
   const rowReads = countRowReads(collection)
+  const bucketLookups = countBucketLookups(collection)
   const where: BasicExpression<boolean> | undefined =
     history.whereGroup === null
       ? undefined
@@ -184,11 +242,13 @@ function readKeys(
     return {
       read: { threw: error instanceof Error ? error.name : String(error) },
       rowReads: rowReads(),
+      bucketLookups: bucketLookups(),
     }
   }
   return {
     read: changes === undefined ? [] : changes.map((change) => change.key),
     rowReads: rowReads(),
+    bucketLookups: bucketLookups(),
   }
 }
 
@@ -198,7 +258,7 @@ describe(`Ordering index transparency oracle`, () => {
     law: {
       statement: `For every ordered currentStateAsChanges read on a collection with a BTree orderBy index in either physical direction, the returned keys equal the keys the same read returns without that index: the first limit live rows matching the where clause in the requested direction, where the limit is a window count: a fraction rounds with halves away from zero, no limit returns every row, and a limit that rounds below zero, NaN, an infinity, or 2^63 or more throws RangeError before any row is read, on both routes.`,
       authority: `Index transparency for ordered reads: cursor.selective-ordered-snapshot (cursor-oracle.property.test.ts) states that an index preserves ordered-read results. The limit rule is the window count of currentStateAsChanges (changeset snapshot-limit-window-count, #2571) as documented on CurrentStateAsChangesOptions.limit in packages/db/src/types.ts, which names 2^63 as a rejected count.`,
-      limits: `Single numeric orderBy with nulls first, 1..40 rows with distinct priorities in -30..30, an optional eq filter on group, a BTree index in either physical direction (a read against the other direction is served by a ReverseIndex), and limits undefined, NaN, -1, Infinity, 2^63, 0, 0.4, 1.5, 2.5, 3.49 or 1..8. Tie order is outside this law. Index use is not probed; the reach states rely on the public path taking the route the plan names for these shapes, checked by the mutant on findIndexForField.`,
+      limits: `Single numeric orderBy with nulls first, 1..40 rows with distinct priorities in -30..30, an optional eq filter on group in x, z (z rare, so the bypass takes it only under the size / 8 cap), a BTree index in either physical direction (a read against the other direction is served by a ReverseIndex), and limits undefined, NaN, -1, Infinity, 2^63, 0, 0.4, 1.5, 2.5, 3.49 or 1..8. Tie order is outside this law (rows have distinct priorities). Route coverage is limited: the selective bypass is observed by its exact-bucket lookup on the where index (reach state "selective bypass lookup"), and a bypass that returns wrong keys is caught by the keys law. No law observes the choice between the index walk and a ReverseIndex, or whether an index serves the read: a route change that keeps the keys equal is not checked here. Row reads are counted at the source, through the public methods and _state.visitEntriesPassing.`,
     },
     owns: [
       `src/collection/change-events.ts`,
@@ -217,6 +277,7 @@ describe(`Ordering index transparency oracle`, () => {
         `indexed descending limit`,
         `reverse index descending limit`,
         `window count at 2^63`,
+        `selective bypass lookup`,
       ],
       constructed: [
         {
@@ -292,6 +353,30 @@ describe(`Ordering index transparency oracle`, () => {
           }),
         },
         {
+          name: `selective bypass with a small bucket`,
+          enters: [`selective bypass lookup`],
+          build: (base): Transparency => ({
+            ...base,
+            rows: smallBucketRows,
+            direction: `asc`,
+            indexDirection: `asc`,
+            whereGroup: `z`,
+            limit: undefined,
+          }),
+        },
+        {
+          name: `selective bypass with a small bucket in descending order`,
+          enters: [`selective bypass lookup`],
+          build: (base): Transparency => ({
+            ...base,
+            rows: smallBucketRows,
+            direction: `desc`,
+            indexDirection: `asc`,
+            whereGroup: `z`,
+            limit: 1,
+          }),
+        },
+        {
           name: `window count at 2^63`,
           enters: [`window count at 2^63`],
           build: (base): Transparency => ({
@@ -338,10 +423,14 @@ describe(`Ordering index transparency oracle`, () => {
         build(`transparency-scan-${token}`, history, false),
         history,
       )
+      // Reach is route-level: the selective bypass ran only when the indexed
+      // read looked up an exact bucket of its where index.
+      if (indexed.bucketLookups > 0) observe(`reach`, `selective bypass lookup`)
       observe(`result`, {
         indexed: indexed.read,
         unindexed: unindexed.read,
         rowReads: { indexed: indexed.rowReads, unindexed: unindexed.rowReads },
+        bucketLookups: indexed.bucketLookups,
       } satisfies Reads)
     },
     check: (_history, trace, expected) => {
@@ -402,6 +491,23 @@ describe(`Ordering index transparency oracle`, () => {
                   value: {
                     ...(entry.value as Reads),
                     rowReads: { indexed: 1, unindexed: 0 },
+                  },
+                }
+              : entry,
+          ),
+      },
+      {
+        name: `rejects an unindexed read that scans stored rows before throwing`,
+        history: { constructed: `indexed NaN limit` },
+        law: `invalid limit reads no row`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `result`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as Reads),
+                    rowReads: { indexed: 0, unindexed: 1 },
                   },
                 }
               : entry,
