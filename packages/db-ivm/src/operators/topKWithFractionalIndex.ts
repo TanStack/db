@@ -79,17 +79,14 @@ export class TopKWithFractionalIndexOperator<
       for (const state of this.#groups.values()) {
         const start = Math.max(0, this.#offset)
         const end = Math.min(this.#offset + this.#limit, state[0].length)
-        if (!groupKeyFn && counts) {
-          let rank = start
-          // Predicate callbacks may replace this group's array. Read it live,
-          // but never exceed the captured window capacity or follow a new group.
-          while (
-            rank < Math.min(end, state[0].length) &&
-            counts(state[0][rank]![1])
+        // The predicate holds for a prefix of the window, so bisect to its
+        // end. A slice keeps a predicate that changes rows from moving it.
+        if (!groupKeyFn && counts)
+          return binarySearch(
+            state[0].slice(start, end),
+            counts,
+            ([, value], holds) => (holds(value) ? -1 : 1),
           )
-            rank++
-          return rank - start
-        }
         size += Math.max(0, end - start)
       }
       return size
