@@ -228,7 +228,7 @@ export function currentStateAsChanges<
               Math.floor(collectionSize / 8),
               limit === undefined ? Infinity : Math.max(limit * 2, 16),
             )
-            const selectiveKeys = lookupSelectiveKeys(
+            const selectiveKeys = lookupSelectiveNonOrderByKeys(
               options.where,
               collection,
               fieldPath,
@@ -430,10 +430,10 @@ export function createFilteredCallback<
 
 /**
  * Keys of a selective indexed `eq`/`in` conjunct on a field other than the
- * order field, if any, or undefined when no conjunct is selective enough: at
- * most `maxKeys` keys.
+ * order field, or undefined when no conjunct is selective enough: at most
+ * `maxKeys` keys.
  */
-export function lookupSelectiveKeys<
+function lookupSelectiveNonOrderByKeys<
   T extends object,
   TKey extends string | number,
 >(
