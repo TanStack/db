@@ -507,7 +507,7 @@ function isRedundantSubquery(query: QueryIR): boolean {
  * // Output: [eq(a, 1), gt(b, 2), eq(c, 3)]
  * ```
  */
-function splitAndClauses(
+export function splitAndClauses(
   whereClauses: Array<Where>,
 ): Array<BasicExpression<boolean>> {
   const result: Array<BasicExpression<boolean>> = []

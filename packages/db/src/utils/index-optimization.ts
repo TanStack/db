@@ -19,6 +19,7 @@ import { DEFAULT_COMPARE_OPTIONS } from '../utils.js'
 import { ReverseIndex } from '../indexes/reverse-index.js'
 import { hasVirtualPropPath } from '../virtual-props.js'
 import { createFilterFunctionFromExpression } from '../collection/change-events.js'
+import { splitAndClauses } from '../query/optimizer.js'
 import {
   readExactBucket,
   reversedRangeOperation,
@@ -33,7 +34,7 @@ import type {
   RangeOperation,
 } from '../indexes/base-index.js'
 import type { RangeQueryOptions } from '../indexes/btree-index.js'
-import type { BasicExpression } from '../query/ir.js'
+import type { BasicExpression, Func } from '../query/ir.js'
 import type { CollectionLike } from '../types.js'
 import type { CollectionImpl } from '../collection/index.js'
 
@@ -168,19 +169,9 @@ function findPredicateIndex<T extends object, TKey extends string | number>(
  */
 function intersectSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
   const result = new Set<T>()
-  if (sets.length === 0) return result
-  let smallestIndex = 0
-  for (let i = 1; i < sets.length; i++) {
-    if (sets[i]!.size < sets[smallestIndex]!.size) smallestIndex = i
-  }
-  const smallest = sets[smallestIndex]!
-  if (smallest.size === 0) return result
-  keys: for (const key of smallest.keys()) {
-    for (let index = 0; index < sets.length; index++) {
-      if (index !== smallestIndex && !sets[index]!.has(key)) continue keys
-    }
-    result.add(key)
-  }
+  const [smallest, ...others] = sets.sort((a, b) => a.size - b.size)
+  for (const key of smallest!.keys())
+    if (others.every((set) => set.has(key))) result.add(key)
   return result
 }
 
@@ -189,11 +180,7 @@ function intersectSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
  */
 function unionSets<T>(sets: Array<KeyBucket<T>>): Set<T> {
   const result = new Set<T>()
-  for (const set of sets) {
-    for (const item of set.keys()) {
-      result.add(item)
-    }
-  }
+  for (const set of sets) for (const item of set.keys()) result.add(item)
   return result
 }
 
@@ -310,20 +297,22 @@ function optimizeQueryRecursive<T extends object, TKey extends string | number>(
   if (name === `and` || name === `or`) {
     return optimizeLogicalExpression(expression, collection)
   }
-  if (
-    name === `eq` ||
-    name === `in` ||
-    Object.hasOwn(reversedRangeOperation, name)
-  ) {
+  if (name === `eq` || name === `in` || isRangeComparison(expression)) {
     return optimizeIndexedComparison(expression, collection, borrowBucket)
   }
   return undefined
 }
 
+function isRangeComparison(expression: BasicExpression): boolean {
+  return (
+    expression.type === `func` &&
+    Object.hasOwn(reversedRangeOperation, expression.name)
+  )
+}
+
 function comparisonOperands(expression: BasicExpression) {
   if (expression.type !== `func` || expression.args.length !== 2) return
-  const left = expression.args[0]!
-  const right = expression.args[1]!
+  const [left, right] = expression.args as [BasicExpression, BasicExpression]
   if (left.type === `ref` && right.type === `val`) {
     return { field: left, literal: right, reversed: false }
   }
@@ -337,7 +326,12 @@ function comparisonOperands(expression: BasicExpression) {
  * Result of compound range optimization, including which AND arguments
  * were covered by the range query so the caller can process the rest.
  */
-interface CompoundRangeResult<TKey> extends IndexedMatch<TKey> {
+interface CompoundRangeResult<TKey> {
+  /**
+   * Either physical end can hold nullish rows, so the complete WHERE
+   * predicate judges range membership after the index narrows it.
+   */
+  matchingKeys: Set<TKey>
   coveredArgIndices: Set<number>
 }
 
@@ -349,19 +343,17 @@ function optimizeCompoundRangeQuery<
   T extends object,
   TKey extends string | number,
 >(
-  expression: Extract<BasicExpression, { type: `func` }>,
+  conjuncts: Array<BasicExpression>,
   collection: CollectionLike<T, TKey>,
 ): CompoundRangeResult<TKey> | undefined {
   const fieldOperations = new Map<
     string,
     Array<{ operation: RangeOperation; value: unknown; argIndex: number }>
   >()
-  for (const [argIndex, arg] of expression.args.entries()) {
-    if (arg.type !== `func` || !Object.hasOwn(reversedRangeOperation, arg.name))
-      continue
-    const operands = comparisonOperands(arg)
+  for (const [argIndex, arg] of conjuncts.entries()) {
+    const operands = isRangeComparison(arg) && comparisonOperands(arg)
     if (!operands) continue
-    const name = arg.name as RangeOperation
+    const name = (arg as Func).name as RangeOperation
     // Preserve segment boundaries: [`a.b`] and [`a`, `b`] are distinct.
     const fieldKey = JSON.stringify(operands.field.path)
     let operations = fieldOperations.get(fieldKey)
@@ -429,20 +421,12 @@ function optimizeCompoundRangeQuery<
     )
     if (!index) continue
 
-    // A nullish operand is UNKNOWN for every row (func-evaluators.ts,
-    // compileComparison), so no row can satisfy the conjunction.
-    if (operations.some((op) => !isExactComparisonValue(op.value)))
-      return {
-        matchingKeys: new Set(),
-        isExact: false,
-        coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
-      }
-
-    // Either physical end can hold nullish rows, so the complete WHERE
-    // predicate judges range membership after the index narrows it.
     return {
-      matchingKeys: index.rangeQuery(rangeOptions),
-      isExact: false,
+      // A nullish operand is UNKNOWN for every row (func-evaluators.ts,
+      // compileComparison), so no row can satisfy the conjunction.
+      matchingKeys: operations.every((op) => isExactComparisonValue(op.value))
+        ? index.rangeQuery(rangeOptions)
+        : new Set(),
       coveredArgIndices: new Set(operations.map((op) => op.argIndex)),
     }
   }
@@ -529,33 +513,43 @@ function optimizeLogicalExpression<
 ): IndexedMatch<TKey> | undefined {
   const matchingSets: Array<KeyBucket<TKey>> = []
   const conjunction = expression.name === `and`
+  // Ranges come last: an index reports an equality's size without reading its
+  // keys, but must gather a range's keys, which can be every row.
+  const args = conjunction
+    ? splitAndClauses([expression as BasicExpression<boolean>]).sort(
+        (a, b) => +isRangeComparison(a) - +isRangeComparison(b),
+      )
+    : expression.args
+  const { size } = collection as { size?: number }
   let coveredArgIndices: Set<number> | undefined
   let isExact = true
 
-  if (expression.args.length >= 2) {
-    if (conjunction) {
-      const range = optimizeCompoundRangeQuery(expression, collection)
-      if (range) {
-        matchingSets.push(range.matchingKeys)
-        coveredArgIndices = range.coveredArgIndices
-        isExact = range.isExact
+  for (const [index, arg] of args.entries()) {
+    if (conjunction && isRangeComparison(arg)) {
+      // The caller rechecks an inexact result, and rechecking a few rows costs
+      // less than reading another range.
+      isExact = false
+      if (matchingSets.some((keys) => keys.size <= Math.min(size! / 8, 64)))
+        break
+      if (!coveredArgIndices) {
+        const range = optimizeCompoundRangeQuery(args, collection)
+        coveredArgIndices = range?.coveredArgIndices ?? new Set()
+        if (range) matchingSets.push(range.matchingKeys)
       }
+      if (coveredArgIndices.has(index)) continue
     }
-    for (const [index, arg] of expression.args.entries()) {
-      if (coveredArgIndices?.has(index)) continue
-      // Both intersectSets and unionSets build a fresh Set, so either logical
-      // combiner can safely borrow exact equality buckets without copying them.
-      const result = optimizeQueryRecursive(arg, collection, true)
-      if (result) {
-        matchingSets.push(result.matchingKeys)
-        isExact &&= result.isExact
-      } else if (conjunction) {
-        // A partially indexed intersection is a superset. A partially
-        // indexed union could miss rows, so it requires a full scan.
-        isExact = false
-      } else {
-        return
-      }
+    // Both intersectSets and unionSets build a fresh Set, so either logical
+    // combiner can safely borrow exact equality buckets without copying them.
+    const result = optimizeQueryRecursive(arg, collection, true)
+    if (result) {
+      matchingSets.push(result.matchingKeys)
+      isExact &&= result.isExact
+    } else if (conjunction) {
+      // A partially indexed intersection is a superset. A partially
+      // indexed union could miss rows, so it requires a full scan.
+      isExact = false
+    } else {
+      return
     }
   }
 
