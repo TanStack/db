@@ -465,7 +465,14 @@ export class OfflineExecutor {
     }
 
     try {
-      this.executor.assertHealthy()
+      // Stay synchronous while healthy: an extra microtask here would widen
+      // the window between the leadership check and the outbox write.
+      if (this.executor.isStopped) {
+        await this.executor.recover()
+        if (this.disposed || !this.isLeaderState) {
+          throw new NonRetriableError(`Offline transaction was not admitted`)
+        }
+      }
       await this.outbox.add(transaction)
       // A shared queue error belongs to its execution, not every caller
       // that durably admitted a transaction. Per-ID signals settle callers.
