@@ -241,6 +241,7 @@ type CompileQueryArgs = [
   // An enclosing windowed query or findOne can drop this include's parents.
   ancestorHasTopK?: boolean,
   parentRuntime?: IncludesRuntime,
+  skipInitialSources?: Set<string>,
 ]
 
 export function compileQuery(...args: CompileQueryArgs): CompilationResult {
@@ -279,6 +280,7 @@ function compileQueryInternal(
     childCorrelationField,
     ancestorHasTopK = false,
     parentRuntime,
+    skipInitialSources,
   ]: CompileQueryArgs,
   scopeValidated: boolean,
   isCollectionRoot = false,
@@ -474,6 +476,7 @@ function compileQueryInternal(
       sourceIncludes,
       parentKeyStream,
       parentRuntime,
+      skipInitialSources,
     )
   }
 

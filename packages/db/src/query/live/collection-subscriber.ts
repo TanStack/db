@@ -186,10 +186,18 @@ export class CollectionSubscriber<
       )
     } else {
       // Lazy sources load only the subsets demanded by the compiled graph.
-      const includeInitialState =
-        (this.collection.config.syncMode !== `on-demand` ||
-          this.collectionConfigBuilder.query.limit !== 0) &&
-        !this.collectionConfigBuilder.isLazySource(this.sourceId)
+      // Index-backed eager join sources probe the Collection index directly
+      // and subscribe with includeInitialState: false for future deltas only.
+      const isSkipInitial = this.collectionConfigBuilder.isSkipInitialSource(
+        this.sourceId,
+      )
+      const includeInitialState: boolean | undefined = isSkipInitial
+        ? false
+        : (this.collection.config.syncMode !== `on-demand` ||
+              this.collectionConfigBuilder.query.limit !== 0) &&
+            !this.collectionConfigBuilder.isLazySource(this.sourceId)
+          ? true
+          : undefined
 
       subscription = this.subscribeToMatchingChanges(
         whereExpression,
@@ -290,10 +298,11 @@ export class CollectionSubscriber<
     changes: Iterable<ChangeMessage<any, string | number>>,
   ): void {
     const changesArray = Array.isArray(changes) ? changes : [...changes]
-    const reconciledChanges = reconcileChangesForD2(
-      changesArray,
-      this.sentToD2Rows,
+    const reconciledChanges = this.collectionConfigBuilder.isSkipInitialSource(
+      this.sourceId,
     )
+      ? changesArray
+      : reconcileChangesForD2(changesArray, this.sentToD2Rows)
     // currentSyncState and input are always defined when this method is called
     // (only called from active subscriptions during a sync run)
     const input =
@@ -307,7 +316,7 @@ export class CollectionSubscriber<
 
   private subscribeToMatchingChanges(
     whereExpression: BasicExpression<boolean> | undefined,
-    includeInitialState: boolean,
+    includeInitialState: boolean | undefined,
     onStatusChange: (event: SubscriptionStatusChangeEvent) => void,
     onLoadSubsetResult: (
       result: LoadSubsetRequestResult,
@@ -332,7 +341,7 @@ export class CollectionSubscriber<
     // requestSnapshot uses trackLoadSubsetPromise: false (needed for truncate handling),
     // so we use onLoadSubsetResult to get the promise and track it ourselves.
     const subscription = this.collection.subscribeChanges(sendChanges, {
-      ...(includeInitialState && { includeInitialState }),
+      ...(includeInitialState !== undefined && { includeInitialState }),
       whereExpression,
       onStatusChange,
       onLoadSubsetError,

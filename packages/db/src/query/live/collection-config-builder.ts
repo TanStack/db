@@ -269,6 +269,9 @@ export class CollectionConfigBuilder<
   lazySourcesCallbacks = createSourceRecord<LazyCollectionCallbacks>()
   // Set of opaque source IDs that are lazy (don't load initial state)
   readonly lazySources = new Set<string>()
+  // Set of opaque source IDs backed directly by an eager Collection index
+  // (subscribe for future deltas only via includeInitialState: false).
+  readonly skipInitialSources = new Set<string>()
   private readonly activeDemands = new Map<
     string,
     {
@@ -595,6 +598,10 @@ export class CollectionConfigBuilder<
 
   isLazySource(sourceId: string): boolean {
     return this.lazySources.has(sourceId)
+  }
+
+  isSkipInitialSource(sourceId: string): boolean {
+    return this.skipInitialSources.has(sourceId)
   }
 
   beginDemand(planId: string, pending = false): number {
@@ -1150,6 +1157,7 @@ export class CollectionConfigBuilder<
 
     // Reset lazy source alias state
     this.lazySources.clear()
+    this.skipInitialSources.clear()
     for (const demand of this.activeDemands.values()) {
       demand.participant?.reject(new LoadSubsetOperationAbortedError())
     }
@@ -1195,6 +1203,13 @@ export class CollectionConfigBuilder<
           windowFn(this.currentWindow)
         }
       },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      this.skipInitialSources,
     )
 
     // Includes bring the materializer. A joined query with a custom key

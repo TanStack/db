@@ -61,6 +61,23 @@ import type { IStreamBuilder, KeyValue, PipedOperator } from '../types.js'
 export type JoinType = `inner` | `left` | `right` | `full` | `anti`
 
 /**
+ * External post-delta index backing for one side of a join.
+ * When supplied, JoinOperator probes this backing directly instead of
+ * maintaining a duplicate in-memory Index copy for that side.
+ */
+export type JoinSideBacking<K, V> = {
+  /** Return all live `[value, multiplicity]` entries for `key` in post-delta state. */
+  lookup: (key: K, sampleValue?: unknown) => Array<[V, number]>
+  /** Return total consolidated multiplicity for `key` in post-delta state. */
+  count: (key: K, sampleValue?: unknown) => number
+}
+
+export type JoinOptions<K, V1, V2> = {
+  backingA?: JoinSideBacking<K, V1>
+  backingB?: JoinSideBacking<K, V2>
+}
+
+/**
  * Operator that joins two input streams using direct join algorithms
  */
 export class JoinOperator<K, V1, V2> extends BinaryOperator<
@@ -69,25 +86,67 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
   #indexA = new Index<K, V1>()
   #indexB = new Index<K, V2>()
   #mode: JoinType
+  #backingA: JoinSideBacking<K, V1> | undefined
+  #backingB: JoinSideBacking<K, V2> | undefined
 
   constructor(
     inputA: DifferenceStreamReader<[K, V1]>,
     inputB: DifferenceStreamReader<[K, V2]>,
     output: DifferenceStreamWriter<any>,
     mode: JoinType = `inner`,
+    options?: JoinOptions<K, V1, V2>,
   ) {
     super(inputA, inputB, output)
     this.#mode = mode
+    this.#backingA = options?.backingA
+    this.#backingB = options?.backingB
   }
 
   run(): void {
+    const messagesA = this.inputAMessages() as Array<MultiSet<[K, V1]>>
+    const messagesB = this.inputBMessages() as Array<MultiSet<[K, V2]>>
+    const backingA = this.#backingA
+    const backingB = this.#backingB
+    const mode = this.#mode
+
+    // Fast path: right side is externally index-backed and only a single
+    // left-side MultiSet arrived (no right-side deltas). Probe backingB
+    // directly without allocating a deltaA Index or running deep comparisons.
+    if (backingB && messagesB.length === 0 && messagesA.length === 1) {
+      const inner = messagesA[0]!.getInner()
+      if (inner.length === 0) return
+      const out: Array<[[K, [V1 | null, V2 | null]], number]> = []
+      const indexA = this.#indexA
+      const emitLeftNull = mode === `left` || mode === `full`
+      for (const [[key, value], multiplicity] of inner) {
+        if (multiplicity === 0) continue
+        if (mode === `anti`) {
+          if (backingB.count(key, value) === 0) {
+            out.push([[key, [value, null]], multiplicity])
+          }
+        } else {
+          const matched = backingB.lookup(key, value)
+          if (matched.length > 0) {
+            for (const [bVal, bMult] of matched) {
+              out.push([[key, [value, bVal]], multiplicity * bMult])
+            }
+          } else if (emitLeftNull) {
+            out.push([[key, [value, null]], multiplicity])
+          }
+        }
+        if (!backingA) {
+          indexA.addValue(key, [value, multiplicity])
+        }
+      }
+      if (out.length > 0) {
+        this.output.sendData(new MultiSet(out))
+      }
+      return
+    }
+
     // Build deltas from input messages
-    const deltaA = Index.fromMultiSets<K, V1>(
-      this.inputAMessages() as Array<MultiSet<[K, V1]>>,
-    )
-    const deltaB = Index.fromMultiSets<K, V2>(
-      this.inputBMessages() as Array<MultiSet<[K, V2]>>,
-    )
+    const deltaA = Index.fromMultiSets<K, V1>(messagesA)
+    const deltaB = Index.fromMultiSets<K, V2>(messagesB)
 
     // Early-out if nothing changed
     if (deltaA.size === 0 && deltaB.size === 0) return
@@ -95,57 +154,140 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     const results = new MultiSet<[K, [V1 | null, V2 | null]]>()
     const indexA = this.#indexA
     const indexB = this.#indexB
+    let needsConsolidate = false
 
-    // All three terms and both outer sides see the pre-append indexes.
-    const mode = this.#mode
+    // When a side is externally backed, its probe sees post-delta state (S_new).
+    // ΔA⋈B_old + A_old⋈ΔB + ΔA⋈ΔB = ΔA⋈B_have + A_have⋈ΔB + coeff*(ΔA⋈ΔB),
+    // where coeff = 1 - (+!!backingA) - (+!!backingB).
     if (mode !== `anti`) {
-      deltaA.join(indexB, results)
-      indexA.join(deltaB, results)
-      deltaA.join(deltaB, results)
+      if (deltaA.size > 0) {
+        if (backingB) joinDeltaWithBacking(deltaA, backingB, false, results)
+        else deltaA.join(indexB, results)
+      }
+      if (deltaB.size > 0) {
+        if (backingA) joinDeltaWithBacking(deltaB, backingA, true, results)
+        else indexA.join(deltaB, results)
+      }
+      if (deltaA.size > 0 && deltaB.size > 0) {
+        const coeff = 1 - (backingA ? 1 : 0) - (backingB ? 1 : 0)
+        if (coeff === 1) {
+          deltaA.join(deltaB, results)
+        } else if (coeff === -1) {
+          const neg = deltaA.join(deltaB)
+          const target = results.getInner()
+          for (const [pair, mult] of neg.getInner()) {
+            target.push([pair, -mult])
+          }
+          needsConsolidate = true
+        }
+      }
     }
-    if (mode === `left` || mode === `full` || mode === `anti`)
-      emitOuterResults(deltaA, indexA, deltaB, indexB, results, true)
-    if (mode === `right` || mode === `full`)
-      emitOuterResults(deltaB, indexB, deltaA, indexA, results, false)
+    if (mode === `left` || mode === `full` || mode === `anti`) {
+      if (
+        emitOuterResults(
+          deltaA,
+          indexA,
+          backingA,
+          deltaB,
+          indexB,
+          backingB,
+          results,
+          true,
+        )
+      ) {
+        needsConsolidate = true
+      }
+    }
+    if (mode === `right` || mode === `full`) {
+      if (
+        emitOuterResults(
+          deltaB,
+          indexB,
+          backingB,
+          deltaA,
+          indexA,
+          backingA,
+          results,
+          false,
+        )
+      ) {
+        needsConsolidate = true
+      }
+    }
 
-    // An empty side can keep the delta itself.
-    if (indexA.size === 0) this.#indexA = deltaA
-    else indexA.append(deltaA)
-    if (indexB.size === 0) this.#indexB = deltaB
-    else indexB.append(deltaB)
+    // Update retained in-memory indexes only for non-backed sides.
+    if (!backingA) {
+      if (indexA.size === 0) this.#indexA = deltaA
+      else indexA.append(deltaA)
+    }
+    if (!backingB) {
+      if (indexB.size === 0) this.#indexB = deltaB
+      else indexB.append(deltaB)
+    }
 
     // Send results
-    if (results.getInner().length > 0) {
-      this.output.sendData(results)
+    const finalResults = needsConsolidate ? results.consolidate() : results
+    if (finalResults.getInner().length > 0) {
+      this.output.sendData(finalResults)
+    }
+  }
+}
+
+function joinDeltaWithBacking<K, VOuter, VInner>(
+  delta: Index<K, VOuter>,
+  backing: JoinSideBacking<K, VInner>,
+  swap: boolean,
+  results: MultiSet<any>,
+): void {
+  const out = results.getInner()
+  for (const key of delta.keys()) {
+    const outerEntries = delta.get(key)
+    if (outerEntries.length === 0) continue
+    const innerEntries = backing.lookup(key, outerEntries[0]![0])
+    if (innerEntries.length === 0) continue
+    for (const [outerVal, outerMult] of outerEntries) {
+      for (const [innerVal, innerMult] of innerEntries) {
+        out.push([
+          [key, swap ? [innerVal, outerVal] : [outerVal, innerVal]],
+          outerMult * innerMult,
+        ])
+      }
     }
   }
 }
 
 /**
  * Emit the null-extended rows of one side of an outer join. `delta` and
- * `index` hold that side's rows, and `otherDelta` and `otherIndex` hold the
- * rows that would match them. With `left`, the side is the left input, so its
- * row comes first in the result pair.
+ * `index`/`backing` hold that side's rows, and `otherDelta` and
+ * `otherIndex`/`otherBacking` hold the rows that would match them. With `left`,
+ * the side is the left input, so its row comes first in the result pair.
+ * Returns true when subtracted post-delta entries require consolidation.
  */
 function emitOuterResults<K, V>(
   delta: Index<K, V>,
   index: Index<K, V>,
+  backing: JoinSideBacking<K, V> | undefined,
   otherDelta: Index<K, unknown>,
   otherIndex: Index<K, unknown>,
+  otherBacking: JoinSideBacking<K, unknown> | undefined,
   results: MultiSet<any>,
   left: boolean,
-): void {
+): boolean {
+  let needsConsolidate = false
   const add = (key: K, value: V, multiplicity: number) =>
     results.add([key, left ? [value, null] : [null, value]], multiplicity)
 
   // Emit unmatched rows from this side's delta
   for (const key of delta.keys()) {
-    const finalMultiplicity =
-      otherIndex.getConsolidatedMultiplicity(key) +
-      otherDelta.getConsolidatedMultiplicity(key)
+    const entries = delta.get(key)
+    if (entries.length === 0) continue
+    const finalMultiplicity = otherBacking
+      ? otherBacking.count(key, entries[0]![0])
+      : otherIndex.getConsolidatedMultiplicity(key) +
+        otherDelta.getConsolidatedMultiplicity(key)
 
     if (finalMultiplicity === 0) {
-      for (const [value, multiplicity] of delta.get(key)) {
+      for (const [value, multiplicity] of entries) {
         add(key, value, multiplicity)
       }
     }
@@ -153,28 +295,53 @@ function emitOuterResults<K, V>(
 
   // Handle presence transitions from the other side's changes
   for (const key of otherDelta.getPresenceKeys()) {
-    const before = otherIndex.getConsolidatedMultiplicity(key)
-    const after = before + otherDelta.getConsolidatedMultiplicity(key)
+    const otherDeltaMult = otherDelta.getConsolidatedMultiplicity(key)
+    let after: number
+    let sampleOther: unknown
+    if (otherBacking) {
+      const otherEntries = otherDelta.get(key)
+      if (otherEntries.length === 0) continue
+      sampleOther = otherEntries[0]![0]
+      after = otherBacking.count(key, sampleOther)
+    } else {
+      after = otherIndex.getConsolidatedMultiplicity(key) + otherDeltaMult
+    }
+    const before = after - otherDeltaMult
 
     // Skip transition handling if presence doesn't flip (both zero or both non-zero)
-    // Note: Index updates happen later regardless - we're only skipping null-extension emissions here
     if ((before === 0) === (after === 0)) continue
 
-    // Determine the type of transition:
-    // - 0 → non-zero: The other side becomes non-empty, this side's rows transition from unmatched to matched
-    //   → RETRACT previously emitted null-extended rows (emit with negative multiplicity)
-    // - non-zero → 0: The other side becomes empty, this side's rows transition from matched to unmatched
-    //   → EMIT new null-extended rows (emit with positive multiplicity)
-    for (const [value, multiplicity] of index.get(key)) {
-      add(key, value, before === 0 ? -multiplicity : multiplicity)
+    const sign = before === 0 ? -1 : 1
+    if (backing) {
+      if (sampleOther === undefined) {
+        const otherEntries = otherDelta.get(key)
+        sampleOther = otherEntries[0]?.[0]
+      }
+      for (const [value, multiplicity] of backing.lookup(key, sampleOther)) {
+        add(key, value, sign * multiplicity)
+      }
+      // backing reflects S_new = S_old + delta; subtract delta to recover S_old.
+      if (delta.has(key)) {
+        for (const [value, multiplicity] of delta.get(key)) {
+          add(key, value, -sign * multiplicity)
+        }
+        needsConsolidate = true
+      }
+    } else {
+      for (const [value, multiplicity] of index.get(key)) {
+        add(key, value, sign * multiplicity)
+      }
     }
   }
+
+  return needsConsolidate
 }
 
 /**
  * Joins two input streams
  * @param other - The other stream to join with
  * @param type - The type of join to perform
+ * @param options - Optional external index backings to avoid duplicating state
  */
 export function join<
   K,
@@ -184,6 +351,7 @@ export function join<
 >(
   other: IStreamBuilder<KeyValue<K, V2>>,
   type: JoinType = `inner`,
+  options?: JoinOptions<K, V1, V2>,
 ): PipedOperator<T, KeyValue<K, [V1 | null, V2 | null]>> {
   return (
     stream: IStreamBuilder<T>,
@@ -200,6 +368,7 @@ export function join<
       other.connectReader(),
       output.writer,
       type,
+      options,
     )
     stream.graph.addOperator(operator)
     return output
