@@ -9,7 +9,7 @@ title: divide
 function divide<T1, T2>(left, right): WithAggregate<DivideReturnType, [T1, T2]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:558](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L558)
+Defined in: [packages/db/src/query/builder/functions.ts:562](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L562)
 
 ## Type Parameters
 

@@ -9,15 +9,9 @@ title: LiveQueryCollectionUtils
 type LiveQueryCollectionUtils = UtilsRecord & object;
 ```
 
-Defined in: [packages/db/src/query/live/collection-config-builder.ts:69](https://github.com/TanStack/db/blob/main/packages/db/src/query/live/collection-config-builder.ts#L69)
+Defined in: [packages/db/src/query/live/collection-config-builder.ts:91](https://github.com/TanStack/db/blob/main/packages/db/src/query/live/collection-config-builder.ts#L91)
 
 ## Type Declaration
-
-### \[LIVE\_QUERY\_INTERNAL\]
-
-```ts
-[LIVE_QUERY_INTERNAL]: LiveQueryInternalUtils;
-```
 
 ### getWindow
 
@@ -62,7 +56,9 @@ or 0 for `.limit(0).findOne()`); an ordered `findOne` has a movable window,
 and an unordered one is a fixed one-row result that accepts only its
 compiled limit at offset 0.
 
-Existing query-shape and reentrancy guards run before limit validation.
+Omitted fields inherit the requested window. SQL NULL resets offset to zero
+or limit to unlimited. Numeric values use PostgreSQL bigint conversion.
+Existing query-shape and reentrancy guards retain their error precedence.
 
 #### Parameters
 
@@ -91,4 +87,4 @@ nor a `findOne`, or an unordered `findOne` would move its offset.
 
 #### Throws
 
-RangeError if the supplied limit is negative and those guards pass.
+RangeError if numeric conversion rejects either bound and the structural guards pass.

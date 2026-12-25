@@ -9,7 +9,7 @@ title: multiply
 function multiply<T1, T2>(left, right): WithAggregate<BinaryNumericReturnType, [T1, T2]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:548](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L548)
+Defined in: [packages/db/src/query/builder/functions.ts:552](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L552)
 
 ## Type Parameters
 

@@ -9,4 +9,4 @@ title: OperatorName
 type OperatorName = typeof operators[number];
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:673](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L673)
+Defined in: [packages/db/src/query/builder/functions.ts:677](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L677)

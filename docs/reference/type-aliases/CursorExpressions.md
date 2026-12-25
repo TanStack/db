@@ -9,7 +9,7 @@ title: CursorExpressions
 type CursorExpressions = object;
 ```
 
-Defined in: [packages/db/src/types.ts:298](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L298)
+Defined in: [packages/db/src/types.ts:299](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L299)
 
 Cursor expressions for pagination, passed separately from the main `where` clause.
 The sync layer can choose to use cursor-based pagination (combining these with the where)
@@ -57,7 +57,6 @@ whereFrom: BasicExpression<boolean>;
 
 Defined in: [packages/db/src/types.ts:305](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L305)
 
-Expression for rows greater than (after) the cursor value.
-Core emits this predicate from the leading order column. Multi-column
-queries load the complete leading-value tie separately instead of
-constructing a composite cursor.
+Expression for rows strictly after the continuation boundary.
+Core uses the leading order column and separately acquires its tie group.
+Core does not construct a composite provider cursor.

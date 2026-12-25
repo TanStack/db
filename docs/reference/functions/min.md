@@ -11,7 +11,7 @@ title: min
 function min<T>(arg): Aggregate<T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:596](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L596)
+Defined in: [packages/db/src/query/builder/functions.ts:600](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L600)
 
 ### Type Parameters
 
@@ -35,7 +35,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:596](https://github.com/
 function min<T>(arg): Aggregate<T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:597](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L597)
+Defined in: [packages/db/src/query/builder/functions.ts:601](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L601)
 
 ### Type Parameters
 
@@ -59,7 +59,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:597](https://github.com/
 function min<T>(arg): Aggregate<ExtractType<T>>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:598](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L598)
+Defined in: [packages/db/src/query/builder/functions.ts:602](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L602)
 
 ### Type Parameters
 

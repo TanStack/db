@@ -11,7 +11,7 @@ title: like
 function like<L, R>(left, right): WithAggregate<BasicExpression<boolean>, [L, R]>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:336](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L336)
+Defined in: [packages/db/src/query/builder/functions.ts:340](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L340)
 
 ### Type Parameters
 
@@ -43,7 +43,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:336](https://github.com/
 function like(left, right): BasicExpression<boolean>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:340](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L340)
+Defined in: [packages/db/src/query/builder/functions.ts:344](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L344)
 
 ### Parameters
 

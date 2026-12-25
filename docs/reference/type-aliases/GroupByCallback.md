@@ -9,7 +9,7 @@ title: GroupByCallback
 type GroupByCallback<TContext, TKeys> = (refs) => TKeys;
 ```
 
-Defined in: [packages/db/src/query/builder/types.ts:643](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L643)
+Defined in: [packages/db/src/query/builder/types.ts:644](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L644)
 
 GroupByCallback - Type for groupBy clause callback functions
 

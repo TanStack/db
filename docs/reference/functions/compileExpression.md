@@ -9,7 +9,7 @@ title: compileExpression
 function compileExpression(expr, isSingleRow?): CompiledExpression | CompiledSingleRowExpression;
 ```
 
-Defined in: [packages/db/src/query/compiler/evaluators.ts:103](https://github.com/TanStack/db/blob/main/packages/db/src/query/compiler/evaluators.ts#L103)
+Defined in: [packages/db/src/query/compiler/evaluators.ts:51](https://github.com/TanStack/db/blob/main/packages/db/src/query/compiler/evaluators.ts#L51)
 
 Compiles an expression into an optimized evaluator function.
 This eliminates branching during evaluation by pre-compiling the expression structure.

@@ -9,7 +9,7 @@ title: TransactionWithMutations
 type TransactionWithMutations<T, TOperation, TCollection> = Omit<Transaction<T>, "mutations"> & object;
 ```
 
-Defined in: [packages/db/src/types.ts:156](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L156)
+Defined in: [packages/db/src/types.ts:157](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L157)
 
 Utility type for a Transaction with at least one mutation
 This is used internally by the Transaction.commit method

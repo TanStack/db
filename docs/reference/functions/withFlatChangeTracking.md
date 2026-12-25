@@ -13,7 +13,7 @@ function withFlatChangeTracking<T>(
 ): Record<string, unknown>[] | undefined;
 ```
 
-Defined in: [packages/db/src/proxy.ts:912](https://github.com/TanStack/db/blob/main/packages/db/src/proxy.ts#L912)
+Defined in: [packages/db/src/proxy.ts:666](https://github.com/TanStack/db/blob/main/packages/db/src/proxy.ts#L666)
 
 Change tracking for flat rows without proxies. A draft is a shallow copy,
 and its changes are the fields that differ from the row afterwards under

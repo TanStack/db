@@ -9,7 +9,7 @@ title: coalesce
 function coalesce<T>(...args): WithAggregate<HasGuaranteedNonNull<T> extends true ? BasicExpression<CoalesceArgTypes<T>> : BasicExpression<CoalesceArgTypes<T> | null>>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:442](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L442)
+Defined in: [packages/db/src/query/builder/functions.ts:446](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L446)
 
 ## Type Parameters
 

@@ -9,4 +9,4 @@ title: DeferredLiveQueryCollections
 type DeferredLiveQueryCollections = Set<CollectionImpl<any, string | number, any, any, any>>;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:53](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L53)
+Defined in: [packages/db/src/live-query-options.ts:54](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L54)

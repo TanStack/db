@@ -11,7 +11,7 @@ title: sum
 function sum<T>(arg): Aggregate<number>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:585](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L585)
+Defined in: [packages/db/src/query/builder/functions.ts:589](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L589)
 
 ### Type Parameters
 
@@ -35,7 +35,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:585](https://github.com/
 function sum<T>(arg): Aggregate<number>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:586](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L586)
+Defined in: [packages/db/src/query/builder/functions.ts:590](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L590)
 
 ### Type Parameters
 
@@ -59,7 +59,7 @@ Defined in: [packages/db/src/query/builder/functions.ts:586](https://github.com/
 function sum<T>(arg): Aggregate<number>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:589](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L589)
+Defined in: [packages/db/src/query/builder/functions.ts:593](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L593)
 
 ### Type Parameters
 

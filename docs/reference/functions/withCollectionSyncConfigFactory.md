@@ -9,7 +9,7 @@ title: withCollectionSyncConfigFactory
 function withCollectionSyncConfigFactory<TSync>(sync, factory): CollectionSyncConfigWithFactory<TSync>;
 ```
 
-Defined in: [packages/db/src/collection/index.ts:87](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L87)
+Defined in: [packages/db/src/collection/index.ts:88](https://github.com/TanStack/db/blob/main/packages/db/src/collection/index.ts#L88)
 
 **`Internal`**
 

@@ -9,7 +9,7 @@ title: Fn
 type Fn = (...args) => any;
 ```
 
-Defined in: [packages/db/src/types.ts:75](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L75)
+Defined in: [packages/db/src/types.ts:76](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L76)
 
 Represents a utility function that can be attached to a collection
 

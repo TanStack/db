@@ -9,7 +9,7 @@ title: getPreparedLiveQueryIdentity
 function getPreparedLiveQueryIdentity(value, pool?): unknown;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:259](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L259)
+Defined in: [packages/db/src/live-query-options.ts:261](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L261)
 
 ## Parameters
 

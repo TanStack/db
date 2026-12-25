@@ -13,7 +13,7 @@ function prepareLiveQueryValue(
 ): unknown;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:151](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L151)
+Defined in: [packages/db/src/live-query-options.ts:152](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L152)
 
 ## Parameters
 

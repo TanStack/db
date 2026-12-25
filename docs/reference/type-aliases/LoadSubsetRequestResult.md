@@ -9,7 +9,7 @@ title: LoadSubsetRequestResult
 type LoadSubsetRequestResult = true | Promise<void>;
 ```
 
-Defined in: [packages/db/src/types.ts:382](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L382)
+Defined in: [packages/db/src/types.ts:396](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L396)
 
 **`Internal`**
 

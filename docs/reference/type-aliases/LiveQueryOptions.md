@@ -9,7 +9,7 @@ title: LiveQueryOptions
 type LiveQueryOptions = LiveQueryCollectionConfig<any> & object;
 ```
 
-Defined in: [packages/db/src/live-query-options.ts:49](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L49)
+Defined in: [packages/db/src/live-query-options.ts:50](https://github.com/TanStack/db/blob/main/packages/db/src/live-query-options.ts#L50)
 
 ## Type Declaration
 

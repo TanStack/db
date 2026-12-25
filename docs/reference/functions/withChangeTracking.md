@@ -9,7 +9,7 @@ title: withChangeTracking
 function withChangeTracking<T>(target, callback): Record<string | symbol, unknown>;
 ```
 
-Defined in: [packages/db/src/proxy.ts:863](https://github.com/TanStack/db/blob/main/packages/db/src/proxy.ts#L863)
+Defined in: [packages/db/src/proxy.ts:621](https://github.com/TanStack/db/blob/main/packages/db/src/proxy.ts#L621)
 
 Creates a proxy for an object, passes it to a callback function,
 and returns the changes made by the callback

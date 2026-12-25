@@ -9,7 +9,7 @@ title: not
 function not<T>(value): WithAggregate<BasicExpression<boolean>, T>;
 ```
 
-Defined in: [packages/db/src/query/builder/functions.ts:303](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L303)
+Defined in: [packages/db/src/query/builder/functions.ts:307](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/functions.ts#L307)
 
 ## Type Parameters
 

@@ -9,13 +9,13 @@ title: compileQuery
 function compileQuery(...args): CompilationResult;
 ```
 
-Defined in: [packages/db/src/query/compiler/index.ts:393](https://github.com/TanStack/db/blob/main/packages/db/src/query/compiler/index.ts#L393)
+Defined in: [packages/db/src/query/compiler/public-compiler.ts:4](https://github.com/TanStack/db/blob/main/packages/db/src/query/compiler/public-compiler.ts#L4)
 
 ## Parameters
 
 ### args
 
-...`CompileQueryArgs`
+...\[`rawQuery`: [`QueryIR`](../@tanstack/namespaces/IR/interfaces/QueryIR.md), `inputs`: `Record`\<`string`, [`KeyedStream`](../type-aliases/KeyedStream.md)\>, `collections`: `Record`\<`string`, [`Collection`](../interfaces/Collection.md)\<`any`, `any`, `any`, `any`, `any`\>\>, `subscriptions`: `Record`\<`string`, `CollectionSubscription`\>, `callbacks`: `Record`\<`string`, `LazyCollectionCallbacks`\>, `lazySources`: `Set`\<`string`\>\]
 
 ## Returns
 

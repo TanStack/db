@@ -9,7 +9,7 @@ title: JoinOnCallback
 type JoinOnCallback<TContext> = (refs) => any;
 ```
 
-Defined in: [packages/db/src/query/builder/types.ts:681](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L681)
+Defined in: [packages/db/src/query/builder/types.ts:682](https://github.com/TanStack/db/blob/main/packages/db/src/query/builder/types.ts#L682)
 
 JoinOnCallback - Type for join condition callback functions
 

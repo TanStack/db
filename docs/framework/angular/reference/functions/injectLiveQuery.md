@@ -27,6 +27,12 @@ Defined in: [index.ts:97](https://github.com/TanStack/db/blob/main/packages/angu
 
 #### options
 
+##### gcTime?
+
+`number`
+
+Retention after the last subscriber leaves; omitted or `undefined` uses 1 ms.
+
 ##### params
 
 () => `TParams`
@@ -52,7 +58,7 @@ Pass `pooledLiveQueries` to share one partition among equal-shape queries.
 function injectLiveQuery<TContext, TParams>(options): InjectConditionalLiveQueryResult<TContext>;
 ```
 
-Defined in: [index.ts:109](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L109)
+Defined in: [index.ts:111](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L111)
 
 ### Type Parameters
 
@@ -67,6 +73,12 @@ Defined in: [index.ts:109](https://github.com/TanStack/db/blob/main/packages/ang
 ### Parameters
 
 #### options
+
+##### gcTime?
+
+`number`
+
+Retention after the last subscriber leaves; omitted or `undefined` uses 1 ms.
 
 ##### params
 
@@ -93,7 +105,7 @@ Pass `pooledLiveQueries` to share one partition among equal-shape queries.
 function injectLiveQuery<TContext>(queryFn): InjectLiveQueryResult<TContext>;
 ```
 
-Defined in: [index.ts:121](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L121)
+Defined in: [index.ts:125](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L125)
 
 ### Type Parameters
 
@@ -117,7 +129,7 @@ Defined in: [index.ts:121](https://github.com/TanStack/db/blob/main/packages/ang
 function injectLiveQuery<TContext>(queryFn): InjectConditionalLiveQueryResult<TContext>;
 ```
 
-Defined in: [index.ts:124](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L124)
+Defined in: [index.ts:128](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L128)
 
 ### Type Parameters
 
@@ -141,7 +153,7 @@ Defined in: [index.ts:124](https://github.com/TanStack/db/blob/main/packages/ang
 function injectLiveQuery<TContext>(config): InjectLiveQueryResult<TContext>;
 ```
 
-Defined in: [index.ts:129](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L129)
+Defined in: [index.ts:133](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L133)
 
 ### Type Parameters
 
@@ -165,7 +177,7 @@ Defined in: [index.ts:129](https://github.com/TanStack/db/blob/main/packages/ang
 function injectLiveQuery<TResult, TKey, TUtils>(liveQueryCollection): InjectLiveQueryResultWithCollection<TResult, TKey, TUtils>;
 ```
 
-Defined in: [index.ts:133](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L133)
+Defined in: [index.ts:137](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L137)
 
 ### Type Parameters
 
@@ -197,7 +209,7 @@ Defined in: [index.ts:133](https://github.com/TanStack/db/blob/main/packages/ang
 function injectLiveQuery<TResult, TKey, TUtils>(liveQueryCollection): InjectLiveQueryResultWithSingleResultCollection<TResult, TKey, TUtils>;
 ```
 
-Defined in: [index.ts:141](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L141)
+Defined in: [index.ts:145](https://github.com/TanStack/db/blob/main/packages/angular-db/src/index.ts#L145)
 
 ### Type Parameters
 

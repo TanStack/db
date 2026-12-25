@@ -9,7 +9,7 @@ title: MaybeSingleResult
 type MaybeSingleResult = object;
 ```
 
-Defined in: [packages/db/src/types.ts:1159](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1159)
+Defined in: [packages/db/src/types.ts:1185](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1185)
 
 ## Properties
 
@@ -19,6 +19,6 @@ Defined in: [packages/db/src/types.ts:1159](https://github.com/TanStack/db/blob/
 optional singleResult?: true;
 ```
 
-Defined in: [packages/db/src/types.ts:1163](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1163)
+Defined in: [packages/db/src/types.ts:1189](https://github.com/TanStack/db/blob/main/packages/db/src/types.ts#L1189)
 
 If enabled the collection will return a single object instead of an array
