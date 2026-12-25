@@ -265,6 +265,8 @@ function registerIncrementalization<T>(
       // Count source-site work independently of elapsed time or builtin cost.
       work: { ratio: 1 },
       owns: [
+        `src/graph.ts#DifferenceStreamReader.drain`,
+        `src/graph.ts#DifferenceStreamWriter.sendData`,
         `src/operators/map.ts#map`,
         `src/operators/filter.ts#filter`,
         `src/operators/consolidate.ts#consolidate`,
@@ -734,6 +736,8 @@ describe(`DBSP incrementalization laws`, () => {
       limits: `The named empty, duplicate, replacement, cancellation, presence-flip, falsey-extrema, boundary-tie, zero-width, and promotion cells only.`,
     },
     owns: [
+      `src/graph.ts#DifferenceStreamReader.drain`,
+      `src/graph.ts#DifferenceStreamWriter.sendData`,
       `src/operators/map.ts#map`,
       `src/operators/filter.ts#filter`,
       `src/operators/consolidate.ts#consolidate`,

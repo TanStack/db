@@ -17,9 +17,7 @@ export class DifferenceStreamReader<T> implements IDifferenceStreamReader<T> {
   }
 
   drain(): Array<MultiSet<T>> {
-    const out = [...this.#queue].reverse()
-    this.#queue.length = 0
-    return out
+    return this.#queue.splice(0)
   }
 
   isEmpty(): boolean {
@@ -39,7 +37,7 @@ export class DifferenceStreamWriter<T> implements IDifferenceStreamWriter<T> {
     }
 
     for (const q of this.#queues) {
-      q.unshift(collection)
+      q.push(collection)
     }
   }
 
