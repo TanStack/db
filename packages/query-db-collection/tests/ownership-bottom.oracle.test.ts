@@ -312,10 +312,12 @@ oracleProperty({
               { id: `1`, value: `a` },
               { id: `2`, value: `b` },
             ]
-          : [
-              { id: `1`, value: `old1` },
-              { id: `2`, value: `old2` },
-            ]
+          : cut === `prior-direct-write-refetch`
+            ? []
+            : [
+                { id: `1`, value: `old1` },
+                { id: `2`, value: `old2` },
+              ]
       const held: Array<ReturnType<typeof createDeferred<void>>> = []
       let hold = cut === `initial-load`
       const queryClient = createQueryClient()
@@ -396,7 +398,6 @@ oracleProperty({
         cut === `prior-direct-write-refetch`
       ) {
         if (cut === `prior-direct-write-refetch`) {
-          server = []
           await collection.preload()
           await collection.utils.writeUpsert({ id: `1`, value: `prior` })
         } else {

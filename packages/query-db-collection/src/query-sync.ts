@@ -1494,6 +1494,7 @@ export function startQuerySync(
               isOlder
                 ? mergeOlderRows(validatedItems, fetchStart, hashedQueryKey)
                 : validatedItems,
+              selectedItems !== undefined ? fetchStart : undefined,
             ),
           record: () => {
             if (
