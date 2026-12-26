@@ -44,8 +44,14 @@
  * A separate mixed number/string grammar checks key conservation only. A full
  * ordered read and an indexed public snapshot must contain each live source
  * key once, even when unlike values have no declared relative sort order.
- * A separate two-value callback grammar checks legacy scalar input kinds for
- * immutable Date, Temporal.Instant, and byte values across both index types.
+ * A Date and NaN grammar checks the documented value rules: Dates compare by
+ * timestamp, every NaN is equal, and an invalid Date behaves like NaN. An update
+ * may bring the same Date object, a copy for the same time, or another time.
+ * A sync adapter must not edit a value it has already written, including a
+ * Date inside a row, unless its write supplies the previous value; index
+ * results are not promised otherwise, because the edit destroys the only
+ * record of the old value (Decision by Kyle Mathews (GitHub KyleAMathews),
+ * 2026-12-26). No history here edits a stored value in place.
  */
 
 import { describe, expect, vi } from 'vitest'
@@ -58,7 +64,7 @@ import { BTreeIndex } from '../src/indexes/btree-index.js'
 import { eq } from '../src/query/builder/functions.js'
 import { PropRef } from '../src/query/ir.js'
 import { mockSyncCollectionOptions } from './utils'
-import { oracleCellId, oracleProperty } from './oracle-config'
+import { differs, oracleCellId, oracleProperty, pass } from './oracle-config'
 import { expectExactIdentities } from './index-identity-oracle'
 import {
   forwardAssertionJudgment,
@@ -70,6 +76,7 @@ import {
 import { clean, rejection } from './calibration-rejection'
 import { indexTypes, withCollectionCleanup } from './index-update-support'
 import type { BaseIndex } from '../src/indexes/base-index.js'
+import type { Observation } from './oracle-config'
 
 type IndexValue = number
 
@@ -3056,6 +3063,260 @@ describe.each(indexTypes)(
           runMonthDayEquality,
         ),
       check: forwardAssertionJudgment,
+    })
+  },
+)
+
+/**
+ * ## Dates and NaN
+ *
+ * A sync source often parses each message afresh, so an unchanged due date
+ * arrives as a new Date object for the same time. An index that skips work for
+ * an unchanged value must tell that case from a real change:
+ *
+ * ```ts
+ * index.update(`a`, { value: new Date(1000) }, { value: new Date(1000) }) // → still found under time 1000
+ * index.update(`a`, { value: new Date(1000) }, { value: new Date(2000) }) // → found under time 2000 only
+ * index.equalityLookup(NaN) // → every NaN row and every invalid-Date row
+ * ```
+ *
+ * The history names each value, and the driver alone turns a name into a
+ * value. The model reads a name's documented position: the number itself, the
+ * timestamp of a Date, and Infinity's successor for NaN and an invalid Date.
+ * Two rows are equal exactly when their positions agree, and an ordered read
+ * sorts by position, then key. No number here equals a Date's timestamp,
+ * because the index only narrows such a lookup and WHERE decides it.
+ */
+const datePositions = {
+  one: 1,
+  two: 2,
+  date: 1000,
+  dateCopy: 1000,
+  laterDate: 2000,
+  nan: Number.NaN,
+  invalidDate: Number.NaN,
+} as const
+type DateName = keyof typeof datePositions
+const dateNames = Object.keys(datePositions) as Array<DateName>
+type DateAction =
+  | { type: `put`; key: string; value: DateName }
+  | { type: `delete`; key: string }
+  | { type: `build`; entries: Array<[string, DateName]> }
+
+const dateKey = fc.constantFrom(`a`, `b`, `c`)
+const dateName = fc.constantFrom(...dateNames)
+const dateHistory: fc.Arbitrary<Array<DateAction>> = fc.array(
+  fc.oneof(
+    {
+      weight: 4,
+      arbitrary: fc.record({
+        type: fc.constant(`put` as const),
+        key: dateKey,
+        value: dateName,
+      }),
+    },
+    fc.record({ type: fc.constant(`delete` as const), key: dateKey }),
+    fc.record({
+      type: fc.constant(`build` as const),
+      entries: fc.array(fc.tuple(dateKey, dateName), { maxLength: 3 }),
+    }),
+  ),
+  { minLength: 1, maxLength: 40 },
+)
+
+type DateReads = {
+  count: number
+  ascending: Array<string>
+  descending: Array<string>
+  equal: Record<string, Array<string>>
+}
+
+// The source Map after each action. A delete of an absent key is a no-op, and
+// a later entry of a build replaces an earlier one for its key.
+function dateRowsAfterEach(
+  history: ReadonlyArray<DateAction>,
+): Array<ReadonlyMap<string, DateName>> {
+  let rows: ReadonlyMap<string, DateName> = new Map()
+  return history.map((action) => {
+    const next = new Map(action.type === `build` ? action.entries : rows)
+    if (action.type === `put`) next.set(action.key, action.value)
+    if (action.type === `delete`) next.delete(action.key)
+    return (rows = next)
+  })
+}
+
+function predictDateReads(history: ReadonlyArray<DateAction>) {
+  const samePosition = (left: DateName, right: DateName) =>
+    Object.is(datePositions[left], datePositions[right])
+  // sorting.md: NaN follows even Infinity, and an invalid Date takes its place.
+  const before = (left: number, right: number) =>
+    left < right || (!Number.isNaN(left) && Number.isNaN(right))
+  return dateRowsAfterEach(history).map((rows): DateReads => {
+    const ascending = [...rows]
+      .sort(([leftKey, left], [rightKey, right]) =>
+        samePosition(left, right)
+          ? leftKey < rightKey
+            ? -1
+            : 1
+          : before(datePositions[left], datePositions[right])
+            ? -1
+            : 1,
+      )
+      .map(([key]) => key)
+    return {
+      count: rows.size,
+      ascending,
+      descending: [...ascending].reverse(),
+      equal: Object.fromEntries(
+        dateNames.map((name) => [
+          name,
+          [...rows.keys()]
+            .filter((key) => samePosition(rows.get(key)!, name))
+            .sort(),
+        ]),
+      ),
+    }
+  })
+}
+
+const dateUpdateStates = {
+  sameDate: `an update brings the same Date object`,
+  dateCopy: `an update brings a copy of the stored Date`,
+  dateMoves: `an update moves a Date to another time`,
+  sameNaN: `an update keeps NaN`,
+  leavesNaN: `an update replaces NaN with a number`,
+}
+
+// Reach is read from the history alone: the stored name and the one put.
+function dateUpdateState(from: DateName, to: DateName): string | undefined {
+  if (from === `date` && to === `date`) return dateUpdateStates.sameDate
+  if (from === `date` && to === `dateCopy`) return dateUpdateStates.dateCopy
+  if (from === `date` && to === `laterDate`) return dateUpdateStates.dateMoves
+  if (from === `nan` && to === `nan`) return dateUpdateStates.sameNaN
+  if (from === `nan` && to === `one`) return dateUpdateStates.leavesNaN
+  return undefined
+}
+
+const dateUpdates: ReadonlyArray<[string, DateName, DateName]> = [
+  [dateUpdateStates.sameDate, `date`, `date`],
+  [dateUpdateStates.dateCopy, `date`, `dateCopy`],
+  [dateUpdateStates.dateMoves, `date`, `laterDate`],
+  [dateUpdateStates.sameNaN, `nan`, `nan`],
+  [dateUpdateStates.leavesNaN, `nan`, `one`],
+]
+
+describe.each(indexTypes)(
+  `%s Date and NaN refinement`,
+  (indexName, IndexType) => {
+    oracleProperty({
+      id: oracleCellId(`index-update.date-and-nan-membership`, indexName),
+      law: {
+        statement: `For every history of puts, deletes and builds over numbers, NaN, Dates and invalid Dates, each exact lookup returns the keys whose value has the same timestamp or number, NaN and invalid Dates match each other, and an ordered read returns each key once by that value with NaN last.`,
+        authority: `docs/guides/live-queries.md, Comparison semantics (eq(row.value, NaN) matches NaN rows; an invalid Date behaves like NaN) and docs/guides/sorting.md, Comparing values (Dates compare by timestamp; NaN sorts last). Limit on edited values: Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-26.`,
+        limits: `Direct index actions over three keys and seven named values, with the default comparator. No lookup of a number equal to a stored Date's timestamp, no range reads, and no value edited in place after it was written: a sync adapter that does so must supply the previous value.`,
+      },
+      owns: [`src/indexes/basic-index.ts`, `src/indexes/btree-index.ts`],
+      histories: {
+        arbitrary: dateHistory,
+        runs: 100,
+        fixedSeeds: [20261226],
+        states: Object.values(dateUpdateStates),
+        constructed: dateUpdates.map(([name, from, to]) => ({
+          name,
+          enters: [name],
+          // A peer shares the old value, so a stale or lost key shows in a
+          // group that outlives the update.
+          build: (base: Array<DateAction>): Array<DateAction> => [
+            {
+              type: `build`,
+              entries: [
+                [`a`, from],
+                [`b`, from],
+              ],
+            },
+            { type: `put`, key: `a`, value: to },
+            ...base.slice(0, 20),
+          ],
+        })),
+      },
+      // An update that brings an equal value has a shortcut that changes no
+      // read, so only its cost shows. No change may add work to a history.
+      work: { ratio: 1 },
+      model: predictDateReads,
+      driver: (history, observe) => {
+        const values: Record<DateName, number | Date> = {
+          one: 1,
+          two: 2,
+          date: new Date(1000),
+          dateCopy: new Date(1000),
+          laterDate: new Date(2000),
+          nan: Number.NaN,
+          invalidDate: new Date(Number.NaN),
+        }
+        const index = new IndexType(1, new PropRef([`value`]))
+        const stored = new Map<string, DateName>()
+        for (const action of history) {
+          if (action.type === `build`) {
+            // Duplicate raw build entries have no contract here.
+            stored.clear()
+            for (const [key, name] of action.entries) stored.set(key, name)
+            index.build(
+              [...stored].map(([key, name]) => [key, { value: values[name] }]),
+            )
+          } else {
+            const from = stored.get(action.key)
+            if (action.type === `put`) {
+              const row = { value: values[action.value] }
+              if (from === undefined) index.add(action.key, row)
+              else {
+                const state = dateUpdateState(from, action.value)
+                if (state) observe(`reach`, state)
+                index.update(action.key, { value: values[from] }, row)
+              }
+              stored.set(action.key, action.value)
+            } else if (from !== undefined) {
+              index.remove(action.key, { value: values[from] })
+              stored.delete(action.key)
+            }
+          }
+          observe(`reads`, {
+            count: index.keyCount,
+            ascending: index.takeFromStart(4),
+            descending: index.takeReversedFromEnd(4),
+            equal: Object.fromEntries(
+              dateNames.map((name) => [
+                name,
+                [...index.equalityLookup(values[name])].sort(),
+              ]),
+            ),
+          } satisfies DateReads)
+        }
+      },
+      check: (_history, trace, expected) =>
+        differs(
+          `reads after each action`,
+          `index-update.date-and-nan-membership`,
+          trace
+            .filter(({ checkpoint }) => checkpoint === `reads`)
+            .map(({ value }) => value),
+          expected,
+        ) ?? pass,
+      calibrations: [
+        {
+          name: `rejects an index that ignores a Date moving to another time`,
+          law: `index-update.date-and-nan-membership`,
+          history: { constructed: dateUpdateStates.dateMoves },
+          // The wrong index answers the second read as it answered the first.
+          corrupt: (trace: ReadonlyArray<Observation>) => {
+            const reads = trace.filter(
+              ({ checkpoint }) => checkpoint === `reads`,
+            )
+            return trace.map((entry) =>
+              entry === reads[1] ? { ...entry, value: reads[0]!.value } : entry,
+            )
+          },
+        },
+      ],
     })
   },
 )

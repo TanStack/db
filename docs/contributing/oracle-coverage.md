@@ -2423,7 +2423,14 @@ direct actions on BasicIndex and BTreeIndex. A full-build witness catches native
 [round 4](oracle-reviews/index-unit-retirement-round-4.md) ledgers retain each
 retired assertion. The
 [build review](oracle-reviews/basic-index-nullish-build.md) records the direct
-RED/GREEN repair. A separate mixed number/string grammar checks that full direct
+RED/GREEN repair. A Date and NaN grammar checks exact
+lookups and full ordered reads on both index types through updates that bring
+the same Date object, a copy for the same time, another time, or NaN, by the
+documented rules (Dates compare by timestamp, and NaN and invalid Dates are
+equal and sort last). It edits no stored value in place: a sync adapter must not
+edit a value it has already written, including a Date inside a row, unless its
+write supplies the previous value, and index results are not promised otherwise
+(Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-26). A separate mixed number/string grammar checks that full direct
 traversals and one indexed, bounded public Collection snapshot return each live
 source key once after deletion and after a direct delete/update/re-add history.
 Two more direct histories keep an ordinary string beside ordered ZonedDateTime
