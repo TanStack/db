@@ -2,4 +2,4 @@
 '@tanstack/db': patch
 ---
 
-Short-circuit `BTreeIndex.update()` when `Object.is(oldValue, newValue)` and the key is already indexed, avoiding redundant `normalizeValue`, `valueMap`, and range-domain bookkeeping on unchanged indexed fields, and guard `removeFromBucket`/`removeRangeValue` on unseen-key updates.
+Make `BTreeIndex` updates cheaper. An update that leaves the indexed value unchanged now returns at once, and one that changes it no longer looks up its new value group twice.
