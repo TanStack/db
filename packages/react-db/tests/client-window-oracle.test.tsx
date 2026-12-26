@@ -1,4 +1,18 @@
 /**
+ * This oracle owns the page of each client-backed React hook, checked on its
+ * committed rows and live-query Collection, a peer's page, and the client's
+ * transported page snapshots. It owns `src/DbProvider.tsx#DbProvider`,
+ * `src/useLiveQuery.ts#useLiveQuery` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveQuery(pageQuery)          // → keeps its live-query Collection, when only offset or limit changes
+ *                                  // → a peer hook stays on its own page
+ * useLiveSuspenseQuery(nextPage)   // → the committed page and its seed stay, when that move suspends and is abandoned
+ * useLiveQuery(pageQuery)          // → the matching transported server page, when committed before browser readiness
+ *                                  // → the browser source's rows, after readiness
+ * ```
+ *
  * Each client-backed hook owns its live-query Collection. Changing only
  * its outer page retains that Collection; another reader and the client's
  * transported page snapshots keep their own pages. Authority: issue #2345's

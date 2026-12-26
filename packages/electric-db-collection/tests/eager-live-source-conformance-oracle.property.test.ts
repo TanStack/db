@@ -1,15 +1,18 @@
-import { describe } from 'vitest'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {} from '../../db-adapter-conformance/src'
-import {
-  checkEagerLiveSourceObservations,
-  eagerLiveSourceHistories,
-  eagerLiveSourceOracle,
-} from '../../db-adapter-conformance/tests/eager-live-source-property-oracle'
-import { electricConformanceDriver } from './conformance-driver'
-
 /**
  * # Electric on the shared eager live-source conformance oracle
+ *
+ * This oracle owns an eager Electric Collection's promise to keep the core
+ * sync contract, checked at every delivery, wait, failure, restart and
+ * cleanup checkpoint, with and without an app `onError`. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * collection.preload()             // → status 'loading' until the first complete delivery, then 'ready' with its rows
+ *                                  // → rejects with the failure, and status 'error', when the provider fails before ready
+ *                                  // → stays 'ready' with its rows and reports the failure in health, when it fails after ready
+ * collection.subscribeChanges(cb)  // → each publication is one whole committed batch
+ * collection.utils.awaitTxId(txid) // → fulfills once a committed batch carrying that txid applies
+ * ```
  *
  * A receiving driver for `packages/db-adapter-conformance`. The shared
  * module states the laws, the model, the history grammar, and the check;
@@ -26,6 +29,15 @@ import { electricConformanceDriver } from './conformance-driver'
  * configuration, with no app `onError`. The claim is limited to the controlled HTTP provider; a
  * claim about an Electric server needs a receiving witness against it.
  */
+import { describe } from 'vitest'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {} from '../../db-adapter-conformance/src'
+import {
+  checkEagerLiveSourceObservations,
+  eagerLiveSourceHistories,
+  eagerLiveSourceOracle,
+} from '../../db-adapter-conformance/tests/eager-live-source-property-oracle'
+import { electricConformanceDriver } from './conformance-driver'
 
 describe(`eager live-source conformance: electric`, () => {
   const property = `adapter-conformance.eager-live-source.electric`

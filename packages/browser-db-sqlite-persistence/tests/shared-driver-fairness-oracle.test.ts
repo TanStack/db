@@ -1,4 +1,14 @@
 /**
+ * This oracle owns the K=1 fairness promise of one shared Browser SQLite
+ * driver under a persist storm, checked at each cold `preload()` completion
+ * and on the hydrated public rows. It owns `src/wa-sqlite-driver.ts`.
+ *
+ * ```ts
+ * collection.preload()            // → resolves after the already-running persist completes, with its seeded rows, when cold during a persist storm
+ *                                 // → resolves with at most one more persist completed since the previous cold preload() resolved
+ * adapter.applyCommittedTx(c, tx) // → completes in FIFO order inside the persist lane, when it is one of the storm's persists
+ * ```
+ *
  * Node campaign for the shared-driver K=1 contract documented in
  * `shared-driver-fairness-oracle.ts`. Fixed histories prove neutral reach and a
  * persist storm; generated legal histories vary the sizes of both lanes, mutation

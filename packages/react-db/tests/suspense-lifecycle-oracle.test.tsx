@@ -1,4 +1,17 @@
 /**
+ * This oracle owns what a `useLiveSuspenseQuery` binding shows for its
+ * current initial attempt, checked on the Suspense fallback, rows and
+ * ErrorBoundary error after each React step. It owns
+ * `src/DbProvider.tsx#DbProvider` and
+ * `src/useLiveSuspenseQuery.ts#useLiveSuspenseQuery`.
+ *
+ * ```ts
+ * useLiveSuspenseQuery(query)  // → the fallback, then the rows, of the current initial attempt
+ *                              // → throws an Error to the ErrorBoundary, when the first source load fails
+ *                              // → keeps its data, when the source fails after readiness
+ *                              // → a new attempt that no old rejection replaces, after cleanup or a replacement client request
+ * ```
+ *
  * A Suspense binding owes the current initial attempt's fallback, rows or error.
  * Its first source failure reaches the ErrorBoundary as an Error (original Error
  * identity, otherwise wrapped cause); a failure after readiness keeps the data.

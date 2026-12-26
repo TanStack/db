@@ -11,7 +11,12 @@ import type { SyncConfig } from '../src/types.js'
 
 // `tag` names the write that produced a row, so a read shows which write
 // (and so which sync run) the row came from.
-export type Row = { id: number; parentId: number; tag?: number }
+export type Row = {
+  id: number
+  parentId: number
+  tag?: number
+  active?: boolean
+}
 export type SyncParams = Parameters<SyncConfig<Row, number>[`sync`]>[0]
 export type SourceName = `A` | `B`
 

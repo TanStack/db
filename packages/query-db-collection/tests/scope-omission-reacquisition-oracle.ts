@@ -344,7 +344,7 @@ export function options(
     observe: (cut: string, value: unknown) => void,
   ) => Promise<void>,
   host: string,
-): OraclePropertyOptions<History, ReturnType<typeof expected>> {
+): Omit<OraclePropertyOptions<History, ReturnType<typeof expected>>, `owns`> {
   let sequence = 0
   return {
     id:

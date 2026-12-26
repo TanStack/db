@@ -1,3 +1,69 @@
+/**
+ * # Does ordered acquisition do only the work its result requires?
+ *
+ * This oracle owns the work promise of ordered acquisition: an ordered live
+ * query or Effect does only the source work its result requires, checked on
+ * its rows, publications and adapter requests after each step. It owns
+ * `src/query/live/ordered-source-loader.ts`, `src/query/subset-dedupe.ts`,
+ * `src/indexes/btree-index.ts`, `createLiveQueryCollection`, `createEffect`,
+ * `compileQuery`, and the ordered snapshot and subscription code in
+ * `src/collection/`.
+ *
+ * ```ts
+ * createLiveQueryCollection(orderedQuery) // → rows equal to an independent filter, sort and window recomputation
+ *                                         // → one complete initial publication, after joined demand settles
+ *                                         // → no duplicate finite request, within the per-row request bound
+ * createEffect({ query: orderedQuery })   // → the same rows and publications as that live Collection
+ * live.utils.setWindow({ offset, limit }) // → the settled window stays public until the complete new window publishes
+ * ```
+ *
+ * Row truth and work truth are different laws. An ordered query must match an
+ * independent filter/sort/window recomputation. It must also avoid duplicate
+ * finite requests, partial initial publications, and cross-source suppression
+ * when joined loads overlap or replay.
+ * `pagination-oracle.property.test.ts` owns general ordered-window rows and
+ * publication.
+ * This file checks rows again at eager indexed and joined work cuts so a work
+ * bound cannot pass by dropping required rows.
+ * Direct LEFT-joined filters require a finite indexed root prefix, settlement
+ * of child demand before continuation, and one complete initial publication.
+ * Custom collation uses one full-source request. An underfilled unindexed
+ * prefix grows by bounded doubling while growth adds rows, then stays short
+ * when growth adds none. Both wait for joined demand before publishing an
+ * anti-join result.
+ * Demand for a separate include cannot hold the ordered root continuation.
+ * An empty joined replay still wakes held Effect deltas.
+ * An initial Effect with skipInitial waits for joined demand before it starts
+ * publishing callbacks. Only joined-source readiness rechecks that demand.
+ * If another source changes an ordered source during Effect startup, the
+ * buffered change still invalidates its settled prefix before callbacks run.
+ * A window move started during existing joined demand waits for its later root
+ * refill and publication. Joined demand cannot discard a repair continuation.
+ * A root replay that finishes during joined demand can still owe a refill.
+ * The preceding repair window stays public until that refill settles.
+ * The authority is `packages/db/src/query/live/ARCHITECTURE.md`, especially
+ * "Ordered requests, continuation, and recovery", "Atomic window publication",
+ * and the initial-readiness law. This owner checks the local, controlled
+ * adapter boundary for these laws. It does not establish provider collation,
+ * remote relation-hint evaluation, or arbitrary source scheduling.
+ *
+ * The value model is a plain sorted array. The work recorder captures normalized
+ * request shapes with and without order hints, graph schedules, publications,
+ * and errors.
+ * Live Collections and Effects receive the same scenario and must agree with
+ * each other and the model. Exhaustive small domains cover ties, eligibility,
+ * direction, and middle-row count; generated runs vary the same grammar.
+ * The driver starts a real live-query Collection or Effect over controlled
+ * source Collections. It compares complete public rows and callback-visible
+ * publications after initial preload/demand settlement and after each named
+ * mutation or repair checkpoint. Adapter requests and work counts are separate
+ * observations; they are not public rows or evidence of remote provider work.
+ *
+ * Counts are contract bounds, not timing benchmarks. They check established
+ * request and graph-scheduling behavior only where the test names that promise.
+ * These scenarios exercise local evaluation; they do not model a remote adapter
+ * applying a relation hint.
+ */
 import { isDeepStrictEqual } from 'node:util'
 import { fc } from '@fast-check/vitest'
 import {
@@ -11,13 +77,16 @@ import {
 import { createCollection } from '../../src/collection/index.js'
 import { localOnlyCollectionOptions } from '../../src/local-only.js'
 import { createDeferred } from '../../src/deferred.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { INDEX_RUNTIME } from '../../src/indexes/index-runtime.js'
 import { createEffect } from '../../src/query/effect.js'
 import { getLoadSubsetDemandKey } from '../../src/query/ir-stable-identity.js'
 import { DeduplicatedLoadSubset } from '../../src/query/subset-dedupe.js'
 import { createLiveQueryCollection } from '../../src/query/live-query-collection.js'
+import { include } from '../../src/query/index.js'
 import {
+  and,
   eq,
   gte,
   isNull,
@@ -26,13 +95,16 @@ import {
   not,
   or,
 } from '../../src/query/builder/functions.js'
-import { PropRef, Value } from '../../src/query/ir.js'
+import { Func, PropRef, Value } from '../../src/query/ir.js'
+import { optimizeExpressionWithIndexes } from '../../src/utils/index-optimization.js'
 import { getQueryIR } from '../../src/query/builder/index.js'
 import {
+  differs,
   isGeneratedOracleCampaign,
   oracleFixedSeed,
   oracleProperty,
   oracleReplayRequested,
+  pass,
   readOracleRunConfig,
   violation,
 } from '../oracle-config.js'
@@ -126,7 +198,7 @@ import type {
 } from './ordered-prefix-transition-oracle.js'
 import type { InitialQueryBuilder } from '../../src/query/builder/index.js'
 import type { IndexReader } from '../../src/indexes/base-index.js'
-import type { Observation } from '../oracle-config.js'
+import type { Observation, Verdict } from '../oracle-config.js'
 import type {
   JoinedReplayHistory,
   JoinedReplayTrace,
@@ -139,57 +211,6 @@ import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
 import type { DateIndexedWorkObservation } from './ordered-date-work-oracle.js'
 import type { IndexedWindowMoveObservation } from './ordered-window-move-work-oracle.js'
 import type { BasicExpression } from '../../src/query/ir.js'
-
-/**
- * # Does ordered acquisition do only the work its result requires?
- *
- * Row truth and work truth are different laws. An ordered query must match an
- * independent filter/sort/window recomputation. It must also avoid duplicate
- * finite requests, partial initial publications, and cross-source suppression
- * when joined loads overlap or replay.
- * `pagination-oracle.property.test.ts` owns general ordered-window rows and
- * publication.
- * This file checks rows again at eager indexed and joined work cuts so a work
- * bound cannot pass by dropping required rows.
- * Direct LEFT-joined filters require a finite indexed root prefix, settlement
- * of child demand before continuation, and one complete initial publication.
- * Custom collation uses one full-source request. An underfilled unindexed
- * prefix grows by bounded doubling while growth adds rows, then stays short
- * when growth adds none. Both wait for joined demand before publishing an
- * anti-join result.
- * Demand for a separate include cannot hold the ordered root continuation.
- * An empty joined replay still wakes held Effect deltas.
- * An initial Effect with skipInitial waits for joined demand before it starts
- * publishing callbacks. Only joined-source readiness rechecks that demand.
- * If another source changes an ordered source during Effect startup, the
- * buffered change still invalidates its settled prefix before callbacks run.
- * A window move started during existing joined demand waits for its later root
- * refill and publication. Joined demand cannot discard a repair continuation.
- * A root replay that finishes during joined demand can still owe a refill.
- * The preceding repair window stays public until that refill settles.
- * The authority is `packages/db/src/query/live/ARCHITECTURE.md`, especially
- * "Ordered requests, continuation, and recovery", "Atomic window publication",
- * and the initial-readiness law. This owner checks the local, controlled
- * adapter boundary for these laws. It does not establish provider collation,
- * remote relation-hint evaluation, or arbitrary source scheduling.
- *
- * The value model is a plain sorted array. The work recorder captures normalized
- * request shapes with and without order hints, graph schedules, publications,
- * and errors.
- * Live Collections and Effects receive the same scenario and must agree with
- * each other and the model. Exhaustive small domains cover ties, eligibility,
- * direction, and middle-row count; generated runs vary the same grammar.
- * The driver starts a real live-query Collection or Effect over controlled
- * source Collections. It compares complete public rows and callback-visible
- * publications after initial preload/demand settlement and after each named
- * mutation or repair checkpoint. Adapter requests and work counts are separate
- * observations; they are not public rows or evidence of remote provider work.
- *
- * Counts are contract bounds, not timing benchmarks. They check established
- * request and graph-scheduling behavior only where the test names that promise.
- * These scenarios exercise local evaluation; they do not model a remote adapter
- * applying a relation hint.
- */
 
 // A joined filter's marker in the eager harness. `rowId` is the join key,
 // matched against a root row's `link`; `key` identifies the marker.
@@ -4333,12 +4354,12 @@ async function runEagerWindow(
   // A stored-field predicate can scan synced rows before virtual-field
   // enrichment, bypassing Collection.entries(). Count each examined row at
   // that existing traversal too; forward the original predicate unchanged.
-  const storedEntries = source._state.entriesPassing.bind(source._state)
-  source._state.entriesPassing = function* (prefilter) {
-    yield* storedEntries((row) => {
+  const storedEntries = source._state.visitEntriesPassing.bind(source._state)
+  source._state.visitEntriesPassing = function (prefilter, visit) {
+    storedEntries((row) => {
       scanned++
       return prefilter(row)
-    })
+    }, visit)
   }
   let configuredOrderTerms = 0
   let configuredNullsLast = false
@@ -10187,4 +10208,1516 @@ oracleProperty({
     })),
   ],
   timeout: 30_000,
+})
+
+// --- Eager intra-prefix leading-order update stability ---
+// On an eager indexed ordered live query (sourceHoldsAllRows), every row is
+// already local. Once a finite prefix boundary is settled, an authoritative
+// update whose old and new leading sort values stay strictly before that
+// boundary preserves prefix coverage without local repair reads (Law 12).
+// Boundary-crossing updates, boundary-row moves, and in-window deletes still
+// trigger local repair and match the independent array-sort reference model.
+type EagerOrdIssue = {
+  id: number
+  status: `open` | `closed`
+  createdAt: number
+  tie: number
+}
+type EagerOrdComment = {
+  id: number
+  issueId: number
+  createdAt: number
+}
+type EagerOrdStep =
+  | { kind: `intraPrefixUpward`; rank: number; delta: number }
+  | { kind: `intraPrefixDownward`; rank: number }
+  | { kind: `boundaryCrossing`; rank: number; lowCreatedAt: number }
+  | { kind: `inWindowDelete`; rank: number }
+  | { kind: `boundaryRowMove`; lowCreatedAt: number }
+
+type EagerOrdPlan = {
+  rowCount: number
+  multiColumn: boolean
+  steps: Array<EagerOrdStep>
+}
+
+type EagerOrdStepObs = {
+  stepIndex: number
+  kind: EagerOrdStep[`kind`]
+  snapshotCalls: number
+  window: Array<{ id: number; createdAt: number; comments: Array<number> }>
+}
+
+type EagerOrdStepExp = {
+  kind: EagerOrdStep[`kind`]
+  expectZeroSnapshots: boolean
+  expectRepairSnapshots: boolean
+  window: Array<{ id: number; createdAt: number; comments: Array<number> }>
+}
+
+const eagerOrdStepArb: fc.Arbitrary<EagerOrdStep> = fc.oneof(
+  fc.record({
+    kind: fc.constant(`intraPrefixUpward` as const),
+    rank: fc.integer({ min: 0, max: 4 }),
+    delta: fc.integer({ min: 1, max: 5 }),
+  }),
+  fc.record({
+    kind: fc.constant(`intraPrefixDownward` as const),
+    rank: fc.integer({ min: 0, max: 3 }),
+  }),
+  fc.record({
+    kind: fc.constant(`boundaryCrossing` as const),
+    rank: fc.integer({ min: 0, max: 4 }),
+    lowCreatedAt: fc.integer({ min: 1, max: 15 }),
+  }),
+  fc.record({
+    kind: fc.constant(`inWindowDelete` as const),
+    rank: fc.integer({ min: 0, max: 4 }),
+  }),
+  fc.record({
+    kind: fc.constant(`boundaryRowMove` as const),
+    lowCreatedAt: fc.integer({ min: 1, max: 15 }),
+  }),
+)
+
+const eagerOrdPlanArb: fc.Arbitrary<EagerOrdPlan> = fc.record({
+  rowCount: fc.integer({ min: 50, max: 90 }),
+  multiColumn: fc.boolean(),
+  steps: fc.array(eagerOrdStepArb, { minLength: 1, maxLength: 6 }),
+})
+
+const EAGER_ORD_WINDOW = 10
+
+function sortEagerOrd(
+  rows: Iterable<EagerOrdIssue>,
+  multiColumn: boolean,
+): Array<EagerOrdIssue> {
+  return [...rows]
+    .filter((r) => r.status === `open`)
+    .sort((a, b) => {
+      if (b.createdAt !== a.createdAt) return b.createdAt - a.createdAt
+      if (multiColumn && a.tie !== b.tie) return a.tie - b.tie
+      return a.id - b.id
+    })
+}
+
+function modelEagerOrderedUpdates(plan: EagerOrdPlan): Array<EagerOrdStepExp> {
+  const issues = new Map<number, EagerOrdIssue>()
+  for (let i = 1; i <= plan.rowCount; i++) {
+    issues.set(i, {
+      id: i,
+      status: i % 3 === 0 ? `closed` : `open`,
+      createdAt: i * 10,
+      tie: (i * 7) % 5,
+    })
+  }
+  const projectWindow = () =>
+    sortEagerOrd(issues.values(), plan.multiColumn)
+      .slice(0, EAGER_ORD_WINDOW)
+      .map((r) => ({ id: r.id, createdAt: r.createdAt, comments: [r.id] }))
+
+  const expected: Array<EagerOrdStepExp> = []
+  for (const step of plan.steps) {
+    const sortedOpen = sortEagerOrd(issues.values(), plan.multiColumn)
+    if (sortedOpen.length <= EAGER_ORD_WINDOW + 2) break
+    const boundaryRow = sortedOpen[EAGER_ORD_WINDOW - 1]!
+    const boundaryCreatedAt = boundaryRow.createdAt
+
+    if (step.kind === `intraPrefixUpward`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+      const strictlyInside = target.createdAt > boundaryCreatedAt
+      const nextCreatedAt = strictlyInside
+        ? target.createdAt + step.delta
+        : sortedOpen[0]!.createdAt + step.delta
+      issues.set(target.id, { ...target, createdAt: nextCreatedAt })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: strictlyInside,
+        expectRepairSnapshots: false,
+        window: projectWindow(),
+      })
+    } else if (step.kind === `intraPrefixDownward`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 3)]!
+      const strictlyInside = target.createdAt > boundaryCreatedAt + 1
+      const nextCreatedAt = strictlyInside
+        ? boundaryCreatedAt + 1
+        : target.createdAt + 1
+      issues.set(target.id, { ...target, createdAt: nextCreatedAt })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: strictlyInside,
+        expectRepairSnapshots: false,
+        window: projectWindow(),
+      })
+    } else if (step.kind === `boundaryCrossing`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+      issues.set(target.id, { ...target, createdAt: step.lowCreatedAt })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: false,
+        expectRepairSnapshots: true,
+        window: projectWindow(),
+      })
+    } else if (step.kind === `inWindowDelete`) {
+      const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+      issues.delete(target.id)
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: false,
+        expectRepairSnapshots: true,
+        window: projectWindow(),
+      })
+    } else {
+      issues.set(boundaryRow.id, {
+        ...boundaryRow,
+        createdAt: step.lowCreatedAt,
+      })
+      expected.push({
+        kind: step.kind,
+        expectZeroSnapshots: false,
+        expectRepairSnapshots: true,
+        window: projectWindow(),
+      })
+    }
+  }
+  return expected
+}
+
+async function driveEagerOrderedUpdates(
+  plan: EagerOrdPlan,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  function makeManual<T extends object>(id: string, getKey: (r: T) => number) {
+    let begin!: () => void
+    let write!: (msg: {
+      type: `insert` | `update` | `delete`
+      value: T
+    }) => void
+    let commit!: () => void
+    let markReady!: () => void
+    const utils = {
+      begin: () => begin(),
+      write: (msg: { type: `insert` | `update` | `delete`; value: T }) =>
+        write(msg),
+      commit: () => commit(),
+      markReady: () => markReady(),
+    }
+    return createCollection<T, number, typeof utils>({
+      id,
+      getKey,
+      utils,
+      startSync: true,
+      autoIndex: `off`,
+      defaultIndexType: BTreeIndex,
+      sync: {
+        rowUpdateMode: `full`,
+        sync: (methods) => {
+          begin = methods.begin
+          write = methods.write
+          commit = methods.commit
+          markReady = methods.markReady
+          return () => {}
+        },
+      },
+    })
+  }
+
+  const issues = makeManual<EagerOrdIssue>(
+    `ow-eager-issues-${plan.rowCount}`,
+    (r) => r.id,
+  )
+  const comments = makeManual<EagerOrdComment>(
+    `ow-eager-comments-${plan.rowCount}`,
+    (r) => r.id,
+  )
+  issues.createIndex((r) => r.status)
+  issues.createIndex((r) => r.createdAt)
+  comments.createIndex((r) => r.issueId)
+  comments.createIndex((r) => r.createdAt)
+
+  const liveIssues = new Map<number, EagerOrdIssue>()
+  issues.utils.begin()
+  comments.utils.begin()
+  for (let i = 1; i <= plan.rowCount; i++) {
+    const row: EagerOrdIssue = {
+      id: i,
+      status: i % 3 === 0 ? `closed` : `open`,
+      createdAt: i * 10,
+      tie: (i * 7) % 5,
+    }
+    liveIssues.set(i, row)
+    issues.utils.write({ type: `insert`, value: row })
+    comments.utils.write({
+      type: `insert`,
+      value: { id: i, issueId: i, createdAt: i },
+    })
+  }
+  issues.utils.commit()
+  issues.utils.markReady()
+  comments.utils.commit()
+  comments.utils.markReady()
+
+  const query = createLiveQueryCollection((q) => {
+    const base = q
+      .from({ issue: issues })
+      .where(({ issue }) => eq(issue.status, `open`))
+      .orderBy(({ issue }) => issue.createdAt, `desc`)
+    const ordered = plan.multiColumn
+      ? base.orderBy(({ issue }) => issue.tie, `asc`)
+      : base
+    return ordered.limit(EAGER_ORD_WINDOW).select(({ issue }) => ({
+      id: issue.id,
+      createdAt: issue.createdAt,
+      recentComments: include(
+        q
+          .from({ comment: comments })
+          .where(({ comment }) => eq(comment.issueId, issue.id))
+          .orderBy(({ comment }) => comment.createdAt, `desc`)
+          .limit(2)
+          .select(({ comment }) => ({ id: comment.id })),
+      ),
+    }))
+  })
+
+  try {
+    await query.preload()
+    await flushPromises()
+
+    let snapshotCalls = 0
+    const origSnap = issues.currentStateAsChanges.bind(issues)
+    issues.currentStateAsChanges = (opts) => {
+      snapshotCalls++
+      return origSnap(opts)
+    }
+
+    for (let stepIndex = 0; stepIndex < plan.steps.length; stepIndex++) {
+      const step = plan.steps[stepIndex]!
+      const sortedOpen = sortEagerOrd(liveIssues.values(), plan.multiColumn)
+      if (sortedOpen.length <= EAGER_ORD_WINDOW + 2) break
+      const boundaryRow = sortedOpen[EAGER_ORD_WINDOW - 1]!
+      const boundaryCreatedAt = boundaryRow.createdAt
+      snapshotCalls = 0
+
+      if (step.kind === `intraPrefixUpward`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+        const strictlyInside = target.createdAt > boundaryCreatedAt
+        const nextCreatedAt = strictlyInside
+          ? target.createdAt + step.delta
+          : sortedOpen[0]!.createdAt + step.delta
+        const next: EagerOrdIssue = { ...target, createdAt: nextCreatedAt }
+        liveIssues.set(target.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        if (strictlyInside) observe(`reach`, `eager intra-prefix upward update`)
+        if (strictlyInside && plan.multiColumn) {
+          observe(`reach`, `eager multi-column intra-prefix update`)
+        }
+      } else if (step.kind === `intraPrefixDownward`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 3)]!
+        const strictlyInside = target.createdAt > boundaryCreatedAt + 1
+        const nextCreatedAt = strictlyInside
+          ? boundaryCreatedAt + 1
+          : target.createdAt + 1
+        const next: EagerOrdIssue = { ...target, createdAt: nextCreatedAt }
+        liveIssues.set(target.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        if (strictlyInside)
+          observe(`reach`, `eager intra-prefix downward update`)
+      } else if (step.kind === `boundaryCrossing`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+        const next: EagerOrdIssue = { ...target, createdAt: step.lowCreatedAt }
+        liveIssues.set(target.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        observe(`reach`, `eager boundary-crossing update`)
+      } else if (step.kind === `inWindowDelete`) {
+        const target = sortedOpen[step.rank % (EAGER_ORD_WINDOW - 2)]!
+        liveIssues.delete(target.id)
+        issues.utils.begin()
+        issues.utils.write({ type: `delete`, value: target })
+        issues.utils.commit()
+        await flushPromises()
+        observe(`reach`, `eager in-window delete`)
+      } else {
+        const next: EagerOrdIssue = {
+          ...boundaryRow,
+          createdAt: step.lowCreatedAt,
+        }
+        liveIssues.set(boundaryRow.id, next)
+        issues.utils.begin()
+        issues.utils.write({ type: `update`, value: next })
+        issues.utils.commit()
+        await flushPromises()
+        observe(`reach`, `eager boundary-row move`)
+      }
+
+      observe(`step`, {
+        stepIndex,
+        kind: step.kind,
+        snapshotCalls,
+        window: query.toArray.map((r) => ({
+          id: r.id,
+          createdAt: r.createdAt,
+          comments: r.recentComments.toArray.map((c) => c.id),
+        })),
+      } satisfies EagerOrdStepObs)
+    }
+  } finally {
+    await Promise.all([query.cleanup(), issues.cleanup(), comments.cleanup()])
+  }
+}
+
+function checkEagerOrderedUpdates(
+  _plan: EagerOrdPlan,
+  trace: ReadonlyArray<Observation>,
+  expected: Array<EagerOrdStepExp>,
+): Verdict {
+  const stepObs = trace
+    .filter((entry) => entry.checkpoint === `step`)
+    .map((entry) => entry.value as EagerOrdStepObs)
+  const lenDiff = differs(
+    `steps`,
+    `eager ordered step count`,
+    stepObs.length,
+    expected.length,
+  )
+  if (lenDiff) return lenDiff
+  for (let i = 0; i < expected.length; i++) {
+    const actual = stepObs[i]!
+    const exp = expected[i]!
+    const winDiff = differs(
+      `step[${i}].window`,
+      `eager ordered window`,
+      actual.window,
+      exp.window,
+    )
+    if (winDiff) return winDiff
+    if (exp.expectZeroSnapshots && actual.snapshotCalls !== 0) {
+      return violation(
+        `step[${i}].snapshotCalls`,
+        `expected 0 source snapshot calls on ${exp.kind}, observed ${actual.snapshotCalls}`,
+        `eager intra-prefix zero-repair work`,
+      )
+    }
+    if (exp.expectRepairSnapshots && actual.snapshotCalls === 0) {
+      return violation(
+        `step[${i}].snapshotCalls`,
+        `expected repair snapshot call(s) on ${exp.kind}, observed 0`,
+        `eager ordered repair work`,
+      )
+    }
+  }
+  return pass
+}
+
+oracleProperty<EagerOrdPlan, Array<EagerOrdStepExp>, EagerOrdPlan>({
+  id: `ordered-work.eager-intra-prefix-update`,
+  law: {
+    statement: `On an eager indexed ordered live query (including with correlated include() children and single- or multi-column order), authoritative updates whose old and new leading sort values stay strictly before the settled prefix boundary trigger zero source snapshot repair reads while preserving exact top-K output; boundary-crossing updates, boundary-row moves, and in-window deletes still repair and match the independent array-sort reference model.`,
+    authority: `packages/db/src/query/live/ARCHITECTURE.md Law 12 (Work) and docs/contributing/oracle-reviews/2026-11-25-ordered-sort-invalidation.md, approved by maintainer (2026-12-14).`,
+    limits: `Eager indexed BTreeIndex collections of 50..90 rows with desc createdAt orderBy, optional secondary tie column, limit(10), and correlated include(); on-demand sources intentionally retain bounded repair.`,
+  },
+  owns: [`src/query/live/ordered-source-loader.ts`],
+  histories: {
+    arbitrary: eagerOrdPlanArb,
+    runs: 30,
+    fixedSeeds: [20261214],
+    states: [
+      `eager intra-prefix upward update`,
+      `eager intra-prefix downward update`,
+      `eager multi-column intra-prefix update`,
+      `eager boundary-crossing update`,
+      `eager in-window delete`,
+      `eager boundary-row move`,
+    ],
+    constructed: [
+      {
+        name: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+        enters: [
+          `eager intra-prefix upward update`,
+          `eager intra-prefix downward update`,
+          `eager boundary-crossing update`,
+          `eager boundary-row move`,
+          `eager in-window delete`,
+        ],
+        build: (base): EagerOrdPlan => ({
+          ...base,
+          multiColumn: false,
+          steps: [
+            { kind: `intraPrefixUpward`, rank: 0, delta: 2 },
+            { kind: `intraPrefixDownward`, rank: 1 },
+            { kind: `boundaryCrossing`, rank: 0, lowCreatedAt: 5 },
+            { kind: `boundaryRowMove`, lowCreatedAt: 4 },
+            { kind: `inWindowDelete`, rank: 0 },
+          ],
+        }),
+      },
+      {
+        name: `multi-column intra-prefix update`,
+        enters: [`eager multi-column intra-prefix update`],
+        build: (base): EagerOrdPlan => ({
+          ...base,
+          multiColumn: true,
+          steps: [
+            { kind: `intraPrefixUpward`, rank: 0, delta: 3 },
+            { kind: `boundaryCrossing`, rank: 1, lowCreatedAt: 5 },
+          ],
+        }),
+      },
+    ],
+  },
+  resolve: (plan) => plan,
+  model: modelEagerOrderedUpdates,
+  driver: driveEagerOrderedUpdates,
+  check: checkEagerOrderedUpdates,
+  calibrations: [
+    {
+      name: `rejects wrong top-K window output`,
+      history: {
+        constructed: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+      },
+      law: `eager ordered window`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step` &&
+          (entry.value as EagerOrdStepObs).stepIndex === 0
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EagerOrdStepObs),
+                  window: (entry.value as EagerOrdStepObs).window.slice(1),
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects unnecessary repair snapshots on eager intra-prefix update`,
+      history: {
+        constructed: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+      },
+      law: `eager intra-prefix zero-repair work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step` &&
+          (entry.value as EagerOrdStepObs).stepIndex === 0
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EagerOrdStepObs),
+                  snapshotCalls: 3,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects missing repair snapshots on boundary-crossing update`,
+      history: {
+        constructed: `single-column intra-prefix upward/downward, crossing, boundary move, and delete`,
+      },
+      law: `eager ordered repair work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `step` &&
+          (entry.value as EagerOrdStepObs).stepIndex === 2
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as EagerOrdStepObs),
+                  snapshotCalls: 0,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * Logical index combination (`and` / `or` in `src/utils/index-optimization.ts`)
+ * must stay independent of conjunct order and avoid intermediate bucket copies:
+ * intersecting a broad indexed conjunct (N rows) with a selective conjunct (S
+ * rows) visits O(min(N, S)) keys regardless of order, and unioning K indexed
+ * `eq` arms borrows each exact bucket directly instead of copying K sets.
+ */
+type LogicalIndexWorkHistory = {
+  kind: `and-broad-first` | `and-selective-first` | `or-eq-arms`
+  broadCount: number
+  selectiveCount: number
+  orArms: number
+}
+
+type LogicalIndexWorkObs = {
+  keys: Array<number>
+  setHasOps: number
+  setAddOps: number
+}
+
+const logicalIndexWorkStates = [
+  `and-broad-first`,
+  `and-selective-first`,
+  `or-eq-arms`,
+] as const
+
+const logicalIndexWorkArb: fc.Arbitrary<LogicalIndexWorkHistory> = fc.record({
+  kind: fc.constantFrom(`and-broad-first`, `and-selective-first`, `or-eq-arms`),
+  broadCount: fc.integer({ min: 150, max: 350 }),
+  selectiveCount: fc.integer({ min: 2, max: 8 }),
+  orArms: fc.integer({ min: 2, max: 5 }),
+})
+
+/**
+ * Counts the Set and Map operations that an index-optimizer call performs.
+ * A bucket borrowed from an index is a Map, so every way of reading one counts:
+ * `has`, `add`, the iterator protocol (`for...of`, spread, `Array.from`),
+ * `keys`, `values`, `entries`, and `forEach` callbacks. A copy of a borrowed
+ * bucket therefore costs one yield per entry, whichever read it uses.
+ */
+function countSetOps<T>(fn: () => T): {
+  result: T
+  hasOps: number
+  addOps: number
+  yieldOps: number
+} {
+  let hasOps = 0
+  let addOps = 0
+  let yieldOps = 0
+  const restore: Array<() => void> = []
+  const patch = (
+    target: object,
+    name: PropertyKey,
+    make: (original: (...args: Array<never>) => unknown) => unknown,
+  ) => {
+    const original = Object.getOwnPropertyDescriptor(target, name)!
+    Object.defineProperty(target, name, {
+      ...original,
+      value: make(original.value as (...args: Array<never>) => unknown),
+    })
+    restore.push(() => Object.defineProperty(target, name, original))
+  }
+  const wrapIter = <U>(iter: IterableIterator<U>): IterableIterator<U> => {
+    const next = iter.next.bind(iter)
+    iter.next = () => {
+      const res = next()
+      if (!res.done) yieldOps++
+      return res
+    }
+    return iter
+  }
+  for (const proto of [Map.prototype, Set.prototype]) {
+    patch(
+      proto,
+      `has`,
+      (original) =>
+        function (this: unknown, ...args: Array<unknown>) {
+          hasOps++
+          return Reflect.apply(original, this, args)
+        },
+    )
+    patch(
+      proto,
+      `forEach`,
+      (original) =>
+        function (this: unknown, cb: unknown, ...rest: Array<unknown>) {
+          const counted = (...args: Array<unknown>) => {
+            yieldOps++
+            return Reflect.apply(
+              cb as (...a: Array<unknown>) => unknown,
+              rest[0],
+              args,
+            )
+          }
+          return Reflect.apply(original, this, [counted, ...rest])
+        },
+    )
+  }
+  patch(
+    Set.prototype,
+    `add`,
+    (original) =>
+      function (this: unknown, ...args: Array<unknown>) {
+        addOps++
+        return Reflect.apply(original, this, args)
+      },
+  )
+  for (const proto of [Map.prototype, Set.prototype]) {
+    for (const name of [Symbol.iterator, `keys`, `values`, `entries`]) {
+      patch(
+        proto,
+        name,
+        (original) =>
+          function (this: object) {
+            return wrapIter(
+              Reflect.apply(original, this, []) as IterableIterator<unknown>,
+            )
+          },
+      )
+    }
+  }
+  try {
+    return { result: fn(), hasOps, addOps, yieldOps }
+  } finally {
+    for (const undo of restore.reverse()) undo()
+  }
+}
+
+/**
+ * Runs one logical-index history and observes its matched keys and Set work.
+ * With `copyBroadBucket`, the mutant driver copies the borrowed broad bucket
+ * inside the counted call, as a `Array.from(bucket)` before the intersection
+ * would. The calibration uses it to show the counter sees that copy.
+ */
+async function driveLogicalIndexWork(
+  history: LogicalIndexWorkHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+  copyBroadBucket: boolean,
+): Promise<void> {
+  observe(`reach`, history.kind)
+  const col = createCollection(
+    localOnlyCollectionOptions<
+      {
+        id: number
+        broad: number
+        sel: number
+        arm: number
+      },
+      number
+    >({
+      id: `logical-idx-${history.kind}-${history.broadCount}-${history.selectiveCount}`,
+      getKey: (row) => row.id,
+      defaultIndexType: BTreeIndex,
+      autoIndex: `off`,
+    }),
+  )
+  try {
+    col.createIndex((r) => r.broad)
+    col.createIndex((r) => r.sel)
+    col.createIndex((r) => r.arm)
+    const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+    const rows = Array.from({ length: history.broadCount }, (_, i) => {
+      const id = i + 1
+      const arm = Math.floor(i / perArm)
+      return {
+        id,
+        broad: 1,
+        sel: id <= history.selectiveCount ? 1 : id + 100,
+        arm,
+      }
+    })
+    col.insert(rows)
+
+    const broadEq = eq(new PropRef([`broad`]), new Value(1))
+    const selEq = eq(new PropRef([`sel`]), new Value(1))
+    const orArmExprs = Array.from({ length: history.orArms }, (_, arm) =>
+      eq(new PropRef([`arm`]), new Value(arm)),
+    )
+    const [firstOrArm, secondOrArm, ...restOrArms] = orArmExprs
+    const expr =
+      history.kind === `and-broad-first`
+        ? and(broadEq, selEq)
+        : history.kind === `and-selective-first`
+          ? and(selEq, broadEq)
+          : or(firstOrArm!, secondOrArm!, ...restOrArms)
+
+    const {
+      result,
+      hasOps: setHasOps,
+      addOps: setAddOps,
+      yieldOps,
+    } = countSetOps(() => {
+      if (copyBroadBucket) {
+        const broad = [...col.indexes.values()][0]!.lookup(`eq`, 1)
+        Array.from(broad)
+      }
+      return optimizeExpressionWithIndexes(expr, col)
+    })
+
+    const keys = [...result.matchingKeys].sort((a, b) => a - b)
+    // Mutate returned result Set and repeat lookup to verify zero internal bucket aliasing.
+    result.matchingKeys.add(-999)
+    result.matchingKeys.clear()
+    const repeatKeys = [
+      ...optimizeExpressionWithIndexes(expr, col).matchingKeys,
+    ].sort((a, b) => a - b)
+    observe(`result`, {
+      keys: JSON.stringify(keys) === JSON.stringify(repeatKeys) ? keys : [-999],
+      setHasOps: Math.max(setHasOps, yieldOps),
+      setAddOps,
+    } satisfies LogicalIndexWorkObs)
+  } finally {
+    await col.cleanup()
+  }
+}
+
+oracleProperty<
+  LogicalIndexWorkHistory,
+  {
+    keys: Array<number>
+    maxSetHasOps: number
+    maxSetAddOps: number
+  }
+>({
+  id: `ordered-work.logical-index-work`,
+  law: {
+    statement: `For every indexed AND intersection regardless of conjunct order, optimizeExpressionWithIndexes visits O(min bucket size) keys, and for every indexed OR of eq arms, unioning borrows exact buckets without copying intermediate Sets.`,
+    authority: `AGENTS.md Algorithm Efficiency rule and src/utils/index-optimization.ts.`,
+    limits: `Single-collection BTreeIndex lookups with 150..350 broad rows, 2..8 selective rows, and 2..5 OR equality arms.`,
+  },
+  owns: [`src/utils/index-optimization.ts`],
+  histories: {
+    arbitrary: logicalIndexWorkArb,
+    runs: 40,
+    fixedSeeds: [20261214],
+    states: logicalIndexWorkStates,
+    constructed: [
+      {
+        name: `AND with broad conjunct first`,
+        enters: [`and-broad-first`],
+        build: (base) => ({
+          ...base,
+          kind: `and-broad-first`,
+          broadCount: 300,
+          selectiveCount: 3,
+        }),
+      },
+      {
+        name: `AND with selective conjunct first`,
+        enters: [`and-selective-first`],
+        build: (base) => ({
+          ...base,
+          kind: `and-selective-first`,
+          broadCount: 300,
+          selectiveCount: 3,
+        }),
+      },
+      {
+        name: `OR of equality arms`,
+        enters: [`or-eq-arms`],
+        build: (base) => ({
+          ...base,
+          kind: `or-eq-arms`,
+          broadCount: 250,
+          orArms: 4,
+        }),
+      },
+    ],
+  },
+  model: (history) => {
+    if (history.kind === `or-eq-arms`) {
+      const perArm = Math.floor(history.broadCount / (history.orArms + 1))
+      const totalMatched = perArm * history.orArms
+      const keys = Array.from({ length: totalMatched }, (_, i) => i + 1)
+      return {
+        keys,
+        maxSetHasOps: totalMatched + 20,
+        // Without borrowing, each arm copies its bucket into a Set before
+        // unionSets adds every key again (~2 * totalMatched adds).
+        maxSetAddOps: totalMatched + 12,
+      }
+    }
+    const keys = Array.from({ length: history.selectiveCount }, (_, i) => i + 1)
+    return {
+      keys,
+      // Smallest-bucket-first checks only `selectiveCount` keys, never `broadCount`.
+      maxSetHasOps: history.selectiveCount * 4 + 12,
+      maxSetAddOps: history.selectiveCount * 2 + 12,
+    }
+  },
+  driver: (history, observe) => driveLogicalIndexWork(history, observe, false),
+  check: (_history, trace, expected) => {
+    const entry = trace.find((item) => item.checkpoint === `result`)
+    if (!entry) {
+      return violation(`result`, `missing result`, `logical index keys`)
+    }
+    const actual = entry.value as LogicalIndexWorkObs
+    const keyDiff = differs(
+      `result.keys`,
+      `logical index keys`,
+      actual.keys,
+      expected.keys,
+    )
+    if (keyDiff) return keyDiff
+    if (actual.setHasOps > expected.maxSetHasOps) {
+      return violation(
+        `result.setHasOps`,
+        `expected at most ${expected.maxSetHasOps} Set.has ops, observed ${actual.setHasOps}`,
+        `logical index intersection work`,
+      )
+    }
+    if (actual.setAddOps > expected.maxSetAddOps) {
+      return violation(
+        `result.setAddOps`,
+        `expected at most ${expected.maxSetAddOps} Set.add ops, observed ${actual.setAddOps}`,
+        `logical index union work`,
+      )
+    }
+    return pass
+  },
+  calibrations: [
+    {
+      name: `rejects wrong matched keys`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index keys`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: { ...(entry.value as LogicalIndexWorkObs), keys: [-1] },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects copying the borrowed broad bucket inside the AND work`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index intersection work`,
+      driver: (history, observe) =>
+        driveLogicalIndexWork(history, observe, true),
+    },
+    {
+      name: `rejects iterating broad bucket first in AND`,
+      history: { constructed: `AND with broad conjunct first` },
+      law: `logical index intersection work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as LogicalIndexWorkObs),
+                  setHasOps: 1000,
+                },
+              }
+            : entry,
+        ),
+    },
+    {
+      name: `rejects copying intermediate buckets in OR`,
+      history: { constructed: `OR of equality arms` },
+      law: `logical index union work`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `result`
+            ? {
+                ...entry,
+                value: {
+                  ...(entry.value as LogicalIndexWorkObs),
+                  setAddOps: 1000,
+                },
+              }
+            : entry,
+        ),
+    },
+  ],
+})
+
+/**
+ * ## A foreign range value costs a scan only while it is stored
+ *
+ * This section owns the index-domain recovery of an unordered WHERE range
+ * snapshot, `collection.currentStateAsChanges({ where: gt(row.value, c) })`,
+ * over a `BasicIndex` or `BTreeIndex` on a numeric field. It owns the range
+ * value domains in `src/indexes/base-index.ts` and the index methods that
+ * keep them.
+ *
+ * ```ts
+ * currentStateAsChanges({ where: gt(row.value, c) }) // → the rows the WHERE admits, always
+ * // → reads no stored row, when every indexed value is a number
+ * // → reads each stored row once, while any row holds a foreign value such as [c + 7]
+ * // → reads no stored row again, once that row is deleted or updated to a number
+ * index.build(collection.entries()) // → the same, after a rebuild
+ * ```
+ *
+ * Why should one array in a numeric index cost anything after it is gone? A
+ * value outside the operand's domain can sort apart from the numbers in the
+ * index and still satisfy the WHERE, so a range lookup could omit it. The
+ * IndexInterface says callers "must fall back to a full scan" then. The trap
+ * is the return: the index must forget the foreign value when its row is
+ * deleted, updated back to a number, or rebuilt, or every later snapshot
+ * keeps scanning (the old `index-domain-recovery-work` test, adopted into
+ * this owner by maintainer decision, 2026-12-15).
+ *
+ * The parts are the domain census (how many indexed values each value
+ * domain holds), the guard (a range lookup is served by the index only when
+ * the census holds the operand's domain alone), and the scan (the stored-row
+ * traversal that answers when the guard refuses).
+ *
+ * `index-domain-recovery-rows`: for every history, each snapshot holds
+ * exactly the numeric rows whose value exceeds `c`, and exactly the foreign
+ * rows that the same WHERE admits without an index. The docs define `gt` for
+ * numbers, strings, and dates, not for a number beside an array, so the
+ * foreign rows' expected membership is a relation: a second Collection with
+ * no index holds only the foreign rows and answers the same snapshot. An
+ * index must not change a snapshot's rows.
+ * `index-domain-recovery-scan`: for every history, a snapshot reads no stored
+ * row while the census holds numbers alone, and reads each stored row exactly
+ * once while a foreign value is stored, as the old test required (size + 1
+ * for one foreign row).
+ *
+ * Histories vary the index type, the source size (2 to 10,000 numeric rows
+ * with `value = id`), the cut `c` just below the top values, one to three
+ * foreign rows of seven shapes (a one-element array, a two-element array, a
+ * numeric string, a bigint, a boolean, a Date, a plain object), each retired
+ * by a delete or by an update to a number, a rebuild while a foreign value is
+ * stored, and one to three snapshots after each retirement. The model reads
+ * only the plan. The driver counts every row the indexed Collection's
+ * stored-row traversal and `entries()` visit during each snapshot.
+ *
+ * Limits: one range operator (`gt`) on a top-level numeric field, sync writes
+ * only (no optimistic state, which changes the traversal), no ordered or
+ * limited snapshot, no live query, and no foreign value that stays after its
+ * row is updated (an update to another foreign value). The scan bound is
+ * exact for an unordered snapshot; it does not bound ordered reads, whose
+ * domain guard is the ordered-plan eligibility that
+ * `mixed-index-order-oracle.test.ts` owns.
+ */
+const foreignShapes = [
+  `array`,
+  `pair`,
+  `string`,
+  `bigint`,
+  `boolean`,
+  `date`,
+  `object`,
+] as const
+type ForeignShape = (typeof foreignShapes)[number]
+const domainRecoveryHistory = fc.record({
+  index: fc.constantFrom(`basic` as const, `btree` as const),
+  size: fc.integer({ min: 2, max: 10_000 }),
+  // The cut sits `above` rows below the largest numeric value, so at least
+  // one numeric row always matches and the index range is never empty.
+  above: fc.integer({ min: 1, max: 6 }),
+  foreign: fc.array(
+    fc.record({
+      shape: fc.constantFrom(...foreignShapes),
+      // The foreign value's number, relative to the cut.
+      offset: fc.integer({ min: -3, max: 8 }),
+      retirement: fc.constantFrom(`delete` as const, `update` as const),
+      // An update's numeric value, relative to the cut.
+      updateOffset: fc.integer({ min: -10_000, max: 3 }),
+    }),
+    { minLength: 1, maxLength: 3 },
+  ),
+  rebuildWhileForeign: fc.boolean(),
+  rereads: fc.integer({ min: 1, max: 3 }),
+})
+type DomainRecoveryHistory =
+  typeof domainRecoveryHistory extends fc.Arbitrary<infer H> ? H : never
+const domainCut = (h: Pick<DomainRecoveryHistory, `size` | `above`>) =>
+  h.size - 1 - h.above
+
+function foreignValue(shape: ForeignShape, value: number): unknown {
+  if (shape === `array`) return [value]
+  if (shape === `pair`) return [value, 0]
+  if (shape === `string`) return String(value)
+  if (shape === `bigint`) return BigInt(value)
+  if (shape === `boolean`) return value > 0
+  if (shape === `date`) return new Date(value)
+  return { value }
+}
+
+/**
+ * The plan's snapshot reads, in order. Each names what is stored when it
+ * runs: the numeric rows the WHERE admits by arithmetic, the foreign rows
+ * whose membership the unindexed relation decides, and the stored-row count.
+ */
+type DomainRecoveryRead = {
+  label: string
+  numericMatches: Array<number>
+  foreignKeys: Array<number>
+  stored: number
+}
+function domainRecoveryReads(
+  h: DomainRecoveryHistory,
+): Array<DomainRecoveryRead> {
+  const c = domainCut(h)
+  // Rows are a plain Map from key to either a number or `foreign`.
+  const rows = new Map<number, number | `foreign`>()
+  for (let id = 0; id < h.size; id++) rows.set(id, id)
+  const reads: Array<DomainRecoveryRead> = []
+  const read = (label: string) =>
+    reads.push({
+      label,
+      numericMatches: [...rows]
+        .filter(([, value]) => value !== `foreign` && value > c)
+        .map(([key]) => key)
+        .sort((a, b) => a - b),
+      foreignKeys: [...rows]
+        .filter(([, value]) => value === `foreign`)
+        .map(([key]) => key)
+        .sort((a, b) => a - b),
+      stored: rows.size,
+    })
+  read(`numeric rows only`)
+  h.foreign.forEach((_, i) => {
+    rows.set(h.size + i, `foreign`)
+    read(`foreign row ${i} inserted`)
+  })
+  if (h.rebuildWhileForeign) read(`rebuilt while foreign`)
+  h.foreign.forEach(({ retirement, updateOffset }, i) => {
+    if (retirement === `delete`) rows.delete(h.size + i)
+    else rows.set(h.size + i, c + updateOffset)
+    for (let n = 0; n < h.rereads; n++) read(`foreign row ${i} ${retirement}d`)
+  })
+  read(`rebuilt after retirement`)
+  return reads
+}
+
+/** The scan law's owed count: none unless a foreign value is stored. */
+const owedScan = (read: DomainRecoveryRead) =>
+  read.foreignKeys.length > 0 ? read.stored : 0
+
+const domainRecoveryStates = {
+  retired: (index: string, retirement: string) =>
+    `${index} ${retirement} retires the last foreign value`,
+  rebuilt: (index: string) =>
+    `${index} rebuilt while a foreign value is stored`,
+  remaining: (index: string) =>
+    `${index} retirement leaves another foreign value stored`,
+  shape: (shape: ForeignShape) => `${shape} foreign value read`,
+}
+const domainIndexes = [`basic`, `btree`] as const
+const domainRetirements = [`delete`, `update`] as const
+const domainRecoveryConstructions = [
+  ...domainIndexes.flatMap((index) =>
+    domainRetirements.map((retirement) => ({
+      name: domainRecoveryStates.retired(index, retirement),
+      enters: [domainRecoveryStates.retired(index, retirement)],
+      build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+        ...base,
+        index,
+        foreign: base.foreign.map((row) => ({ ...row, retirement })),
+      }),
+    })),
+  ),
+  ...domainIndexes.map((index) => ({
+    name: domainRecoveryStates.rebuilt(index),
+    enters: [domainRecoveryStates.rebuilt(index)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+      ...base,
+      index,
+      rebuildWhileForeign: true,
+    }),
+  })),
+  ...domainIndexes.map((index) => ({
+    name: domainRecoveryStates.remaining(index),
+    enters: [domainRecoveryStates.remaining(index)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+      ...base,
+      index,
+      foreign: [base.foreign[0]!, base.foreign[1] ?? base.foreign[0]!],
+    }),
+  })),
+  ...foreignShapes.map((shape) => ({
+    name: domainRecoveryStates.shape(shape),
+    enters: [domainRecoveryStates.shape(shape)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => ({
+      ...base,
+      foreign: [{ ...base.foreign[0]!, shape }, ...base.foreign.slice(1)],
+    }),
+  })),
+]
+// The old test's eight cases: one array `[size + 5]` above the cut
+// `size - 2`, retired by a delete or by an update to 0, then three snapshots
+// and a rebuild.
+const domainRecoveryFixed = domainIndexes.flatMap((index) =>
+  [100, 10_000].flatMap((size) =>
+    domainRetirements.map((retirement) => ({
+      name: `${index} restores range lookup after ${retirement} in ${size} rows`,
+      history: {
+        index,
+        size,
+        above: 1,
+        foreign: [
+          {
+            shape: `array` as const,
+            offset: 7,
+            retirement,
+            updateOffset: retirement === `update` ? 2 - size : 0,
+          },
+        ],
+        rebuildWhileForeign: false,
+        rereads: 3,
+      } satisfies DomainRecoveryHistory,
+    })),
+  ),
+)
+
+type DomainRecoverySnapshot = {
+  label: string
+  keys: Array<number>
+  admitted: Array<number>
+  scanned: number
+}
+
+/**
+ * The driver syncs the numeric rows, creates the index, and then applies the
+ * plan through sync transactions. A second Collection with no index receives
+ * only the foreign rows, so its snapshot is the unindexed answer for them.
+ * A row updated back to a number leaves that Collection. Each snapshot records
+ * the indexed keys, the unindexed foreign keys, and the rows the indexed
+ * Collection visited. Reach names production facts: what
+ * `collection.get` holds at each read.
+ */
+async function receiveDomainRecovery(
+  h: DomainRecoveryHistory,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  type DomainRow = { id: number; value: unknown }
+  const c = domainCut(h)
+  const syncs: Array<Parameters<SyncConfig<DomainRow>[`sync`]>[0]> = []
+  const open = (initial: number) =>
+    createCollection<DomainRow>({
+      getKey: (row) => row.id,
+      autoIndex: `off`,
+      sync: {
+        sync: (context) => {
+          syncs.push(context)
+          context.begin()
+          for (let id = 0; id < initial; id++)
+            context.write({ type: `insert`, value: { id, value: id } })
+          context.commit()
+          context.markReady()
+        },
+      },
+    })
+  const indexed = open(h.size)
+  const reference = open(0)
+  try {
+    await indexed.preload()
+    await reference.preload()
+    const [indexedSync, referenceSync] = syncs as [
+      (typeof syncs)[number],
+      (typeof syncs)[number],
+    ]
+    const index = indexed.createIndex((row) => row.value, {
+      indexType: h.index === `basic` ? BasicIndex : BTreeIndex,
+    })
+    let scanned = 0
+    const entries = indexed.entries.bind(indexed)
+    indexed.entries = function* () {
+      for (const entry of entries()) {
+        scanned++
+        yield entry
+      }
+    } as typeof indexed.entries
+    const storedEntries = indexed._state.visitEntriesPassing.bind(
+      indexed._state,
+    )
+    indexed._state.visitEntriesPassing = function (prefilter, visit) {
+      storedEntries((row) => {
+        scanned++
+        return prefilter(row)
+      }, visit)
+    }
+    const where = new Func<boolean>(`gt`, [
+      new PropRef([`value`]),
+      new Value(c),
+    ])
+    // `currentStateAsChanges` is typed `void` for an unready Collection.
+    const keysOf = (collection: typeof indexed) =>
+      (
+        (collection.currentStateAsChanges({ where }) as
+          Array<{ key: string | number }> | undefined) ?? []
+      )
+        .map(({ key }) => Number(key))
+        .sort((a, b) => a - b)
+    // The foreign rows that production still stores with a non-number value.
+    const foreignStored = () =>
+      h.foreign.filter((_, i) => {
+        const value = indexed.get(h.size + i)?.value
+        return value !== undefined && typeof value !== `number`
+      })
+    const read = (label: string) => {
+      for (const { shape } of foreignStored())
+        observe(`reach`, domainRecoveryStates.shape(shape))
+      scanned = 0
+      const keys = keysOf(indexed)
+      const visited = scanned
+      observe(`range snapshot`, {
+        label,
+        keys,
+        admitted: keysOf(reference),
+        scanned: visited,
+      } satisfies DomainRecoverySnapshot)
+    }
+    type DomainChange =
+      | { type: `insert` | `update`; value: DomainRow }
+      | { type: `delete`; key: number }
+    const commit = (context: (typeof syncs)[number], change: DomainChange) => {
+      context.begin()
+      context.write(change)
+      context.commit()
+    }
+    // The reference holds only the rows that are foreign now, so a row
+    // updated back to a number leaves it: its membership is arithmetic.
+    const write = (change: DomainChange) => {
+      commit(indexedSync, change)
+      commit(
+        referenceSync,
+        change.type === `update`
+          ? { type: `delete`, key: change.value.id }
+          : change,
+      )
+    }
+    read(`numeric rows only`)
+    h.foreign.forEach(({ shape, offset }, i) => {
+      write({
+        type: `insert`,
+        value: { id: h.size + i, value: foreignValue(shape, c + offset) },
+      })
+      read(`foreign row ${i} inserted`)
+    })
+    if (h.rebuildWhileForeign) {
+      if (foreignStored().length > 0)
+        observe(`reach`, domainRecoveryStates.rebuilt(h.index))
+      index.build(entries())
+      read(`rebuilt while foreign`)
+    }
+    h.foreign.forEach(({ retirement, updateOffset }, i) => {
+      const before = foreignStored().length
+      write(
+        retirement === `delete`
+          ? { type: `delete`, key: h.size + i }
+          : {
+              type: `update`,
+              value: { id: h.size + i, value: c + updateOffset },
+            },
+      )
+      const after = foreignStored().length
+      if (before > 0 && after === 0)
+        observe(`reach`, domainRecoveryStates.retired(h.index, retirement))
+      if (after > 0 && after < before)
+        observe(`reach`, domainRecoveryStates.remaining(h.index))
+      for (let n = 0; n < h.rereads; n++)
+        read(`foreign row ${i} ${retirement}d`)
+    })
+    index.build(entries())
+    read(`rebuilt after retirement`)
+  } finally {
+    await indexed.cleanup()
+    await reference.cleanup()
+  }
+}
+
+const snapshotsOf = (observations: ReadonlyArray<Observation>) =>
+  observations
+    .filter((o) => o.checkpoint === `range snapshot`)
+    .map((o) => o.value as DomainRecoverySnapshot)
+const domainRecoveryHistories = {
+  arbitrary: domainRecoveryHistory,
+  runs: 30,
+  fixedSeeds: [24910015],
+  states: [
+    ...domainIndexes.flatMap((index) =>
+      domainRetirements.map((retirement) =>
+        domainRecoveryStates.retired(index, retirement),
+      ),
+    ),
+    ...domainIndexes.map(domainRecoveryStates.rebuilt),
+    ...domainIndexes.map(domainRecoveryStates.remaining),
+    ...foreignShapes.map(domainRecoveryStates.shape),
+  ],
+  constructed: domainRecoveryConstructions,
+  fixed: domainRecoveryFixed,
+}
+const domainRecoveryLabel = (read: DomainRecoveryRead, i: number) =>
+  `snapshot ${i} (${read.label})`
+
+oracleProperty({
+  id: `ordered-work.index-domain-recovery-rows`,
+  law: {
+    statement: `For every BasicIndex or BTreeIndex history on a numeric field that stores, rebuilds and retires foreign values, each gt range snapshot holds exactly the numeric rows above the cut and exactly the foreign rows that the same WHERE admits without an index.`,
+    authority: `IndexInterface.canOptimizeRangeFor and supportsRangeOptimization (an index must not omit matching rows; callers fall back to a full scan); docs/guides/live-queries.md gt for numbers; the old index-domain-recovery-work test, adopted into this owner by maintainer decision, 2026-12-15.`,
+    limits: `One gt predicate on a top-level numeric field; sync writes; seven foreign shapes, whose membership is the unindexed relation, not a stated rule; no ordered, limited or optimistic snapshot.`,
+  },
+  owns: [
+    'src/indexes/base-index.ts#BaseIndex.canOptimizeRangeFor',
+    'src/indexes/base-index.ts#BaseIndex.addRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.removeRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.clearRangeValues',
+    'src/indexes/basic-index.ts#BasicIndex.add',
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/basic-index.ts#BasicIndex.build',
+    'src/indexes/basic-index.ts#BasicIndex.clear',
+    'src/indexes/btree-index.ts#BTreeIndex.add',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.build',
+    'src/indexes/btree-index.ts#BTreeIndex.clear',
+  ],
+  histories: domainRecoveryHistories,
+  model: domainRecoveryReads,
+  driver: receiveDomainRecovery,
+  // The relation: the indexed keys are the model's numeric matches plus the
+  // foreign rows the unindexed Collection admits, which must be stored ones.
+  check: (_h, observations, reads) => {
+    const snapshots = snapshotsOf(observations)
+    for (const [i, read] of reads.entries()) {
+      const actual = snapshots[i]
+      const checkpoint = domainRecoveryLabel(read, i)
+      const strays = (actual?.admitted ?? []).filter(
+        (key) => !read.foreignKeys.includes(key),
+      )
+      const verdict =
+        differs(checkpoint, `range snapshot rows`, actual?.label, read.label) ??
+        differs(checkpoint, `range snapshot rows`, strays, []) ??
+        differs(
+          checkpoint,
+          `range snapshot rows`,
+          actual?.keys,
+          [...read.numericMatches, ...(actual?.admitted ?? [])].sort(
+            (a, b) => a - b,
+          ),
+        )
+      if (verdict) return verdict
+    }
+    return (
+      differs(
+        `range snapshots`,
+        `range snapshot rows`,
+        snapshots.length,
+        reads.length,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects an indexed snapshot that drops a matching numeric row`,
+      history: { fixed: domainRecoveryFixed[0]!.name },
+      law: `range snapshot rows`,
+      corrupt: (trace) =>
+        trace.map((o, i) =>
+          o.checkpoint === `range snapshot` &&
+          i === trace.findIndex((p) => p.checkpoint === `range snapshot`)
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as DomainRecoverySnapshot),
+                  keys: (o.value as DomainRecoverySnapshot).keys.slice(1),
+                },
+              }
+            : o,
+        ),
+    },
+    {
+      name: `rejects an indexed snapshot that omits an admitted foreign row`,
+      history: { fixed: domainRecoveryFixed[0]!.name },
+      law: `range snapshot rows`,
+      corrupt: (trace) =>
+        trace.map((o) => {
+          if (o.checkpoint !== `range snapshot`) return o
+          const snapshot = o.value as DomainRecoverySnapshot
+          return {
+            ...o,
+            value: {
+              ...snapshot,
+              keys: snapshot.keys.filter(
+                (key) => !snapshot.admitted.includes(key),
+              ),
+            },
+          }
+        }),
+    },
+  ],
+  timeout: 120_000,
+})
+
+oracleProperty({
+  id: `ordered-work.index-domain-recovery-scan`,
+  law: {
+    statement: `For every BasicIndex or BTreeIndex history on a numeric field that stores, rebuilds and retires foreign values, a gt range snapshot reads no stored row while every indexed value is a number, and reads each stored row exactly once while a foreign value is stored.`,
+    authority: `IndexInterface.canOptimizeRangeFor and supportsRangeOptimization (a mixed domain falls back to a full scan); the old index-domain-recovery-work test (scan counts 0, size + 1, 0, 0), adopted into this owner by maintainer decision, 2026-12-15.`,
+    limits: `Unordered gt snapshots on a top-level numeric field; sync writes; counts rows that the stored-row traversal and entries() visit, not index node visits; no ordered, limited or optimistic snapshot.`,
+  },
+  owns: [
+    'src/indexes/base-index.ts#BaseIndex.canOptimizeRangeFor',
+    'src/indexes/base-index.ts#BaseIndex.addRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.removeRangeValue',
+    'src/indexes/base-index.ts#BaseIndex.clearRangeValues',
+    'src/indexes/basic-index.ts#BasicIndex.add',
+    'src/indexes/basic-index.ts#BasicIndex.remove',
+    'src/indexes/basic-index.ts#BasicIndex.update',
+    'src/indexes/basic-index.ts#BasicIndex.build',
+    'src/indexes/basic-index.ts#BasicIndex.clear',
+    'src/indexes/btree-index.ts#BTreeIndex.add',
+    'src/indexes/btree-index.ts#BTreeIndex.remove',
+    'src/indexes/btree-index.ts#BTreeIndex.update',
+    'src/indexes/btree-index.ts#BTreeIndex.build',
+    'src/indexes/btree-index.ts#BTreeIndex.clear',
+  ],
+  histories: domainRecoveryHistories,
+  model: domainRecoveryReads,
+  driver: receiveDomainRecovery,
+  check: (_h, observations, reads) => {
+    const snapshots = snapshotsOf(observations)
+    for (const [i, read] of reads.entries()) {
+      const verdict = differs(
+        domainRecoveryLabel(read, i),
+        `range snapshot scan`,
+        { label: snapshots[i]?.label, scanned: snapshots[i]?.scanned },
+        { label: read.label, scanned: owedScan(read) },
+      )
+      if (verdict) return verdict
+    }
+    return (
+      differs(
+        `range snapshots`,
+        `range snapshot scan`,
+        snapshots.length,
+        reads.length,
+      ) ?? pass
+    )
+  },
+  calibrations: [
+    {
+      name: `rejects a snapshot that keeps scanning after the foreign value retires`,
+      history: { constructed: domainRecoveryStates.retired(`basic`, `delete`) },
+      law: `range snapshot scan`,
+      corrupt: (trace, h) => {
+        const owed = domainRecoveryReads(h)
+        let i = -1
+        return trace.map((o) => {
+          if (o.checkpoint !== `range snapshot`) return o
+          i++
+          const read = owed[i]!
+          return read.foreignKeys.length === 0 && i > h.foreign.length
+            ? {
+                ...o,
+                value: {
+                  ...(o.value as DomainRecoverySnapshot),
+                  scanned: read.stored,
+                },
+              }
+            : o
+        })
+      },
+    },
+    {
+      name: `rejects a snapshot that trusts the index while a foreign value is stored`,
+      history: { constructed: domainRecoveryStates.retired(`btree`, `update`) },
+      law: `range snapshot scan`,
+      corrupt: (trace) =>
+        trace.map((o) =>
+          o.checkpoint === `range snapshot` &&
+          (o.value as DomainRecoverySnapshot).label === `foreign row 0 inserted`
+            ? {
+                ...o,
+                value: { ...(o.value as DomainRecoverySnapshot), scanned: 0 },
+              }
+            : o,
+        ),
+    },
+  ],
+  timeout: 120_000,
 })

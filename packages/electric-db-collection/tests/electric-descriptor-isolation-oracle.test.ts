@@ -1,3 +1,40 @@
+/**
+ * # Can reused Electric descriptors keep independent owners and tag state?
+ *
+ * This oracle owns the promise that Collections created from one Electric
+ * descriptor keep independent owners and tag state, checked on their public
+ * snapshots, durable rows and unsubscribe calls. It owns
+ * `src/electric.ts#electricCollectionOptions`.
+ *
+ * ```ts
+ * createCollection({ ...electricCollectionOptions(config), id }) // → its own sync run, row updates and acknowledgement waiters, apart from each peer
+ * collection.cleanup()                                           // → unsubscribes its own stream only; a peer keeps receiving rows
+ * collection.preload()                                           // → keeps tag membership after a compatible warm resume; rebuilds it from a fresh snapshot
+ * collection.get(key)                                            // → undefined once a move-out empties the row's tag membership, and not before
+ * ```
+ *
+ * One descriptor may create several Collections, but each Collection must own
+ * its sync run, acknowledgement waiters, tag membership, and cleanup.
+ * A compatible warm resume retains selected tags; a fresh snapshot rebuilds them.
+ * A `move-out` removes a row only after its modeled tag membership is empty.
+ *
+ * Plain Maps and tag sets form the independent model. Generated histories vary
+ * descriptor form, sync mode, warm and cold restart, interrupted recovery,
+ * edits, and tag removals. The driver uses the real Collection, Electric
+ * adapter, persisted wrapper, and a controlled ShapeStream SDK boundary.
+ * Checkpoints compare coherent public snapshots, durable rows, recovery traces,
+ * acknowledgement ownership, and unsubscribe calls. Restart demand must use
+ * the current stream's capability and wait for its source rows to apply.
+ * This fixture has no managed cache claim. Its on-demand recovery uses a full
+ * source snapshot: cached rows remain visible until the first source batch,
+ * while a new demand waits for the replacement commit. Managed scoped recovery
+ * has separate real-adapter and installed-SDK owners.
+ * The installed-SDK delivery oracle receives the mock's full-mode restriction.
+ *
+ * Fixed and random campaigns retain replay inputs through the shared oracle
+ * configuration. The controlled stream does not establish live Electric HTTP
+ * framing or service behavior; those have separate owners.
+ */
 import { fc } from '@fast-check/vitest'
 import { beforeEach, expect, vi } from 'vitest'
 import { createCollection } from '@tanstack/db'
@@ -23,32 +60,6 @@ import type { TagExposure } from './electric-descriptor-harness'
 import type { TestRow } from './electric-persistence-fixture'
 import type { Message } from '@electric-sql/client'
 import type { ElectricCollectionUtils } from '../src/electric'
-
-/**
- * # Can reused Electric descriptors keep independent owners and tag state?
- *
- * One descriptor may create several Collections, but each Collection must own
- * its sync run, acknowledgement waiters, tag membership, and cleanup.
- * A compatible warm resume retains selected tags; a fresh snapshot rebuilds them.
- * A `move-out` removes a row only after its modeled tag membership is empty.
- *
- * Plain Maps and tag sets form the independent model. Generated histories vary
- * descriptor form, sync mode, warm and cold restart, interrupted recovery,
- * edits, and tag removals. The driver uses the real Collection, Electric
- * adapter, persisted wrapper, and a controlled ShapeStream SDK boundary.
- * Checkpoints compare coherent public snapshots, durable rows, recovery traces,
- * acknowledgement ownership, and unsubscribe calls. Restart demand must use
- * the current stream's capability and wait for its source rows to apply.
- * This fixture has no managed cache claim. Its on-demand recovery uses a full
- * source snapshot: cached rows remain visible until the first source batch,
- * while a new demand waits for the replacement commit. Managed scoped recovery
- * has separate real-adapter and installed-SDK owners.
- * The installed-SDK delivery oracle receives the mock's full-mode restriction.
- *
- * Fixed and random campaigns retain replay inputs through the shared oracle
- * configuration. The controlled stream does not establish live Electric HTTP
- * framing or service behavior; those have separate owners.
- */
 
 // Ordinary tests stand aside during any path replay, which runs one property.
 vi.mock(`@electric-sql/client`, async () =>

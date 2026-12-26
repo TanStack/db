@@ -1,55 +1,18 @@
-import { fc } from '@fast-check/vitest'
-import { expect, vi } from 'vitest'
-import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
-import { oracleRuns } from '../../db/tests/oracle-config'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import {
-  SQLiteCorePersistenceAdapter,
-  persistedCollectionOptions,
-} from '../src/index.js'
-import { createSerializedNodeSqliteDriver as createDriver } from './helpers/node-sqlite-driver.js'
-import {
-  drain,
-  filterQuery,
-  onDemandSource,
-  quietConsole,
-  realMacrotask,
-  useFakeClock,
-  withCleanup,
-  withMacrotaskReads,
-} from './helpers/demand-coverage-driver.js'
-import { coverageViolations } from './persisted-demand-coverage-model-oracle.js'
-import {
-  SPECS,
-  WINDOW_LIMIT,
-} from './persisted-demand-coverage-campaign-grammar-oracle.js'
-import type {
-  Demand,
-  Group,
-} from './persisted-demand-coverage-campaign-grammar-oracle.js'
-import type { Row } from './helpers/demand-coverage-driver.js'
-import type {
-  CoverageReach,
-  CoverageRecord,
-  OfflineUpstream,
-  QueryObservation,
-  SourceEvent,
-} from './persisted-demand-coverage-model-oracle.js'
-import type { Collection, LoadSubsetOptions, SyncConfig } from '@tanstack/db'
-import type { SQLiteDriver } from '../src/index.js'
-
-// Node 22 omits node:sqlite from builtinModules, which Vitest uses to
-// externalize imports in jsdom. Load the real built-in directly.
-const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
-
 /**
  * # Generated histories for persisted demand coverage
+ *
+ * This oracle owns, over generated online histories, when the persisted
+ * wrapper settles an on-demand query from SQLite in a later offline session,
+ * checked on each live query's status and rows at fixed checkpoints. It owns
+ * `src/persisted.ts`.
+ *
+ * ```ts
+ * createCollection(persistedCollectionOptions({ syncMode: 'on-demand', initialRender: { strategy: 'network-first', networkTimeoutMs }, persistence, sync }))
+ * createLiveQueryCollection((q) => q.from({ row }).where(({ row }) => eq(row.group, 'a'))) // → offline, 'ready' after the wait with the rows SQLite holds, when an earlier current load of that exact demand settled online, no truncate ended it, and SQLite still holds at least as many of its rows
+ *                                                                                          // → offline, stays 'loading', when no current load covered the demand or a truncate or snapshot ended its coverage
+ *                                                                                          // → never settles from SQLite with rows it did not cover, when one storage call fails
+ * query.cleanup()                                                                          // → the source Collection is not loading a subset, before or after the wait
+ * ```
  *
  * Law: the persisted demand coverage law of
  * `tests/persisted-demand-coverage-oracle.test.ts` (its opening prose and
@@ -158,6 +121,55 @@ const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
  * one process and the default coordinator; `node:sqlite` only; no scoped
  * recovery (Part 2b of the fixed oracle owns it).
  */
+import { fc } from '@fast-check/vitest'
+import { expect, vi } from 'vitest'
+import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
+import { oracleRuns } from '../../db/tests/oracle-config'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import {
+  SQLiteCorePersistenceAdapter,
+  persistedCollectionOptions,
+} from '../src/index.js'
+import { createSerializedNodeSqliteDriver as createDriver } from './helpers/node-sqlite-driver.js'
+import {
+  drain,
+  filterQuery,
+  onDemandSource,
+  quietConsole,
+  realMacrotask,
+  useFakeClock,
+  withCleanup,
+  withMacrotaskReads,
+} from './helpers/demand-coverage-driver.js'
+import { coverageViolations } from './persisted-demand-coverage-model-oracle.js'
+import {
+  SPECS,
+  WINDOW_LIMIT,
+} from './persisted-demand-coverage-campaign-grammar-oracle.js'
+import type {
+  Demand,
+  Group,
+} from './persisted-demand-coverage-campaign-grammar-oracle.js'
+import type { Row } from './helpers/demand-coverage-driver.js'
+import type {
+  CoverageReach,
+  CoverageRecord,
+  OfflineUpstream,
+  QueryObservation,
+  SourceEvent,
+} from './persisted-demand-coverage-model-oracle.js'
+import type { Collection, LoadSubsetOptions, SyncConfig } from '@tanstack/db'
+import type { SQLiteDriver } from '../src/index.js'
+
+// Node 22 omits node:sqlite from builtinModules, which Vitest uses to
+// externalize imports in jsdom. Load the real built-in directly.
+const { DatabaseSync } = process.getBuiltinModule(`node:sqlite`)
 
 const IDS = [`r1`, `r2`, `r3`, `r4`] as const
 type Id = (typeof IDS)[number]

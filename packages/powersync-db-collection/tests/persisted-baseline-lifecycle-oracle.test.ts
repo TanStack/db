@@ -1,3 +1,24 @@
+/**
+ * This oracle owns PowerSync's promise that cleanup or reload retires a sync
+ * run's authority while its persisted-baseline completion or adapter
+ * acknowledgment is held, checked on the persisted Collection's rows, status
+ * and health after the replacement settles, on the controlled and the
+ * node-sqlite host. It owns `src/powersync.ts#powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * collection.cleanup() // → the held completion, released later, changes no rows, readiness or health of the next run
+ *                      // → accepted rows stay owed; each resource is released once
+ * collection.reload()  // → the replacement's complete result, whatever the retired run's held work does
+ *                      // → no unhandled rejection, when a source or receipt fails
+ * ```
+ *
+ * The law, its model and its limits live in
+ * `db-adapter-conformance/tests/persisted-baseline-lifecycle-oracle.ts`, and
+ * `persisted-baseline-lifecycle-oracle-suite.ts` registers it. This receiver
+ * runs the real PowerSync adapter over a real local PowerSync database on each
+ * storage host, without stream failures, with two fixed bases per constructed
+ * history.
+ */
 import { withOracleCleanup } from '../../db/tests/oracle-cleanup'
 import { createStartupHost } from '../../db-adapter-conformance/tests/persisted-startup-host'
 import { observeBaselineLifecycle } from '../../db-adapter-conformance/tests/persisted-baseline-lifecycle-driver'

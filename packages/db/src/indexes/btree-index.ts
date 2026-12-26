@@ -3,11 +3,11 @@ import { compareKeysReversed } from '../utils/array-utils.js'
 import { BTree } from '../utils/btree.js'
 import { areSameValueZeroEqual, normalizeValue } from '../utils/comparison.js'
 import { codedMessage, devBuild } from '../error-message.js'
+import { usesBuiltInOrder } from './index-runtime.js'
 import {
   BaseIndex,
   builtInIndexResolverNames,
   readExactBucket,
-  warnRemovalFailure,
 } from './base-index.js'
 import type {
   IndexComparisonOptions,
@@ -51,7 +51,7 @@ export class BTreeIndex<
     const group = this.valueMap.get(exact)
     if (group) {
       group.keys.set(key, value)
-      group.buckets?.get(exact)!.add(key)
+      if (group.buckets) group.buckets.get(exact)!.add(key)
       return
     }
     const created: Group<TKey> = {
@@ -59,7 +59,7 @@ export class BTreeIndex<
       keys: new Map([[key, value]]),
       representativeKey: key,
     }
-    // Single-pass insert avoids a redundant BTree search on the common unique-key path.
+    // The tree compares before the exact lookup map changes.
     if (this.orderedEntries.set(created, created, false)) {
       this.valueMap.set(exact, created)
       return
@@ -74,13 +74,7 @@ export class BTreeIndex<
   }
 
   remove(key: TKey, item: any): void {
-    let value: any
-    try {
-      value = this.evaluateIndexExpression(item)
-    } catch (error) {
-      warnRemovalFailure(key, error)
-      return
-    }
+    const value = this.evaluateIndexExpression(item)
     const exact = normalizeValue(value)
     this.removeFromBucket(key, exact)
     this.removeRangeValue(value)
@@ -101,7 +95,11 @@ export class BTreeIndex<
       this.valueMap.delete(exact)
       group.buckets?.delete(exact)
     }
-    if (group.keys.size && group.representativeKey === key) {
+    if (
+      group.keys.size &&
+      (group.representativeKey === key ||
+        (Number.isNaN(group.representativeKey) && Number.isNaN(key)))
+    ) {
       // Advancing one iterator skips each removed Map slot at most once.
       const [nextKey, nextValue] = (group.nextRepresentative ??=
         group.keys.entries()).next().value as [TKey, any]
@@ -181,6 +179,10 @@ export class BTreeIndex<
     return this.getExactBucket(value)?.keys()
   }
 
+  get [usesBuiltInOrder](): boolean {
+    return this.constructor === BTreeIndex
+  }
+
   [readExactBucket](value: unknown): KeyBucket<TKey> | undefined {
     if (
       this.constructor === BTreeIndex &&
@@ -229,21 +231,21 @@ export class BTreeIndex<
     reversed: boolean,
   ): Array<TKey> {
     const result: Array<TKey> = []
-    let pair = reversed
-      ? this.orderedEntries.nextLowerPair(from)
-      : this.orderedEntries.nextHigherPair(from)
-    while (pair && result.length < n) {
-      for (const key of [...pair[1].keys.keys()].sort(
-        reversed ? compareKeysReversed : compareKeys,
-      )) {
+    if (!(n > 0)) return result
+    this.orderedEntries.forEachFrom(from, reversed, (_sortKey, group) => {
+      if (group.keys.size === 1) {
+        const key = group.representativeKey
         if (filterFn?.(key) ?? true) result.push(key)
-        if (result.length >= n) break
+      } else {
+        for (const key of [...group.keys.keys()].sort(
+          reversed ? compareKeysReversed : compareKeys,
+        )) {
+          if (filterFn?.(key) ?? true) result.push(key)
+          if (result.length >= n) return false
+        }
       }
-      if (result.length >= n) break
-      pair = reversed
-        ? this.orderedEntries.nextLowerPair(pair[0])
-        : this.orderedEntries.nextHigherPair(pair[0])
-    }
+      return result.length < n
+    })
     return result
   }
 

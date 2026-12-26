@@ -12,6 +12,7 @@ export function createPublicationLog() {
   const turns: Array<unknown> = []
   const stateTurns: Array<ReadonlyArray<readonly [unknown, unknown]> | null> =
     []
+  const statusTurns: Array<unknown> = []
   let turnOpen = false
   return {
     /**
@@ -24,16 +25,19 @@ export function createPublicationLog() {
       value: unknown,
       state:
         { entries: () => Iterable<readonly [unknown, unknown]> } | undefined,
+      status?: unknown,
     ): void {
       const copy = Array.isArray(value) ? [...value] : value
       const rows = state ? [...state.entries()] : null
       if (turnOpen) {
         turns[turns.length - 1] = copy
         stateTurns[stateTurns.length - 1] = rows
+        statusTurns[statusTurns.length - 1] = status
         return
       }
       turns.push(copy)
       stateTurns.push(rows)
+      statusTurns.push(status)
       turnOpen = true
       queueMicrotask(() => {
         turnOpen = false
@@ -43,5 +47,7 @@ export function createPublicationLog() {
     values: (): ReadonlyArray<unknown> => turns,
     /** The state map's `[key, row]` entries at the end of each turn, in order. */
     stateValues: (): ReadonlyArray<unknown> => stateTurns,
+    /** The `status` recorded with each turn's value, in order. */
+    statusValues: (): ReadonlyArray<unknown> => statusTurns,
   }
 }

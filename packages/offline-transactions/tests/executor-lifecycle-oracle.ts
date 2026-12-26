@@ -1,24 +1,17 @@
-import fc from 'fast-check'
-import { createCollection } from '@tanstack/db'
-import { vi } from 'vitest'
-import { startOfflineExecutor } from '../src/OfflineExecutor'
-import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
-import { FakeStorageAdapter, gate, turn } from './harness'
-import { cleanupOfflineOracle } from './oracle-lifecycle'
-import {
-  barrierHistory,
-  barrierModel,
-  checkBarrier,
-} from './executor-refresh-barrier-oracle'
-import type {
-  BarrierCut,
-  BarrierHistory,
-} from './executor-refresh-barrier-oracle'
-import type { Transaction } from '@tanstack/db'
-import type { Observation } from '../../db/tests/oracle-property'
-import type { LeaderElection, OnlineDetector } from '../src/types'
-
 /**
+ * This oracle owns the executor's coordination lifecycle and its reconnect
+ * refresh barrier, checked on leadership callbacks, released subscriptions and
+ * detector resources, each Collection's `deferDataRefresh`, and caller
+ * outcomes. It owns `src/OfflineExecutor.ts`.
+ *
+ * ```ts
+ * executor.dispose()                            // → releases every coordination subscription and the detector's resources
+ * startOfflineExecutor({ onLeadershipChange })  // → onLeadershipChange(value) once per actual change; never for a repeated report or after dispose()
+ * detector.notifyOnline()                       // → collection.deferDataRefresh holds refreshes while the reconnect batch runs
+ *                                               // → refreshes proceed after the batch; an older batch cannot remove a newer barrier
+ *                                               // → deferDataRefresh stays null or settled, after dispose()
+ * ```
+ *
  * An executor owns the coordination subscriptions it acquires. Disposal releases
  * those subscriptions and its detector resources. Optional callbacks and leader
  * cleanup may be absent. Actual leadership changes report their new value;
@@ -42,6 +35,25 @@ import type { LeaderElection, OnlineDetector } from '../src/types'
  * Node-hosted collaborators and in-memory storage; no native browser event or
  * storage durability claim, and no exactly-once guarantee across leaders.
  */
+import fc from 'fast-check'
+import { createCollection } from '@tanstack/db'
+import { vi } from 'vitest'
+import { startOfflineExecutor } from '../src/OfflineExecutor'
+import { differs, oracleProperty, pass } from '../../db/tests/oracle-property'
+import { FakeStorageAdapter, gate, turn } from './harness'
+import { cleanupOfflineOracle } from './oracle-lifecycle'
+import {
+  barrierHistory,
+  barrierModel,
+  checkBarrier,
+} from './executor-refresh-barrier-oracle'
+import type {
+  BarrierCut,
+  BarrierHistory,
+} from './executor-refresh-barrier-oracle'
+import type { Transaction } from '@tanstack/db'
+import type { Observation } from '../../db/tests/oracle-property'
+import type { LeaderElection, OnlineDetector } from '../src/types'
 
 // A custom detector may own host resources separately from subscription leases.
 // dispose releases the former; the returned unsubscribe releases each lease.
@@ -341,6 +353,7 @@ const lifecycleStates = [
   `stale report`,
 ]
 oracleProperty<LifecycleHistory, ReturnType<typeof lifecycleModel>>({
+  owns: [`src/OfflineExecutor.ts`],
   id: `offline.executor-coordination-lifecycle`,
   law: {
     statement: `Disposal releases acquired coordination resources; optional callbacks remain optional and report actual leadership changes only before disposal.`,
@@ -576,6 +589,7 @@ const barrierStates = [
   `retired callback`,
 ]
 oracleProperty<BarrierHistory, ReturnType<typeof barrierModel>>({
+  owns: [`src/OfflineExecutor.ts`],
   id: `offline.executor-connectivity-barrier`,
   law: {
     statement: `A reconnect batch protects pending writes with a public refresh barrier and unblocks refreshes after completion. Older completion cannot remove a newer pending barrier; callbacks after disposal cannot block refreshes again. A settled promise and a null field both leave refreshes unblocked.`,

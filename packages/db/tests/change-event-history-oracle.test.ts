@@ -1,48 +1,17 @@
-import { fc } from '@fast-check/vitest'
-import { Temporal } from 'temporal-polyfill'
-import { describe, expect, vi } from 'vitest'
-import {
-  BTreeIndex,
-  BasicIndex,
-  createCollection,
-  createLiveQueryCollection,
-  eq,
-} from '../src/index'
-import { localOnlyCollectionOptions } from '../src/local-only'
-import { oracleProperty } from './oracle-config'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter'
-import { captureCreatedTransactions } from './utils'
-import {
-  cases,
-  describeSequence,
-  fileIdForKey,
-  mirrorRows,
-  replacement,
-} from './change-event-history-fixture.js'
-import {
-  assertIndexAgreement,
-  expectedEventTrace,
-  expectedRowsAfter,
-  perKeyEventTrace,
-} from './change-event-history-model-oracle.js'
-import type {
-  Key,
-  Op,
-  OpKind,
-  TestItem,
-} from './change-event-history-fixture.js'
-import type { LocalOnlyCollectionUtils } from '../src/local-only'
-import type { Collection } from '../src/index'
-import type { BaseIndex } from '../src/indexes/base-index'
-import type { ChangeMessage, SyncConfig } from '../src/types'
-
 /**
  * # Do settled change messages reconstruct the Collection's public rows?
+ *
+ * This oracle owns the promise that a local-only Collection's settled change
+ * messages rebuild its public rows, checked on a `subscribeChanges` mirror,
+ * the rows, and eager index buckets after each settled write. It owns
+ * `src/collection/changes.ts` and `src/local-only.ts`.
+ *
+ * ```ts
+ * collection.subscribeChanges(apply)     // → after each write settles, the messages applied in order equal the rows
+ * collection.insert(row)                 // → an insert message for an absent key, with the complete row
+ * collection.update(key, (draft) => ...) // → messages for one key arrive in causal order; keys may interleave
+ * await collection.reload()              // → resolves at 'ready' and keeps the local-only rows
+ * ```
  *
  * The public change-message contract and issue #1901 require a consumer that
  * applies every delivered insert, update, and delete to agree with the
@@ -96,6 +65,48 @@ import type { ChangeMessage, SyncConfig } from '../src/types'
  * The collection-state retention oracle owns queued source admission and
  * cancellation histories.
  */
+import { fc } from '@fast-check/vitest'
+import { Temporal } from 'temporal-polyfill'
+import { describe, expect, vi } from 'vitest'
+import {
+  BTreeIndex,
+  BasicIndex,
+  createCollection,
+  createLiveQueryCollection,
+  eq,
+} from '../src/index'
+import { localOnlyCollectionOptions } from '../src/local-only'
+import { oracleProperty } from './oracle-config'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter'
+import { captureCreatedTransactions } from './utils'
+import {
+  cases,
+  describeSequence,
+  fileIdForKey,
+  mirrorRows,
+  replacement,
+} from './change-event-history-fixture.js'
+import {
+  assertIndexAgreement,
+  expectedEventTrace,
+  expectedRowsAfter,
+  perKeyEventTrace,
+} from './change-event-history-model-oracle.js'
+import type {
+  Key,
+  Op,
+  OpKind,
+  TestItem,
+} from './change-event-history-fixture.js'
+import type { LocalOnlyCollectionUtils } from '../src/local-only'
+import type { Collection } from '../src/index'
+import type { BaseIndex } from '../src/indexes/base-index'
+import type { ChangeMessage, SyncConfig } from '../src/types'
 
 type IndexType = typeof BasicIndex | typeof BTreeIndex
 type SyncActions = Parameters<SyncConfig<TestItem, number>[`sync`]>[0]

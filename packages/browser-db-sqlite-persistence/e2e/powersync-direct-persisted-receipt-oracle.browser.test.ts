@@ -1,5 +1,19 @@
 // @vitest-environment node
 /**
+ * This oracle owns, for the direct PowerSync adapter under the public
+ * persistence wrapper in Chromium, the promise that cleanup owns a sync run's
+ * held initial receipt: the Collection ends empty and cleaned up, and no
+ * rejected receipt continuation escapes. It owns `powerSyncCollectionOptions`.
+ *
+ * ```ts
+ * await collection.cleanup()
+ *   // → status 'cleaned-up' with no rows, whether the initial receipt was still held or had applied
+ *   // → no detached rejection escapes from the receipt's continuation
+ * ```
+ *
+ * `powersync-direct-db-collection/tests/initial-receipt-oracle.ts` states the
+ * law, and `initial-receipt-oracle-suite.ts` registers it for every host.
+ *
  * Actual Chromium worker/OPFS receives the initial receipt cleanup contract
  * through the public persistence wrapper. The shared registration retains its
  * grammar, model, comparison, constructions and calibrations. The page records

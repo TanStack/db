@@ -174,7 +174,7 @@ The sync process follows this lifecycle:
 2. **write()** - Add changes to the pending transaction (buffered until commit)
 3. **commit()** - Apply all changes atomically to the collection state
 4. **markReady()** - Signal that a usable initial snapshot exists
-5. **fail(error)** - Signal that you stopped trying. Before the Collection is ready, this fails the first load: the status becomes `error`, readiness waits reject with the cause, and `markReady()` afterward throws. After it, the node shows an `error`: the status and rows stay. Every later call in this sync run throws. Only `reload()` starts a new run
+5. **fail(error)** - Signal that you stopped trying. Before the Collection is ready, this fails the first load: the status becomes `error` and readiness waits reject with the cause. After it, the node shows an `error`: the status and rows stay. Before or after readiness, send nothing more in this sync run: a later `reportError()` or `reportHealthy()` throws, a later `markReady()` or `fail()` does nothing, and a write you still make applies to the Collection. Only `reload()` starts a new run
 6. **reportError(error)** - After the Collection is ready, report a sync problem while you keep trying. It sets the node's `failureReason` without changing its status or rows
 7. **reportHealthy()** - After the Collection is ready, report that sync works again. It clears the `failureReason`, and does nothing when nothing is wrong
 

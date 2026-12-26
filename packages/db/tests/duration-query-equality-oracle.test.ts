@@ -1,4 +1,15 @@
 /**
+ * This oracle owns exact equality on Temporal.Duration values: a Collection
+ * `eq` read and an index lookup return the rows whose Duration has the same ten
+ * public fields, before and after indexing. It owns `BasicIndex.lookup` and
+ * `BTreeIndex.lookup`.
+ *
+ * ```ts
+ * collection.currentStateAsChanges({ where: eq(ref, Duration.from({ seconds: 1 })) }) // → only rows with the same ten fields; 1000 milliseconds does not match
+ * index.lookup(`eq`, duration)                                                         // → the same key set, through BasicIndex and BTreeIndex
+ * collection.createIndex((row) => row.value)                                           // → later eq reads return the same key set, also for calendar units
+ * ```
+ *
  * Query equality preserves each of a Temporal.Duration's ten fields. Changelog
  * #1519 explicitly keeps equivalent Duration forms unequal under `eq`: one
  * second and 1000 milliseconds display alike but have different fields.

@@ -1,15 +1,18 @@
-import { describe } from 'vitest'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {} from '../../db-adapter-conformance/src'
-import {
-  checkEagerLiveSourceObservations,
-  eagerLiveSourceHistories,
-  eagerLiveSourceOracle,
-} from '../../db-adapter-conformance/tests/eager-live-source-property-oracle'
-import { convexConformanceDriver } from './conformance-driver'
-
 /**
  * # Convex on the shared eager live-source conformance oracle
+ *
+ * This oracle owns `convexCollectionOptions`'s promise as an eager live
+ * source, checked on the Collection's status, rows, change events and health
+ * at every delivery, failure, restart and cleanup. It owns
+ * `src/index.ts#convexCollectionOptions`.
+ *
+ * ```ts
+ * createCollection(convexCollectionOptions({ client, query })).preload() // → fulfills with status 'ready' and the rows of the first complete result
+ *                                                                        // → rejects with the failure and status 'error', when the query fails first
+ *                                                                        // → a later complete result replaces the rows: keys it omits are gone
+ *                                                                        // → a QueryFailed after ready keeps status 'ready' and the rows; the error joins failureReason until the next result
+ * collection.cleanup()                                                   // → releases the provider subscription
+ * ```
  *
  * A receiving driver for `packages/db-adapter-conformance`. The shared
  * module states the laws, the model, the history grammar, and the check;
@@ -26,6 +29,15 @@ import { convexConformanceDriver } from './conformance-driver'
  * is limited to the controlled socket; a claim about a Convex deployment
  * needs a receiving witness against it.
  */
+import { describe } from 'vitest'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {} from '../../db-adapter-conformance/src'
+import {
+  checkEagerLiveSourceObservations,
+  eagerLiveSourceHistories,
+  eagerLiveSourceOracle,
+} from '../../db-adapter-conformance/tests/eager-live-source-property-oracle'
+import { convexConformanceDriver } from './conformance-driver'
 
 describe(`eager live-source conformance: convex`, () => {
   const property = `adapter-conformance.eager-live-source.convex`

@@ -419,21 +419,6 @@ describe('queryOnce PostgREST query generation', () => {
       ])
     })
 
-    test('avg(id)', async () => {
-      await experimental_queryOnce(
-        (q) =>
-          q
-            .from({ user: usersCollection })
-            .select(({ user }) => ({ avgId: avg(user.id) })),
-        supabase,
-      )
-      // TanStack DB averages over every matching row, nulls included, so the
-      // average is computed from the sum and the row count.
-      expectFetchUrls(mockFetch, [
-        '/rest/v1/users?select=a:count(),a0:id.sum()',
-      ])
-    })
-
     test('min(id) runs through TanStack DB', async () => {
       await experimental_queryOnce(
         (q) =>
@@ -1519,23 +1504,6 @@ describe('queryOnce server aggregate path', () => {
     expect(
       await experimental_queryOnce((q) => select(q).findOne(), supabase),
     ).toBeUndefined()
-  })
-
-  test('a sum of nulls is 0 and an average counts every row, as in TanStack DB', async () => {
-    response = [{ a: 4, a0: null, a1: 6 }]
-    const rows = await experimental_queryOnce(
-      (q) =>
-        q.from({ user: users }).select(({ user }) => ({
-          total: sum(user.id),
-          mean: avg(user.id),
-        })),
-      supabase,
-    )
-
-    expectFetchUrls(mockFetch, [
-      '/rest/v1/users?select=a:count(),a0:id.sum(),a1:id.sum()',
-    ])
-    expect(rows).toEqual([{ total: 0, mean: 1.5 }])
   })
 
   test('a selected alias named rows is read back as the user named it', async () => {

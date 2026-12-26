@@ -1,4 +1,15 @@
 /**
+ * This oracle owns the initial publication of an ordered window whose finite
+ * subset answer arrives in several sync transactions, checked on every public
+ * change while that first acquisition is pending and on `toArray` after
+ * `preload()`. It owns `src/query/live/ordered-source-loader.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(rank, direction).limit(width)).preload()
+ *   // → no partial window is published before the finite subset answer fulfills
+ *   // → then the independently recomputed window
+ * ```
+ *
  * A finite ordered subset fulfills only after its requested rows have applied,
  * or after its matching source scope is exhausted. A provider may use smaller
  * transport pages and several sync transactions to establish that answer.

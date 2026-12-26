@@ -1,4 +1,16 @@
 /**
+ * This oracle owns Svelte's receipt of the shared descriptor-start-release
+ * law: a `useLiveQuery` whose descriptor factory throws after acquiring zero
+ * to three sources, checked inside `$effect.root`, after `flushSync()`, and
+ * after cleanup. It owns `src/useLiveQuery.svelte.ts#useLiveQuery`.
+ *
+ * ```ts
+ * useLiveQuery({ client, query, queryKey: [id] })  // → throws the factory's own error, when a descriptor factory throws
+ *                                                  // → each source acquired before it is released, whether or not its start failed
+ * collection.startSyncImmediate()                  // → starts a lazy source, through demand after the rejection
+ * client.cleanup()                                 // → every acquired healthy adapter resource is released
+ * ```
+ *
  * Svelte receiving driver for descriptor-start-release-oracle. The hook rejects
  * during descriptor binding inside a native effect root. It must expose the exact factory
  * failure and release each earlier acquisition, independently of failed starts.

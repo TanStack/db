@@ -1,17 +1,16 @@
-import { describe, expect } from 'vitest'
-import { createCollection, createEffect } from '../src/index.js'
-import { createDeferred } from '../src/deferred.js'
-import { captureMicrotaskErrors, flushPromises } from './utils.js'
-import { oracleProperty } from './oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from './oracle-assertion-adapter.js'
-import type { Verdict } from './oracle-config.js'
-
 /**
  * # What does concurrent effect disposal mean?
+ *
+ * This oracle owns the outcome of concurrent `Effect.dispose()` calls during one
+ * cleanup attempt, checked on each caller's promise, the source's release count,
+ * and the uncaught reports. It owns `src/query/effect.ts`.
+ *
+ * ```ts
+ * effect.dispose() // → stays pending until the in-flight handler settles, then fulfills
+ *                  // → a call from an abort or unload callback joins the same attempt and outcome
+ *                  // → releases the source once; a throwing unloadSubset is reported uncaught once, and no caller rejects
+ *                  // → after the attempt, fulfills again without a second release
+ * ```
  *
  * The public Effect.dispose contract in src/query/effect.ts says that calls
  * during one cleanup attempt share its outcome and await in-flight handlers.
@@ -37,6 +36,19 @@ import type { Verdict } from './oracle-config.js'
  * acquisitions, a handler that awaits its own disposal, or cleanup failures
  * other than a source release.
  */
+
+import { describe, expect } from 'vitest'
+import { createCollection, createEffect } from '../src/index.js'
+import { createDeferred } from '../src/deferred.js'
+import { captureMicrotaskErrors, flushPromises } from './utils.js'
+import { oracleProperty } from './oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from './oracle-assertion-adapter.js'
+import type { Verdict } from './oracle-config.js'
+
 const scenarios = ([`abort`, `release`] as const).flatMap((reentry) =>
   [false, true].flatMap((pendingHandler) =>
     ([`success`, `error`, `undefined`] as const).map((outcome) => ({

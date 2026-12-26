@@ -32,9 +32,12 @@
  * shares only when its config passes `pooledLiveQueries` and holds no option
  * other than `query`, `pool`, `gcTime` and the hook's `queryKey`.
  *
- * - Pool sharing: at every settled checkpoint, the source has one subscriber
- *   per set of equality fields among sharing bindings, plus one per other
- *   binding, and none after every binding unmounts.
+ * - Pool sharing: at every settled checkpoint, counted once a Collection a
+ *   parameter change replaced has retired, or at the 500 ms bound if it has
+ *   not (when it retires is the binding retention law's), and at once for a
+ *   sharing binding or a switch that replaced no Collection, the source has
+ *   one subscriber per set of equality fields among sharing bindings, plus
+ *   one per other binding, and none after every binding unmounts.
  * - Pooled rows: at every settled checkpoint, each binding publishes the
  *   source rows its filter selects, with their values, in key order, in
  *   `data` and as a keyed `state` Map from each row's key to the row, with
@@ -62,9 +65,10 @@
  * predicts the subscriber count and each binding's rows and keyed entries at
  * each settled checkpoint, and the rows a publication log may hold. The
  * driver mounts every binding through the framework's driver, flushes, then
- * applies each step, flushing after each one that ends its turn. A switch
- * also waits for a replaced, unobserved Collection's garbage collection,
- * bounded by 500 ms; flushing a framework does not flush its GC timer. It records
+ * applies each step, flushing after each one that ends its turn. A switch of
+ * a binding that does not share also waits for the replaced, unobserved
+ * Collection's garbage collection, bounded by 500 ms; flushing a framework
+ * does not flush its GC timer. It records
  * `subscriberCount`, each binding's `current()` rows and keyed entries as the
  * binding gave them, its status, and each reactive binding's publication log
  * from mount and from each switch. After unmount it waits up to 500 ms for
@@ -280,13 +284,13 @@ function resolvePool(history: PoolHistory): PoolPlan {
   for (const [index, step] of steps.entries()) {
     if (step.kind === `switch` || !shares[index]) continue
     const previous = steps[index - 1]
-    const next = steps[index + 1]
+    const following = steps[index + 1]
     step.settle =
       (previous !== undefined &&
         previous.kind !== `switch` &&
         !previous.settle) ||
-      next === undefined ||
-      next.kind === `switch`
+      following === undefined ||
+      following.kind === `switch`
   }
   return { history, initial, steps }
 }
@@ -346,10 +350,10 @@ const matches = (
   (fieldSet === `team` || row.age === at.age)
 // A row is compared by its selected fields with their types, keyed in sorted
 // order, so a wrong type or an extra public field differs.
-const canonical = (fields: Record<string, unknown>) =>
+const canonical = (values: Record<string, unknown>) =>
   JSON.stringify(
     Object.fromEntries(
-      Object.entries(fields).sort(([left], [right]) => (left < right ? -1 : 1)),
+      Object.entries(values).sort(([left], [right]) => (left < right ? -1 : 1)),
     ),
   )
 const rowValue = (row: PoolRow) => canonical({ ...row })
@@ -682,25 +686,36 @@ function poolDriver(driver: LiveQueryDriver) {
           if (step.kind === `switch`) {
             const handle = controllable(step.binding)
             const before = handle.publications().length
-            const previous = handle.collection()
+            const replaced = handle.collection()
             await handle.setParam(step.to)
             await settle()
-            // A framework flush can finish before the 1 ms GC timer fires.
-            // Wait for retirement itself, never for the model's subscriber
-            // count. Keep every intervening publication in the switch log.
-            const deadline = performance.now() + UNMOUNT_BOUND_MS
-            while (
-              previous &&
-              previous !== handle.collection() &&
-              previous.subscriberCount === 0 &&
-              previous.status !== `cleaned-up` &&
-              performance.now() < deadline
-            )
-              await new Promise((resolve) => setTimeout(resolve, 5))
-            observe(
-              `step ${index}`,
-              seen([logOf(handle, step.binding, before)]),
-            )
+            // The rows and the publication log are read at the settled cut.
+            const settled = seen([logOf(handle, step.binding, before)])
+            // The subscriber count counts once the Collection the switch
+            // replaced has retired: when it retires is the binding retention
+            // law's, so the wait has the bound the unmount checkpoint has, and
+            // at that bound the count is the observation, as it is there. A
+            // sharing binding replaces a pooled view, not a Collection of its
+            // own, and reading a pooled view's `status` would materialize a
+            // live-query Collection under it, so only a binding that does not
+            // share waits.
+            if (
+              !sharing(plan.history.bindings[step.binding]!) &&
+              replaced &&
+              replaced !== handle.collection()
+            ) {
+              const deadline = performance.now() + UNMOUNT_BOUND_MS
+              while (
+                replaced.subscriberCount === 0 &&
+                replaced.status !== `cleaned-up` &&
+                performance.now() < deadline
+              )
+                await new Promise((resolve) => setTimeout(resolve, 5))
+            }
+            observe(`step ${index}`, {
+              ...settled,
+              subscribers: source.collection.subscriberCount,
+            })
             continue
           }
           if (step.kind === `insert`) source.insert(step.row)
@@ -972,6 +987,27 @@ const poolHistories = {
           { kind: `update`, at: 2, team: `b`, age: 3, shareTurn: false },
           { kind: `delete`, at: 2, shareTurn: false },
         ],
+      },
+    },
+    {
+      // Seed -321949572, path 7:0:1:1:2:2:3:4:4:4:4: the replaced
+      // live-query Collection of an unpooled switch still waited out its
+      // gcTime at the settled checkpoint, so the source had two subscribers.
+      name: `an unpooled reactive switch while its replaced Collection waits out its gcTime`,
+      history: {
+        rows: [],
+        bindings: [
+          bind(
+            `controllable`,
+            `team`,
+            [
+              { team: `a`, age: 1 },
+              { team: `b`, age: 1 },
+            ],
+            `undefined`,
+          ),
+        ],
+        steps: [{ kind: `switch`, binding: 0 }],
       },
     },
   ] satisfies Array<{ name: string; history: PoolHistory }>,
@@ -1333,9 +1369,9 @@ const calibrationsFor: Record<
         editResult(0, (result) => ({
           ...result,
           rows: (result.rows ?? []).map((row) => {
-            const fields = JSON.parse(row) as PoolRow
-            return fields.id === `k01`
-              ? canonical({ ...fields, team: `b` })
+            const parsed = JSON.parse(row) as PoolRow
+            return parsed.id === `k01`
+              ? canonical({ ...parsed, team: `b` })
               : row
           }),
         })),
@@ -1350,8 +1386,8 @@ const calibrationsFor: Record<
         editResult(0, (result) => ({
           ...result,
           rows: (result.rows ?? []).map((row) => {
-            const fields = JSON.parse(row) as PoolRow
-            return canonical({ ...fields, age: String(fields.age) })
+            const parsed = JSON.parse(row) as PoolRow
+            return canonical({ ...parsed, age: String(parsed.age) })
           }),
         })),
       ),
@@ -1530,13 +1566,13 @@ const laws: Record<
   }
 > = {
   'pool sharing': {
-    statement: `At every settled checkpoint, a source read by equality-filtered bindings has one subscriber per set of equality fields among the bindings whose config passes pooledLiveQueries beside no option other than query, pool, gcTime and the hook's queryKey, plus one per other binding, whatever their equality values; after every binding unmounts it has none within ${UNMOUNT_BOUND_MS} ms.`,
-    authority: `packages/db/tests/conformance/contract.ts features.pooledEqFilters (queries that pass pooledLiveQueries and filter only by eq on one source share one source subscription per filtered field set; pooling is opt-in per query); docs/guides/live-queries.md, pooling: "A pooled config can contain only query, pool, and gcTime, plus the hook's queryKey. Any other option, including autoIndex, defaultIndexType, or an explicitly supplied undefined field, compiles its own Collection." Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: the sharing law takes the guide's rule, and a queryKey, which the hook consumes, does not stop a config from pooling.`,
+    statement: `At every settled checkpoint, counted after a Collection that a parameter change replaced has retired (within ${UNMOUNT_BOUND_MS} ms), a source read by equality-filtered bindings has one subscriber per set of equality fields among the bindings whose config passes pooledLiveQueries beside no option other than query, pool, gcTime and the hook's queryKey, plus one per other binding, whatever their equality values; after every binding unmounts it has none within ${UNMOUNT_BOUND_MS} ms.`,
+    authority: `packages/db/tests/conformance/contract.ts features.pooledEqFilters (queries that pass pooledLiveQueries and filter only by eq on one source share one source subscription per filtered field set; pooling is opt-in per query); docs/guides/live-queries.md, pooling: "A pooled config can contain only query, pool, and gcTime, plus the hook's queryKey. Any other option, including autoIndex, defaultIndexType, or an explicitly supplied undefined field, compiles its own Collection." Decisions by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: the sharing law takes the guide's rule, and a queryKey, which the hook consumes, does not stop a config from pooling. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-15: the checkpoint after a parameter change counts once the Collection it replaced has retired, within the ${UNMOUNT_BOUND_MS} ms bound of the unmount checkpoint.`,
     check: checkSharing,
   },
   'pooled rows': {
     statement: `At every settled checkpoint, each binding, pooled or not, publishes in data an array of the source rows its equality filter selects, with their values, in key order, and in its keyed state a Map from each row's key to that row, with status ready, as inserts, updates and deletes, one or two in a turn, move rows into and out of its group.`,
-    authority: `docs/guides/live-queries.md, pooling: "Results are the same with or without pooling."; packages/db/tests/conformance/contract.ts ConformanceResult (data is an array for list queries; state is the keyed result map; result helpers do not repair malformed adapter output); the removed eq-filter-rows, eq-filter-peers and pool-opt-in scenarios of packages/db/tests/conformance/suite.ts.`,
+    authority: `docs/guides/live-queries.md, pooling: "Results are the same with or without pooling."; packages/db/tests/conformance/contract.ts ConformanceResult (data is an array for list queries; state is the keyed result map; result helpers do not repair malformed adapter output); the eq-filter-rows, eq-filter-peers and pool-opt-in scenarios that commit 0b539501b removed from packages/db/tests/conformance/suite.ts, which this oracle replaced (suite.ts itself is deleted).`,
     check: checkRows,
   },
   'group switch': {
@@ -1726,7 +1762,7 @@ function registerPoolOptionBoundary(
     owns,
     law: {
       statement: `Every pool value other than pooledLiveQueries or undefined, a copy spread from it included, in a config, a disabled config, a disabled reactive input, a config beside gcTime or queryKey, or a reactive input, rejects with InvalidPoolOptionError by the first read of the result.`,
-      authority: `AGENTS.md: a contract contradiction fails at the boundary, not with a fallback; docs/errors.md Error 251 (InvalidPoolOptionError: "A live query's pool option takes pooledLiveQueries from @tanstack/db, or nothing."); the removed invalid-pool scenario of packages/db/tests/conformance/suite.ts. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: a copy of pooledLiveQueries, even one spread from it, is not pooledLiveQueries and rejects.`,
+      authority: `AGENTS.md: a contract contradiction fails at the boundary, not with a fallback; docs/errors.md Error 251 (InvalidPoolOptionError: "A live query's pool option takes pooledLiveQueries from @tanstack/db, or nothing."); the invalid-pool scenario that commit 0b539501b removed from packages/db/tests/conformance/suite.ts, which this oracle replaced (suite.ts itself is deleted). Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-11: a copy of pooledLiveQueries, even one spread from it, is not pooledLiveQueries and rejects.`,
       limits: `Invalid values: booleans, integers, strings, null, a plain object, and a copy spread from pooledLiveQueries. Where the adapter throws (mount, flush or the read) is its freedom; the message is not compared.`,
     },
     histories: {

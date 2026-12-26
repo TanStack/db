@@ -1,68 +1,21 @@
-import { isDeepStrictEqual } from 'node:util'
-import { describe, expect } from 'vitest'
-import { fc } from '@fast-check/vitest'
-import {
-  createLiveQueryCollection,
-  eq,
-  isUndefined,
-  not,
-  toArray,
-} from '../../src/query/index.js'
-import { createCollection } from '../../src/collection/index.js'
-import { createDeferred } from '../../src/deferred.js'
-import { getLoadedOnDemandRuntime } from '../../src/query/live/on-demand-runtime.js'
-import { BTreeIndex } from '../../src/indexes/btree-index.js'
-import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
-import { captureMicrotaskErrors, flushPromises } from '../utils.js'
-import { oracleProperty, readOracleRunConfig } from '../oracle-config.js'
-import {
-  createInitialLoadObservation,
-  snapshotInitialRequests,
-} from './initial-load-observation.js'
-import {
-  compareAt,
-  observeComparison,
-  recordedComparison,
-  rejectAt,
-} from './ordered-comparison-oracle.js'
-import {
-  acquisitionPaths,
-  assertInitialSettlementObservation,
-  compareNullable,
-  deferredWindowRestartConstructions,
-  deferredWindowRestartExpectation,
-  deferredWindowRestartPlan,
-  deferredWindowRestartStates,
-  fullSourceSettlementCells,
-  initialFallbackCells,
-  initialSettlementCells,
-  lifecycleProductCells,
-  nullableDirectionCells,
-  nullableLifecycleArbitrary,
-  nullableLifecycleCells,
-} from './ordered-lifecycle-model-oracle.js'
-import { observeDeferredWindowRestart } from './deferred-window-restart-driver.js'
-import {
-  assertFullSourceRequest,
-  finishOracleCleanup,
-  fullSourceFeatures,
-  observeEagerFullSourceSettlement,
-  observeFullSourceSettlement,
-} from './ordered-lifecycle-support.js'
-import { prefixHasLaterAppliedCoverage } from './ordered-source-loader-state-model-oracle.js'
-import type { PrefixAcquisitionScope } from './ordered-source-loader-state-model-oracle.js'
-import type {
-  CapturedOracleFailure,
-  InitialSettlementObservation,
-  InitialSettlementShape,
-} from './ordered-lifecycle-support.js'
-import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
-import type { Observation } from '../oracle-config.js'
-import type { Verdict } from '../oracle-property.js'
-import type { Scenario } from './ordered-lifecycle-model-oracle.js'
-
 /**
  * # Which ordered request histories are distinct?
+ *
+ * This oracle owns the initial load, window moves, cleanup and restart of an
+ * ordered live query over a controlled finite source, checked on its rows,
+ * status, change events and Promise receipts. It owns `createCollection`,
+ * `createLiveQueryCollection`, `src/indexes/btree-index.ts`,
+ * `src/query/live/ordered-source-loader.ts`,
+ * `src/query/live/collection-subscriber.ts`, `src/collection/subscription.ts`
+ * and `src/collection/ordered-snapshots.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection(query) // → rows [1, 2] and 'ready' before the call returns, when the adapter returns literal true and the loader is available
+ *                                  // → rows [] and 'loading', then rows [1, 2] and 'ready', when the adapter returns a Promise
+ * live.preload()                   // → fulfills with the window of the source sorted and sliced, in either physical order of tied rows
+ * live.utils.setWindow({ limit })  // → rejects for a move retired by cleanup; a replacement move fulfills with its own window
+ * live.subscribeChanges(callback)  // → one nonempty insert of the final row, after a locale-string full-source fallback settles
+ * ```
  *
  * The live-query architecture owns applied settlement, ordered continuation,
  * and atomic window publication. This refinement covers one narrower initial
@@ -148,6 +101,68 @@ import type { Scenario } from './ordered-lifecycle-model-oracle.js'
  * in the coverage map. These fixtures use a controlled finite source; they do
  * not establish a real provider's ordering or cancellation behavior.
  */
+import { isDeepStrictEqual } from 'node:util'
+import { describe, expect } from 'vitest'
+import { fc } from '@fast-check/vitest'
+import {
+  createLiveQueryCollection,
+  eq,
+  isUndefined,
+  not,
+  toArray,
+} from '../../src/query/index.js'
+import { createCollection } from '../../src/collection/index.js'
+import { createDeferred } from '../../src/deferred.js'
+import { getLoadedOnDemandRuntime } from '../../src/query/live/on-demand-runtime.js'
+import { BTreeIndex } from '../../src/indexes/btree-index.js'
+import { evaluateReferenceExpression } from '../reference-expression-oracle.js'
+import { captureMicrotaskErrors, flushPromises } from '../utils.js'
+import { oracleProperty, readOracleRunConfig } from '../oracle-config.js'
+import {
+  createInitialLoadObservation,
+  snapshotInitialRequests,
+} from './initial-load-observation.js'
+import {
+  compareAt,
+  observeComparison,
+  recordedComparison,
+  rejectAt,
+} from './ordered-comparison-oracle.js'
+import {
+  acquisitionPaths,
+  assertInitialSettlementObservation,
+  compareNullable,
+  deferredWindowRestartConstructions,
+  deferredWindowRestartExpectation,
+  deferredWindowRestartPlan,
+  deferredWindowRestartStates,
+  fullSourceSettlementCells,
+  initialFallbackCells,
+  initialSettlementCells,
+  lifecycleProductCells,
+  nullableDirectionCells,
+  nullableLifecycleArbitrary,
+  nullableLifecycleCells,
+} from './ordered-lifecycle-model-oracle.js'
+import { observeDeferredWindowRestart } from './deferred-window-restart-driver.js'
+import {
+  assertFullSourceRequest,
+  finishOracleCleanup,
+  fullSourceFeatures,
+  observeEagerFullSourceSettlement,
+  observeFullSourceSettlement,
+} from './ordered-lifecycle-support.js'
+import { prefixHasLaterAppliedCoverage } from './ordered-source-loader-state-model-oracle.js'
+import type { PrefixAcquisitionScope } from './ordered-source-loader-state-model-oracle.js'
+import type {
+  CapturedOracleFailure,
+  InitialSettlementObservation,
+  InitialSettlementShape,
+} from './ordered-lifecycle-support.js'
+import type { LoadSubsetOptions, SyncConfig } from '../../src/types.js'
+import type { Observation } from '../oracle-config.js'
+import type { Verdict } from '../oracle-property.js'
+import type { Scenario } from './ordered-lifecycle-model-oracle.js'
 
 type Row = {
   id: number

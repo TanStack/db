@@ -1,4 +1,20 @@
 /**
+ * This shared oracle owns the ordered window's promise when an authoritative
+ * change moves a row's sort column, checked on the live query's `toArray`
+ * during and after reacquisition. Each receiver passes the owned code: the
+ * core receiver in `pagination-oracle.property.test.ts` owns
+ * `OrderedSourceLoader.onSourceChanges` and `src/query/compiler/order-by.ts`;
+ * the Query receiver owns `queryCollectionOptions`, `src/query-sync.ts` and
+ * `src/query-extensions.ts`.
+ *
+ * ```ts
+ * createLiveQueryCollection((q) => q.from({ row }).orderBy(rank).orderBy(tie).orderBy(id).limit(width))
+ * sync.write({ type: 'update', value: { ...row, tie } })
+ *   // → while reacquisition is pending, toArray keeps the settled window
+ *   // → once it completes, toArray equals the full recomputation
+ *   // → repair reads finite ordered pages and exact leading ties, never the full source
+ * ```
+ *
  * Law: an authoritative change to any authored source sort column
  * invalidates incomplete finite coverage when an unseen row may enter the
  * ordered window. During its asynchronous reacquisition, public observations

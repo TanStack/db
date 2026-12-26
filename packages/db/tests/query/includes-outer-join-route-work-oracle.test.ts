@@ -1,24 +1,18 @@
-import { describe, expect, vi } from 'vitest'
-import {
-  Query,
-  createLiveQueryCollection,
-  eq,
-  toArray,
-} from '../../src/query/index.js'
-import { BasicIndex } from '../../src/indexes/basic-index.js'
-import { withHistoryCleanup } from '../optimistic-history-oracle.js'
-import { flushPromises } from '../utils.js'
-import { oracleProperty } from '../oracle-config.js'
-import {
-  forwardAssertionJudgment,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../oracle-assertion-adapter.js'
-import { createScopedSource } from './includes-scope-identity-oracle.js'
-import type { crossJoinParentRoutes } from '../../src/query/compiler/parent-routes.js'
-
 /**
  * # Main-correlated outer joins do not multiply a direct joined input by routes
+ *
+ * This oracle owns the route work of an include whose child query has a
+ * RIGHT or FULL join correlated on its main source, checked on the
+ * parent-route assembly count and the live-query Collection's rows at preload
+ * and after each write. It owns `createCollection`,
+ * `createLiveQueryCollection`, the basic index and
+ * `createFilterFunctionFromExpression`.
+ *
+ * ```ts
+ * toArray(q.from({ main }).join({ anchor }, on, 'right').where(({ main }) => eq(main.parentId, parent.id))) // → three unrelated anchors assemble no more parent routes than one
+ *                                                                                                            // → each main row of the parent, paired with its matching anchors
+ * toArray(q.from({ main }).join({ anchor }, on, 'full').where(...))                                          // → the same, and a main row with no anchor stays
+ * ```
  *
  * ARCHITECTURE.md law 12 says irrelevant rows must not activate unrelated
  * routes when an applicable index exists. A RIGHT or FULL join whose include
@@ -42,6 +36,25 @@ import type { crossJoinParentRoutes } from '../../src/query/compiler/parent-rout
  * It does not measure index traversal, real-provider delivery, or QueryRef
  * routing, which the primary alias oracle checks for row correctness.
  */
+
+import { describe, expect, vi } from 'vitest'
+import {
+  Query,
+  createLiveQueryCollection,
+  eq,
+  toArray,
+} from '../../src/query/index.js'
+import { BasicIndex } from '../../src/indexes/basic-index.js'
+import { withHistoryCleanup } from '../optimistic-history-oracle.js'
+import { flushPromises } from '../utils.js'
+import { oracleProperty } from '../oracle-config.js'
+import {
+  forwardAssertionJudgment,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../oracle-assertion-adapter.js'
+import { createScopedSource } from './includes-scope-identity-oracle.js'
+import type { crossJoinParentRoutes } from '../../src/query/compiler/parent-routes.js'
 
 const routeWork = vi.hoisted(() => ({ assemblies: 0 }))
 vi.mock('../../src/query/compiler/parent-routes.js', async (importOriginal) => {

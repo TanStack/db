@@ -1,20 +1,18 @@
-import { createCollection } from '@tanstack/db'
-import { afterAll, expect, vi } from 'vitest'
-import { persistedCollectionOptions } from '../src/index.js'
-import { oracleProperty } from '../../db/tests/oracle-property'
-import {
-  forwardAssertionJudgment,
-  oracleAssertion,
-  recordAssertionJudgment,
-  recordedAssertionJudgment,
-} from '../../db/tests/oracle-assertion-adapter'
-import type {
-  PersistedCollectionCoordinator,
-  PersistenceAdapter,
-} from '../src/index.js'
-import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
 /**
  * # Which problems does the persisted wrapper report, and to which sync run?
+ *
+ * This oracle owns which problems the persisted wrapper reports for its own
+ * remote subset work, and to which sync run, checked on the Collection's
+ * status, `error`, failure reason, and uncaught errors. It owns
+ * `src/persisted.ts`.
+ *
+ * ```ts
+ * coordinator.requestEnsureRemoteSubset() or requestReleaseRemoteSubset() rejects, Collection ready // → a failure reason; status, rows and error do not change
+ * the same rejection before the first ready                                                         // → nothing reported; a load that waited on it rejects
+ * a later coordinator.requestEnsureRemoteSubset() of the same sync run resolves                     // → every reported remote failure leaves the failure reason
+ * the sync config's unloadSubset() throws or rejects                                                // → reported uncaught; no load, replay or caller fails
+ * collection.reload(), then the retired run's work fails                                            // → the new run's status and health do not change
+ * ```
  *
  * The persisted wrapper does work of its own on behalf of the sync adapter it
  * wraps: it asks the coordinator to acquire and release remote subsets, it
@@ -112,6 +110,22 @@ import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
  * demand to another tab, and the coordinator's own retry of a queued ensure
  * (which only warns), are outside this owner.
  */
+import { createCollection } from '@tanstack/db'
+import { afterAll, expect, vi } from 'vitest'
+import { persistedCollectionOptions } from '../src/index.js'
+import { oracleProperty } from '../../db/tests/oracle-property'
+import {
+  forwardAssertionJudgment,
+  oracleAssertion,
+  recordAssertionJudgment,
+  recordedAssertionJudgment,
+} from '../../db/tests/oracle-assertion-adapter'
+import type {
+  PersistedCollectionCoordinator,
+  PersistenceAdapter,
+} from '../src/index.js'
+import type { LoadSubsetOptions, SyncConfig } from '@tanstack/db'
+
 type Site =
   | `release`
   | `unload-throw`

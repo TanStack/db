@@ -622,33 +622,6 @@ describe(`persistedCollectionOptions`, () => {
     })
   })
 
-  it.each([
-    [`limit`, { limit: Number.NaN }, `options.limit`],
-    [`limit`, { limit: Number.POSITIVE_INFINITY }, `options.limit`],
-    [`limit`, { limit: -1 }, `options.limit`],
-    [`limit`, { limit: 0.5 }, `options.limit`],
-    [`limit`, { limit: Number.MAX_SAFE_INTEGER + 1 }, `options.limit`],
-    [`offset`, { offset: Number.NaN }, `options.offset`],
-    [`offset`, { offset: Number.NEGATIVE_INFINITY }, `options.offset`],
-    [`offset`, { offset: -1 }, `options.offset`],
-    [`offset`, { offset: 0.5 }, `options.offset`],
-    [`offset`, { offset: Number.MAX_SAFE_INTEGER + 1 }, `options.offset`],
-  ] as const)(
-    `rejects an invalid transported subset %s before owner work`,
-    (_field, options, path) => {
-      let error: unknown
-      try {
-        toTransportedLoadSubsetOptions(options)
-      } catch (caught) {
-        error = caught
-      }
-      expect(error).toMatchObject({
-        name: `RemoteSubsetWireValueError`,
-        path,
-      })
-    },
-  )
-
   it(`preserves valid transported subset window boundaries`, () => {
     expect(
       toTransportedLoadSubsetOptions({

@@ -1,4 +1,17 @@
-/** Shared receiving registration for the finite capability owner. */
+/**
+ * This oracle owns a receiving adapter's promise to admit only a well-formed
+ * advertised persistence capability, checked at sync admission before any
+ * source delivery, on the controlled and the node-sqlite host. It owns the
+ * production entry that each receiving host passes as `owns`.
+ *
+ * ```ts
+ * options.sync.sync(params) // → throws InvalidSyncPersistenceCapabilityError before source delivery, when params.metadata.persistence is missing or lacks or malforms a required member
+ *                           // → admits the run, which completes its source result, when the capability is complete or null or params.metadata is absent
+ * ```
+ *
+ * Shared receiving registration for the finite capability owner. The law
+ * and its authority are stated in `persisted-capability-oracle.ts`.
+ */
 import { oracleProperty, pass, violation } from '../../db/tests/oracle-property'
 import { createStartupHost } from './persisted-startup-host'
 import {
@@ -14,7 +27,7 @@ export function registerCapabilityConformance(
   name: string,
   adapter: PersistedStartupAdapter<PersistedStartupHistory>,
   /** The receiving adapter's production entry, forwarded to oracleProperty. */
-  { owns }: { owns?: ReadonlyArray<string> } = {},
+  { owns }: { owns: ReadonlyArray<string> },
 ) {
   for (const host of [`controlled`, `node-sqlite`] as const)
     oracleProperty({

@@ -1,4 +1,17 @@
 /**
+ * This oracle owns a persisted on-demand adapter's promise that an exact
+ * ordered demand which settled online with durable rows can settle offline
+ * from them, checked on the live query's rows and readiness after storage
+ * closes and reopens. It owns the production entry that each receiving host
+ * passes as `owns`.
+ *
+ * ```ts
+ * const window = createLiveQueryCollection((q) => q.from({ row: collection }).orderBy(({ row }) => row.rank, `asc`).limit(2))
+ * window.preload() // → settles from its saved rows after a reopen, during its own wait or upstream failure, when it settled online before
+ *                  // → does not settle from saved rows, when only an overlapping, unfinished, failed or never-requested demand came before
+ *                  // → keeps its coverage after a value update; loses it on the next restore after its membership changes, until it settles online again
+ * ```
+ *
  * Receiving suite for the primary persisted demand model. An exact settled
  * demand can resume offline after its own wait or source failure; overlapping,
  * failed and unfinished demand cannot certify it. Authority is the SQLite

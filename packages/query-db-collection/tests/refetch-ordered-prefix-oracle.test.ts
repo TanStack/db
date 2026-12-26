@@ -1,87 +1,19 @@
-import fc from 'fast-check'
-import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
-import {
-  isGeneratedOracleCampaign,
-  oracleProperty,
-  oracleReplayRequested,
-} from '../../db/tests/oracle-config.js'
-import {
-  observeComparison,
-  recordedComparison,
-} from '../../db/tests/query/ordered-comparison-oracle.js'
-import {
-  registerMixedLeadingHistories,
-  registerRejectedLeadingTieHistories,
-} from '../../db/tests/query/pagination-mixed-leading-oracle.js'
-import { registerImplicitKeyHistories } from '../../db/tests/query/pagination-implicit-key-oracle.js'
-import { registerSecondaryMutationHistories } from '../../db/tests/query/pagination-secondary-mutation-oracle.js'
-import { registerNullishStartupHistories } from '../../db/tests/query/ordered-nullish-startup-oracle.js'
-import {
-  registerFullSourceServingBaselines,
-  registerHeldFullBindingBaselines,
-  registerRetainedCacheBaselines,
-} from './refetch-cache-baseline-histories-oracle'
-import { createImplicitKeyQuerySource } from './pagination-implicit-key-receiving'
-import { createMixedLeadingQuerySource } from './pagination-mixed-leading-receiving'
-import { createSecondaryMutationNativeSource } from './pagination-secondary-mutation-receiving'
-import { settle } from './refetch-ordered-prefix-support'
-import {
-  createPrefixCompletion,
-  recordPrefixFacts,
-} from './refetch-prefix-completion'
-import { registerRefetchSelectPermutationOracle } from './refetch-select-permutation-oracle'
-import { registerRetainedPrefixHistories } from './refetch-retained-prefix-oracle'
-import { registerRefetchReadScopeOracle } from './refetch-read-scope-oracle'
-import { registerRetiredSyncHistories } from './refetch-retired-sync-oracle'
-import { registerRefetchEndpointDomainOracle } from './refetch-endpoint-domain-oracle'
-import { registerRefetchImplicitEndpointOracle } from './refetch-implicit-endpoint-oracle'
-import { registerReportBoundaryHistories } from './refetch-report-boundaries-oracle'
-import { registerPrefixRetirementHistories } from './refetch-prefix-retirement-oracle'
-import { registerSharedEagerProjectionHistories } from './refetch-shared-eager-projection-oracle'
-import { registerNativeDateAccessorHistories } from './ordered-date-accessor-receiving-oracle.js'
-import { registerNativeDateReportHistories } from './ordered-date-report-receiving-oracle.js'
-import { registerNativeDateMoveHistories } from './ordered-date-move-receiving-oracle.js'
-import { receiveNativeNullishStartup } from './nullish-startup-query-receiving'
-import {
-  boundaryHistory,
-  boundaryHistoryFor,
-  emptyPageReceivingRoutes,
-  emptyPageRouteState,
-  markerRouteState,
-  pageEndStructuralHistories,
-  pageEndStructuralStates,
-  refetchPremiseHistory,
-  resolveBoundaryHistory,
-  resolveRefetchPremise,
-  resolveSharedQueryHistory,
-  sharedQueryHistory,
-} from './refetch-ordered-prefix-grammar-oracle'
-import {
-  checkCase,
-  checkWindow,
-  expectedWindow,
-  startRun,
-  withDeadline,
-} from './refetch-ordered-prefix-driver-oracle'
-import type {
-  Case,
-  Command,
-  Observation,
-  Run,
-  Scenario,
-} from './refetch-ordered-prefix-driver-oracle'
-import type {
-  BoundaryHistory,
-  RefetchPremiseHistory,
-  SharedQueryHistory,
-} from './refetch-ordered-prefix-grammar-oracle'
-import type {
-  Observation as OracleObservation,
-  Verdict,
-} from '../../db/tests/oracle-config.js'
-
 /**
  * # Does an on-demand refetch leave a gap between served ordered pages?
+ *
+ * This oracle owns an on-demand Query Collection's promise that an ordered
+ * live query's window over it equals the window over the current backend rows
+ * once a refetch settles, checked on the public window and the source prefix.
+ * It owns `src/query.ts#queryCollectionOptions`, `src/query-sync.ts`,
+ * `src/query-extensions.ts` and, for nullish startup, `src/manual-sync.ts`.
+ *
+ * ```ts
+ * await collection.utils.refetch()            // → the window over the current backend rows, once the ordered loader settles
+ *                                             // → every backend row through the window's last row is in the source Collection, current
+ *                                             // → starts no new full-source request
+ *                                             // → reports no loaded-subset invalidation, when the backend is unchanged
+ * queryClient.invalidateQueries({ queryKey }) // → the same window and source prefix, once its page refetches settle
+ * ```
  *
  * ## Contract
  *
@@ -226,6 +158,87 @@ import type {
  *   An unlimited request drains to exhaustion. Physical page boundaries never
  *   settle a still-incomplete logical subset load.
  */
+import fc from 'fast-check'
+import { afterEach, beforeEach, describe, expect, vi } from 'vitest'
+import {
+  isGeneratedOracleCampaign,
+  oracleProperty,
+  oracleReplayRequested,
+} from '../../db/tests/oracle-config.js'
+import {
+  observeComparison,
+  recordedComparison,
+} from '../../db/tests/query/ordered-comparison-oracle.js'
+import {
+  registerMixedLeadingHistories,
+  registerRejectedLeadingTieHistories,
+} from '../../db/tests/query/pagination-mixed-leading-oracle.js'
+import { registerImplicitKeyHistories } from '../../db/tests/query/pagination-implicit-key-oracle.js'
+import { registerSecondaryMutationHistories } from '../../db/tests/query/pagination-secondary-mutation-oracle.js'
+import { registerNullishStartupHistories } from '../../db/tests/query/ordered-nullish-startup-oracle.js'
+import {
+  registerFullSourceServingBaselines,
+  registerHeldFullBindingBaselines,
+  registerRetainedCacheBaselines,
+} from './refetch-cache-baseline-histories-oracle'
+import { createImplicitKeyQuerySource } from './pagination-implicit-key-receiving'
+import { createMixedLeadingQuerySource } from './pagination-mixed-leading-receiving'
+import { createSecondaryMutationNativeSource } from './pagination-secondary-mutation-receiving'
+import { settle } from './refetch-ordered-prefix-support'
+import {
+  createPrefixCompletion,
+  recordPrefixFacts,
+} from './refetch-prefix-completion'
+import { registerRefetchSelectPermutationOracle } from './refetch-select-permutation-oracle'
+import { registerRetainedPrefixHistories } from './refetch-retained-prefix-oracle'
+import { registerRefetchReadScopeOracle } from './refetch-read-scope-oracle'
+import { registerRetiredSyncHistories } from './refetch-retired-sync-oracle'
+import { registerRefetchEndpointDomainOracle } from './refetch-endpoint-domain-oracle'
+import { registerRefetchImplicitEndpointOracle } from './refetch-implicit-endpoint-oracle'
+import { registerReportBoundaryHistories } from './refetch-report-boundaries-oracle'
+import { registerPrefixRetirementHistories } from './refetch-prefix-retirement-oracle'
+import { registerSharedEagerProjectionHistories } from './refetch-shared-eager-projection-oracle'
+import { registerNativeDateAccessorHistories } from './ordered-date-accessor-receiving-oracle.js'
+import { registerNativeDateReportHistories } from './ordered-date-report-receiving-oracle.js'
+import { registerNativeDateMoveHistories } from './ordered-date-move-receiving-oracle.js'
+import { receiveNativeNullishStartup } from './nullish-startup-query-receiving'
+import {
+  boundaryHistory,
+  boundaryHistoryFor,
+  emptyPageReceivingRoutes,
+  emptyPageRouteState,
+  markerRouteState,
+  pageEndStructuralHistories,
+  pageEndStructuralStates,
+  refetchPremiseHistory,
+  resolveBoundaryHistory,
+  resolveRefetchPremise,
+  resolveSharedQueryHistory,
+  sharedQueryHistory,
+} from './refetch-ordered-prefix-grammar-oracle'
+import {
+  checkCase,
+  checkWindow,
+  expectedWindow,
+  startRun,
+  withDeadline,
+} from './refetch-ordered-prefix-driver-oracle'
+import type {
+  Case,
+  Command,
+  Observation,
+  Run,
+  Scenario,
+} from './refetch-ordered-prefix-driver-oracle'
+import type {
+  BoundaryHistory,
+  RefetchPremiseHistory,
+  SharedQueryHistory,
+} from './refetch-ordered-prefix-grammar-oracle'
+import type {
+  Observation as OracleObservation,
+  Verdict,
+} from '../../db/tests/oracle-config.js'
 
 registerRetainedCacheBaselines()
 registerFullSourceServingBaselines()
