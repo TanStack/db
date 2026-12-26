@@ -11167,7 +11167,8 @@ oracleProperty<
  * with `value = id`), the cut `c` just below the top values, one to three
  * foreign rows of seven shapes (a one-element array, a two-element array, a
  * numeric string, a bigint, a boolean, a Date, a plain object), each retired
- * by a delete or by an update to a number, a rebuild while a foreign value is
+ * by a delete or by an update to a number (for a Date, sometimes its own
+ * timestamp, which the index stores alike), a rebuild while a foreign value is
  * stored, and one to three snapshots after each retirement. The model reads
  * only the plan. The driver counts every row the indexed Collection's
  * stored-row traversal and `entries()` visit during each snapshot.
@@ -11284,6 +11285,10 @@ const domainRecoveryStates = {
   remaining: (index: string) =>
     `${index} retirement leaves another foreign value stored`,
   shape: (shape: ForeignShape) => `${shape} foreign value read`,
+  // The index stores a Date by its timestamp, so this update changes the
+  // value's domain and leaves its stored key alone.
+  sameNumber: (index: string) =>
+    `${index} update replaces a Date with its own timestamp`,
 }
 const domainIndexes = [`basic`, `btree`] as const
 const domainRetirements = [`delete`, `update`] as const
@@ -11316,6 +11321,20 @@ const domainRecoveryConstructions = [
       index,
       foreign: [base.foreign[0]!, base.foreign[1] ?? base.foreign[0]!],
     }),
+  })),
+  ...domainIndexes.map((index) => ({
+    name: domainRecoveryStates.sameNumber(index),
+    enters: [domainRecoveryStates.sameNumber(index)],
+    build: (base: DomainRecoveryHistory): DomainRecoveryHistory => {
+      const offset = Math.min(base.foreign[0]!.offset, 3)
+      return {
+        ...base,
+        index,
+        foreign: [
+          { shape: `date`, offset, retirement: `update`, updateOffset: offset },
+        ],
+      }
+    },
   })),
   ...foreignShapes.map((shape) => ({
     name: domainRecoveryStates.shape(shape),
@@ -11485,6 +11504,7 @@ async function receiveDomainRecovery(
     }
     h.foreign.forEach(({ retirement, updateOffset }, i) => {
       const before = foreignStored().length
+      const replaced = indexed.get(h.size + i)?.value
       write(
         retirement === `delete`
           ? { type: `delete`, key: h.size + i }
@@ -11494,6 +11514,11 @@ async function receiveDomainRecovery(
             },
       )
       const after = foreignStored().length
+      if (
+        replaced instanceof Date &&
+        replaced.getTime() === indexed.get(h.size + i)?.value
+      )
+        observe(`reach`, domainRecoveryStates.sameNumber(h.index))
       if (before > 0 && after === 0)
         observe(`reach`, domainRecoveryStates.retired(h.index, retirement))
       if (after > 0 && after < before)
@@ -11525,6 +11550,7 @@ const domainRecoveryHistories = {
     ),
     ...domainIndexes.map(domainRecoveryStates.rebuilt),
     ...domainIndexes.map(domainRecoveryStates.remaining),
+    ...domainIndexes.map(domainRecoveryStates.sameNumber),
     ...foreignShapes.map(domainRecoveryStates.shape),
   ],
   constructed: domainRecoveryConstructions,

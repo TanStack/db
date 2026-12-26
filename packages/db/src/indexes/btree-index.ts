@@ -122,12 +122,7 @@ export class BTreeIndex<
     if (Object.is(oldValue, newValue)) return
     const oldExact = normalizeValue(oldValue)
     const newExact = normalizeValue(newValue)
-    const group = areSameValueZeroEqual(oldExact, newExact)
-      ? this.valueMap.get(newExact)
-      : undefined
-    if (group?.keys.has(key)) {
-      group.keys.set(key, newValue)
-      if (group.representativeKey === key) group.value = newValue
+    if (areSameValueZeroEqual(oldExact, newExact)) {
       this.removeRangeValue(oldValue)
       this.addRangeValue(newValue)
       return

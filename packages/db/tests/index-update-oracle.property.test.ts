@@ -3239,6 +3239,9 @@ describe.each(indexTypes)(
           ],
         })),
       },
+      // An update that brings an equal value has a shortcut that changes no
+      // read, so only its cost shows. No change may add work to a history.
+      work: { ratio: 1 },
       model: predictDateReads,
       driver: (history, observe) => {
         const values: Record<DateName, number | Date> = {
