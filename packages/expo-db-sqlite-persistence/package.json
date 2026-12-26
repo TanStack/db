@@ -63,7 +63,7 @@
     "@tanstack/db-sqlite-persistence-core": "workspace:*"
   },
   "peerDependencies": {
-    "expo-sqlite": "^55.0.10 || ^57.0.0",
+    "expo-sqlite": "^55.0.10 || ^57.0.0 || ^58.0.0",
     "typescript": ">=4.7"
   },
   "peerDependenciesMeta": {

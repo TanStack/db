@@ -1484,7 +1484,7 @@ importers:
         specifier: workspace:*
         version: link:../db-sqlite-persistence-core
       expo-sqlite:
-        specifier: ^55.0.10 || ^57.0.0
+        specifier: ^55.0.10 || ^57.0.0 || ^58.0.0
         version: 55.0.11(@expo/dom-webview@55.0.6)(expo-constants@55.0.17)(expo-linking@7.1.7)(expo-router@5.1.11)(expo@55.0.8)(react-dom@19.3.1(react@19.3.1))(react-native-safe-area-context@5.4.0(react-native@0.83.2(@babel/core@7.29.17(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2))(react@19.3.1))(react-native-screens@4.11.1(react-native@0.83.2(@babel/core@7.29.17(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2))(react@19.3.1))(react-native@0.83.2(@babel/core@7.29.17(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.1)(supports-color@10.2.2))(react@19.3.1)
       typescript:
         specifier: '>=4.7'
