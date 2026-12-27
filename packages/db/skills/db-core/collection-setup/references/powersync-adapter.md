@@ -3,7 +3,7 @@
 ## Install
 
 ```bash
-pnpm add @tanstack/powersync-db-collection @powersync/web @journeyapps/wa-sqlite
+pnpm add @tanstack/powersync-db-collection @powersync/web
 ```
 
 ## Required Config
