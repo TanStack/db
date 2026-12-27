@@ -148,7 +148,7 @@ Use `powerSyncCollectionOptions` to sync data via PowerSync's SQLite-based datab
 **Web**
 
 ```sh
-npm install @tanstack/powersync-db-collection @powersync/web @journeyapps/wa-sqlite
+npm install @tanstack/powersync-db-collection @powersync/web
 ```
 
 **React Native**
@@ -156,8 +156,6 @@ npm install @tanstack/powersync-db-collection @powersync/web @journeyapps/wa-sql
 ```sh
 npm install @tanstack/powersync-db-collection @powersync/react-native @powersync/op-sqlite @op-engineering/op-sqlite
 ```
-
-Or use `@journeyapps/react-native-quick-sqlite` as an alternative SQLite adapter.
 
 See the [PowerSync Collection documentation](./collections/powersync-collection.md) for setup details.
 

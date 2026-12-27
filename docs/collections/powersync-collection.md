@@ -30,7 +30,7 @@ The examples below use the Web SDK.
 See the PowerSync quickstart [docs](https://docs.powersync.com/installation/quickstart-guide) for more details.
 
 ```bash
-npm install @tanstack/powersync-db-collection @powersync/web @journeyapps/wa-sqlite
+npm install @tanstack/powersync-db-collection @powersync/web
 ```
 
 ### 2. Create a PowerSync Database and Schema
