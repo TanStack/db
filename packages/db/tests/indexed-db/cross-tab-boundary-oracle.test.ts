@@ -10,6 +10,7 @@
  * peer.update(0, draft)                  // → admitted while the deletion has not reached the peer; throws after it
  * receiver.cleanup(); receiver.preload() // → an obsolete read's success or failure changes nothing; rows and statuses follow the new run
  * receiver.status                        // → 'error' with its rows kept, when its read aborts after the first ready; a sibling survives
+ * receiver.insert(row) after that abort  // → settles, is durable, and still notifies the peer
  * ```
  *
  * Distinguishing receiving histories for the cross-tab contract. Each history
@@ -335,7 +336,7 @@ oracleProperty({
   check: forwardAssertionJudgment,
 })
 
-async function activeReceiverAbort() {
+async function activeReceiverAbort(write: 'insert' | 'clear' | 'import') {
   await withHarness(async (h) => {
     const writer = await h.open()
     const descriptor = await h.connect()
@@ -369,6 +370,29 @@ async function activeReceiverAbort() {
       [{ id: 1, name: 'durable' }],
       'healthy sibling survives',
     )
+    // A write that reaches IndexedDB after the receiver failure settles
+    // and still notifies peers; it must not post to the closed channel
+    // that fail() retired. Every broadcastChange caller is exercised.
+    const later = { id: 2, name: 'after failure' }
+    try {
+      if (write === 'insert') await receiver.insert(later).when(`settled`)
+      else if (write === 'clear') await receiver.utils.clearObjectStore()
+      else await receiver.utils.importData([later])
+    } catch (error) {
+      rejectAt(
+        'write settles after failure',
+        error instanceof Error ? error : new Error(String(error)),
+      )
+    }
+    await Channel.drain()
+    const expected =
+      write === 'insert'
+        ? [{ id: 1, name: 'durable' }, later]
+        : write === 'clear'
+          ? []
+          : [later]
+    assertSnapshot(writer.values(), expected, 'peer notified after failure')
+    assertSnapshot((await h.open()).values(), expected, 'durable after failure')
   })
 }
 
@@ -376,26 +400,25 @@ oracleProperty({
   id: `indexeddb.boundary-active-abort`,
   law: {
     ...boundaryLaw,
-    statement: `An active receiver abort after the first ready is the Collection's error with its status and rows kept, while the receiver callback fulfills and a healthy sibling survives.`,
-    limits: `One held receiver read aborted natively after one durable insert.`,
+    statement: `An active receiver abort after the first ready is the Collection's error with its status and rows kept, while the receiver callback fulfills, a healthy sibling survives, and a later persisted write settles and still notifies peers.`,
+    limits: `One held receiver read aborted natively after one durable insert, crossed with a later insert, clear, and import.`,
   },
   owns: [
     'src/collection/index.ts#createCollection',
     'src/indexed-db.ts#createIndexedDB',
     'src/indexed-db.ts#indexedDBCollectionOptions',
   ],
-  histories: [
-    'reports an active receiver abort as the Collection error while its callback fulfills',
-  ],
-  label: (name) => name,
-  resolve: (name) => ({ name }),
+  histories: ['insert', 'clear', 'import'] as const,
+  label: (write) =>
+    `reports an active receiver abort and a later ${write} settles and notifies peers`,
+  resolve: (write) => ({ write }),
   model: recordedAssertionJudgment,
   driver: (plan, observe) =>
     recordAssertionJudgment(
       `indexeddb.boundary-active-abort`,
       plan,
       observe,
-      () => activeReceiverAbort(),
+      () => activeReceiverAbort(plan.write),
     ),
   check: forwardAssertionJudgment,
 })

@@ -47,10 +47,17 @@ export class Channel {
   static inFlight = new Set<Delivery>()
   static failures: Array<unknown> = []
   onmessage: ((event: MessageEvent) => void | Promise<void>) | null = null
+  closed = false
   constructor(readonly name: string) {
     Channel.peers.add(this)
   }
   postMessage(data: unknown) {
+    // Native BroadcastChannel.postMessage throws on a closed channel.
+    if (this.closed)
+      throw new DOMException(
+        `Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed`,
+        'InvalidStateError',
+      )
     Channel.sent.push(structuredClone(data))
     for (const peer of Channel.peers) {
       if (peer !== this && peer.name === this.name)
@@ -58,6 +65,7 @@ export class Channel {
     }
   }
   close() {
+    this.closed = true
     Channel.peers.delete(this)
   }
   static dispatch(index = 0): Delivery | undefined {
