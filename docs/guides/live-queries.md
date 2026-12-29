@@ -1146,6 +1146,16 @@ Result type:
 */
 ```
 
+> [!TIP]
+> For posts without a matching user, use `coalesce(user.name, 'Unknown author')`
+> in `.select()`. The callback receives field references when it builds the query.
+> JavaScript's `user?.name ?? 'Unknown author'` always picks the reference object,
+> even when the user is missing. `coalesce` checks the value for each row.
+>
+> Unary minus also acts on the reference, so `-post.id` throws while building
+> the query. To negate a numeric ID, use `subtract(0, post.id)`. Import both
+> `coalesce` and `subtract` from `@tanstack/db`.
+
 ### Inner Join
 
 ```ts
