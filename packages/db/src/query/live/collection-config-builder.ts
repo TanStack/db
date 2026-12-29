@@ -12,7 +12,7 @@ import {
   withPublicationContext,
 } from '../../scheduler.js'
 import { getActiveTransaction } from '../../transactions.js'
-import { createDeferred } from '../../deferred.js'
+import { createDeferred, resolveOnAbort } from '../../deferred.js'
 import { deepEquals } from '../../utils.js'
 import { runAllCallbacks } from '../../utils/callbacks.js'
 import { normalizeError } from '../../utils/error.js'
@@ -177,8 +177,8 @@ export class CollectionConfigBuilder<
   // or a `final` source cleanup under the query, waits for the query's own
   // reload. A crash ends the sync run itself.
   private failedRun: `sources` | `request` | `final` | undefined
-  // The query's reload that its sources' recovery started (R9).
-  private recovery: Promise<void> | undefined
+  // All callers waiting on this run's sources join the same recovery (R9).
+  private recovery?: { waiting: AbortController; run?: Promise<void> }
   private lastSubsetError: unknown | undefined
   // The query's own reload: its new run publishes nothing until its graph
   // result is complete (law 9), then commits that result as the snapshot
@@ -218,14 +218,18 @@ export class CollectionConfigBuilder<
       void reloads.catch(() => undefined)
       return inFlight
     }
+    if (ended) {
+      await reloads
+      return query.preload()
+    }
+    // A report can clear a stopped source's error before its retry settles.
+    // Stop waiting for the sources as soon as the query starts its recovery.
+    // Racing the outcomes would let a later source failure win while the
+    // query still waits for another input.
+    this.recovery ??= { waiting: new AbortController() }
     const recovery = this.recovery
-    await reloads
-    // Its preload is what lets a live query start its sources.
-    if (ended) return query.preload()
-    // The recovery that the sources' reload commit started is a reload in
-    // flight too, also once its run has settled, so the caller gets that
-    // run's failure, also a crash.
-    if (this.recovery !== recovery) return this.recovery
+    await resolveOnAbort(reloads, recovery.waiting.signal)
+    if (recovery.run) return recovery.run
     // The query reloads itself after its sources when its own node shows an
     // error (a failed first load or a request error); a reload of it already
     // in flight settles with that run.
@@ -1159,6 +1163,7 @@ export class CollectionConfigBuilder<
       this.settledWindow = this.initialWindow
     }
     this.failedRun = undefined
+    this.recovery = undefined
     this.reloadSnapshotPending = false
 
     // Reset caches so a fresh graph/pipeline is compiled on next start
@@ -1677,7 +1682,7 @@ export class CollectionConfigBuilder<
         relayed.add(collection)
         syncState.unsubscribeCallbacks.add(
           collection.on(`health:change`, () => {
-            this.liveQueryCollection?._emitHealthChange()
+            config.collection._emitHealthChange()
             // R9: the source whose first load failed must finish its reload.
             // An already-ready source's new run can replace its stopped
             // error with a failure reason earlier (law 16). Once no error
@@ -1686,9 +1691,16 @@ export class CollectionConfigBuilder<
             queueMicrotask(() => {
               if (
                 this.failedRun === `sources` &&
-                !this.liveQueryCollection!.health.sources.some(hasError)
-              )
-                this.recovery = this.liveQueryCollection!._sync.reload()
+                !config.collection.health.sources.some(hasError)
+              ) {
+                // Starting the new run tears down the failed one.
+                const recovery = this.recovery
+                const run = config.collection._sync.reload()
+                if (recovery) {
+                  recovery.run = run
+                  recovery.waiting.abort()
+                }
+              }
             })
           }),
         )

@@ -6837,25 +6837,42 @@ async function runOnDemandRecovery(
     await flushPromises()
     observe(`failed`, view())
     let reloaded: OnDemandRecoveryExpected[`settled`][`reload`] = `pending`
-    const reload =
-      history.via === `source` ? source.reload() : queries[0]!.reload()
-    reload.then(
-      () => (reloaded = `fulfilled`),
-      (error: unknown) =>
-        (reloaded =
-          error instanceof Error && error.message === `select threw`
-            ? `rejected with the crash`
-            : `rejected`),
-    )
-    if (source.status === `ready`)
-      observe(`reach`, `a source's reload commits inside its sync()`)
-    if (history.readyAt === `after-sync`) {
-      const before = source.status
-      fixture.params().markReady()
-      if (before === `error` && source.status === `ready`)
-        observe(`reach`, `a source's reload commits after its sync() returns`)
+    // No listener throws here. A peer can recover without any caller of
+    // its own, so a thrown microtask would escape every reload handler.
+    const uncaught: Array<string> = []
+    const enqueue = globalThis.queueMicrotask
+    globalThis.queueMicrotask = (callback) =>
+      enqueue(() => {
+        try {
+          callback()
+        } catch (error) {
+          uncaught.push(String(error))
+        }
+      })
+    try {
+      const reload =
+        history.via === `source` ? source.reload() : queries[0]!.reload()
+      reload.then(
+        () => (reloaded = `fulfilled`),
+        (error: unknown) =>
+          (reloaded =
+            error instanceof Error && error.message === `select threw`
+              ? `rejected with the crash`
+              : `rejected`),
+      )
+      if (source.status === `ready`)
+        observe(`reach`, `a source's reload commits inside its sync()`)
+      if (history.readyAt === `after-sync`) {
+        const before = source.status
+        fixture.params().markReady()
+        if (before === `error` && source.status === `ready`)
+          observe(`reach`, `a source's reload commits after its sync() returns`)
+      }
+      await settleLoads()
+    } finally {
+      globalThis.queueMicrotask = enqueue
     }
-    await settleLoads()
+    observe(`uncaught`, uncaught)
     const settled = view()
     if (
       history.via === `query` &&
@@ -6931,6 +6948,12 @@ describe(`source failure and health oracle: recovery with an on-demand source`, 
           `the query's own later reload starts a new run`,
           at(`retried`),
           expected.retried,
+        ) ??
+        differs(
+          `uncaught`,
+          `automatic recovery reports no uncaught error`,
+          at(`uncaught`),
+          [],
         ) ??
         pass
       )
@@ -7515,6 +7538,231 @@ describe(`source failure and health oracle: a reload joins the recovery`, () => 
   })
 })
 
+/**
+ * R7/R9 also apply when the call itself starts the source retries. A was
+ * ready before it stopped, so a report can replace its error (law 16)
+ * without finishing its reload. Once B's first load succeeds too, only
+ * an optional third first load C can hold or fail the recovery. Varying
+ * which of A and C finishes first distinguishes joining at recovery start
+ * from racing their outcomes. Without a recovery the source error wins.
+ */
+type RecoveryStart = {
+  callers: 1 | 2
+  order: `report first` | `B first` | `no report` | `B fails`
+  a: `ready` | `fails`
+  c: `absent` | `ready` | `fails`
+  first: `A` | `C`
+}
+
+// Exhaust the two orders of clearing the errors, both source verdicts
+// and, with C present, both orders of finishing the pending runs. The
+// two controls leave one error in place, so no recovery starts.
+const recoveryStarts: Array<RecoveryStart> = []
+for (const callers of [1, 2] as const) {
+  for (const order of [`report first`, `B first`] as const) {
+    for (const a of [`ready`, `fails`] as const) {
+      recoveryStarts.push({ callers, order, a, c: `absent`, first: `A` })
+      for (const c of [`ready`, `fails`] as const) {
+        for (const first of [`A`, `C`] as const) {
+          recoveryStarts.push({ callers, order, a, c, first })
+        }
+      }
+    }
+  }
+  for (const order of [`no report`, `B fails`] as const)
+    recoveryStarts.push({ callers, order, a: `fails`, c: `absent`, first: `A` })
+}
+
+const recoveryStartStates = [
+  `the call starts both source reloads before recovery`,
+  `the query recovers before the stopped source finishes`,
+  `the stopped source fails while the query waits for C`,
+  `a source reload fails without a query recovery`,
+] as const
+
+function expectedRecoveryStart({ callers, order, c, first }: RecoveryStart) {
+  const view = (outcome: string, reloadingA: boolean) => ({
+    status: outcome === `fulfilled` ? `ready` : `error`,
+    reloading: outcome === `pending` && order !== `no report`,
+    reloadingA,
+    calls: Array.from({ length: callers }, () => outcome),
+  })
+  const verdict =
+    order === `B fails`
+      ? `B retry`
+      : order === `no report`
+        ? `A retry`
+        : c === `fails`
+          ? `C first load`
+          : `fulfilled`
+  return {
+    held: view(
+      c !== `absent` || order === `no report` ? `pending` : verdict,
+      true,
+    ),
+    first: view(
+      first === `A` && c !== `absent` ? `pending` : verdict,
+      first === `C`,
+    ),
+    settled: view(verdict, false),
+    unhandled: [],
+  }
+}
+
+async function runRecoveryStart(
+  history: RecoveryStart,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> {
+  const a = createSource(`A`)
+  const b = createSource(`B`)
+  let paramsC!: SyncParams
+  const c = createCollection<Row, number>({
+    getKey: (row) => row.id,
+    gcTime: 0,
+    sync: { sync: (next) => void (paramsC = next) },
+  })
+  const query = createLiveQueryCollection((q) => {
+    const pair = q
+      .from({ a: a.collection })
+      .join({ b: b.collection }, (r) => eq(r.a.id, r.b.id))
+    return history.c === `absent`
+      ? pair
+      : pair.join({ c }, (r) => eq(r.b.id, r.c.id))
+  })
+  const calls = Array.from({ length: history.callers }, () => `pending`)
+  const view = () => ({
+    status: query.status,
+    reloading: query.health.reloading,
+    reloadingA: a.collection.health.reloading,
+    calls: [...calls],
+  })
+  const unhandled = captureUnhandledRejections()
+  const consoleError = console.error
+  console.error = () => {}
+  try {
+    const preload = query.preload()
+    a.params.markReady()
+    a.params.fail(new Error(`A stopped`))
+    b.params.fail(new Error(`B first load`))
+    await settleWithin(preload)
+    // Record each result independently of status. Waiting on the calls
+    // themselves would hide a caller still pending at a checkpoint.
+    calls.forEach((_, i) => {
+      void query.reload().then(
+        () => (calls[i] = `fulfilled`),
+        (error: unknown) =>
+          (calls[i] = error instanceof Error ? error.message : String(error)),
+      )
+    })
+    await flushPromises()
+    if (
+      query.status === `error` &&
+      !query.health.reloading &&
+      a.collection.health.reloading &&
+      b.collection.health.reloading
+    )
+      observe(`reach`, recoveryStartStates[0])
+    const report = () => a.params.reportError(new Error(`A trying`))
+    if (history.order === `report first`) {
+      report()
+      await flushPromises()
+    }
+    if (history.order === `B fails`) b.params.fail(new Error(`B retry`))
+    else b.params.markReady()
+    if (history.order === `B first`) {
+      await flushPromises()
+      report()
+    }
+    await flushPromises()
+    const held = view()
+    if (held.status === `ready` && held.reloadingA)
+      observe(`reach`, recoveryStartStates[1])
+    const finishA = () =>
+      history.a === `fails`
+        ? a.params.fail(new Error(`A retry`))
+        : a.params.markReady()
+    const finishC = () =>
+      history.c === `fails`
+        ? paramsC.fail(new Error(`C first load`))
+        : paramsC.markReady()
+    if (history.first === `A`) finishA()
+    else finishC()
+    await flushPromises()
+    const first = view()
+    if (first.reloading && a.collection.health.error?.message === `A retry`)
+      observe(`reach`, recoveryStartStates[2])
+    if (
+      held.status === `error` &&
+      !held.reloading &&
+      first.calls[0] !== `pending`
+    )
+      observe(`reach`, recoveryStartStates[3])
+    if (history.c !== `absent`) {
+      if (history.first === `A`) finishC()
+      else finishA()
+      await flushPromises()
+    }
+    observe(`outcomes`, {
+      held,
+      first,
+      settled: view(),
+      unhandled: unhandled.events.map(({ reason }) => String(reason)),
+    })
+  } finally {
+    unhandled.restore()
+    console.error = consoleError
+    await query.cleanup()
+    await Promise.all([
+      a.collection.cleanup(),
+      b.collection.cleanup(),
+      c.cleanup(),
+    ])
+  }
+}
+
+oracleProperty<RecoveryStart, ReturnType<typeof expectedRecoveryStart>>({
+  id: `source-health.recovery-start`,
+  law: {
+    statement: `Every reload that starts a query recovery settles with that recovery, even when a stopped source's retry outlives it or fails first. Without a recovery the source failure reaches the caller.`,
+    authority: `RULES R4, R7 and R9, ARCHITECTURE law 16.`,
+    limits: `One eager join, one or two callers, two failed sources and optionally a third still loading. Check calls and health after each turn, without cleanup during a retry.`,
+  },
+  owns: [`src/query/live/collection-config-builder.ts`],
+  histories: { enumerated: recoveryStarts, states: recoveryStartStates },
+  label: ({ callers, order, a, c, first }) =>
+    `${callers} calls, ${order}, A ${a}, C ${c}, ${first} finishes first`,
+  model: (history) => expectedRecoveryStart(history),
+  driver: (history, observe) =>
+    withDeadline(runRecoveryStart(history, observe)),
+  check: (_history, observations, expected) =>
+    differs(
+      `outcomes`,
+      `callers join at recovery start`,
+      observations.find(({ checkpoint }) => checkpoint === `outcomes`)?.value,
+      expected,
+    ) ?? pass,
+  calibrations: [
+    {
+      name: `a caller takes A's rejection during a held recovery`,
+      history: {
+        enumerated: recoveryStarts.findIndex(
+          ({ a, c, first }) => a === `fails` && c === `ready` && first === `A`,
+        ),
+      },
+      law: `callers join at recovery start`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `outcomes`) return entry
+          const value = entry.value as ReturnType<typeof expectedRecoveryStart>
+          return {
+            ...entry,
+            value: { ...value, first: { ...value.first, calls: [`A retry`] } },
+          }
+        }),
+    },
+  ],
+})
+
 // ---------------------------------------------------------------------------
 // Lazy join demand grammar
 // ---------------------------------------------------------------------------
@@ -7530,6 +7778,16 @@ describe(`source failure and health oracle: a reload joins the recovery`, () => 
  * demand key per parent. The shared demand model above judges every load,
  * and the shared source model keeps the child Collection. Each parent shows
  * its child while the child Collection has that child's row.
+ * When the child's failed first load recovers, R9 starts a fresh query
+ * run. Its loads decide readiness, even if the child's replay already
+ * loaded the same keys. Failure of the query's request alone cannot start
+ * such a run.
+ *
+ * A peer reads the complete current snapshot. The controlled provider can
+ * add a child when answering the query's next request, even in the same
+ * turn. After recovery the Effect can read first, so a synchronous insert
+ * must reach an Effect that already delivered the parent without a child
+ * (ARCHITECTURE, "Coherent publication").
  *
  * Steps: `parent` adds parent 1, 2, or 3, and `unparent` removes it;
  * `truncate` commits the child adapter's truncate; `child-ready` calls a
@@ -7646,13 +7904,18 @@ function requestedKeys(options: LoadSubsetOptions): Set<number> {
   return keys
 }
 
+// The gate describes the current sync run. A query loading again after a
+// source failure still shows its previous `error` with `reloading` until
+// the new run settles (R9, I5). Its initial run instead shows `loading`.
+type LazyModel = OnDemandModel & { reloading: boolean }
+
 // The lazy projection over the shared demand model: `parent` and
 // `unparent` change the held demand, and the Collection steps go through
 // the source layer. `holdChildReady`: every child sync run holds markReady()
 // until a `child-ready` step; otherwise it marks ready inside sync() or at
 // once after it, within the step.
 function applyLazyStep(
-  model: OnDemandModel,
+  model: LazyModel,
   step: LazyStep,
   holdChildReady: boolean,
 ): void {
@@ -7729,9 +7992,16 @@ function applyLazyStep(
     default:
       applySourceStep(model, source, `source`, { kind: step.kind })
   }
-  // A Collection that leaves its failed first load restarts its parked
-  // demand.
-  if (failedFirstLoad && source.gate !== `error`) restartParked(model)
+  // Law 16: recovery of the child's failed first load starts the failed
+  // query anew. Its held keys need fresh loads (law 10). A query that
+  // was already ready keeps its run and resumes parked demand instead.
+  if (failedFirstLoad && source.gate === `ready`) {
+    if (model.gate === `error`) {
+      model.demand = freshQueryDemand(model.demand)
+      model.gate = `loading`
+      model.reloading = true
+    } else restartParked(model)
+  }
   projectSourceGate(model)
 }
 
@@ -7825,16 +8095,26 @@ type LazyRetryReachState = (typeof lazyRetryReachStates)[number]
 // (maintainer decision, 2026-12-23). Only a constructed history reaches it: a
 // failed first load, a parent added, then the parent removed.
 const unparentInErrorState = `unparent while the query is in error` as const
+const lazySourceRecoveryState =
+  `the child recovers and the query's new load settles` as const
+const lazyEffectFirstState =
+  `the Effect reads before the query's synchronous child insert` as const
 // A child-filtered request that narrows to a subset of the previous request's keys.
 const childFilterNarrowState =
   `child-filtered request narrows to current keys` as const
+const lazyConstructedStates = [
+  unparentInErrorState,
+  childFilterNarrowState,
+  lazySourceRecoveryState,
+  lazyEffectFirstState,
+] as const
+type LazyConstructedState = (typeof lazyConstructedStates)[number]
 type LazyReachState =
   | (typeof lazyReachStates)[number]
   | LazyRetryReachState
   | LazyCoveredReachState
   | LazyRecoveryReachState
-  | typeof unparentInErrorState
-  | typeof childFilterNarrowState
+  | LazyConstructedState
 type LazyReach = { reach: (state: LazyReachState) => void }
 const isLazyAdditionalReach = (
   state: LazyReachState,
@@ -7842,13 +8122,11 @@ const isLazyAdditionalReach = (
   | LazyRetryReachState
   | LazyCoveredReachState
   | LazyRecoveryReachState
-  | typeof unparentInErrorState
-  | typeof childFilterNarrowState =>
+  | LazyConstructedState =>
   lazyRetryReachStates.includes(state as LazyRetryReachState) ||
   lazyCoveredReachStates.includes(state as LazyCoveredReachState) ||
   lazyRecoveryReachStates.includes(state as LazyRecoveryReachState) ||
-  state === unparentInErrorState ||
-  state === childFilterNarrowState
+  lazyConstructedStates.includes(state as LazyConstructedState)
 
 // `asyncChildReady`: the child Collection's reload calls markReady() after
 // sync() returns, so its loads in flight settle before the replay exists.
@@ -7913,7 +8191,7 @@ async function runLazyHistory(
     reach?: LazyReach
   } = {},
 ) {
-  const model = freshOnDemandModel([1])
+  const model: LazyModel = { ...freshOnDemandModel([1]), reloading: false }
   // Without a held markReady(), the child marks ready inside sync().
   if (!holdChildReady)
     applySourceStep(model, model.source, `source`, { kind: `mark-ready` })
@@ -7968,7 +8246,16 @@ async function runLazyHistory(
   let forgetServed = () => {}
   let heldReady: (() => void) | undefined
   const boundary = { claims: (_options: LoadSubsetOptions) => false }
-  let querySubscription: unknown
+  // The query gets a new subscription each time it reloads. Identify the
+  // two other readers by their own subscriptions so the replacement query's
+  // loads still wait for the history to settle them.
+  let startingEffect = false
+  let effectSubscription: LoadSubsetOptions[`subscription`]
+  const effectReads = new Set<number>()
+  const isPeer = (options: LoadSubsetOptions) =>
+    boundary.claims(options) ||
+    (effectSubscription !== undefined &&
+      options.subscription === effectSubscription)
   // Each failed or thrown load's cause, by serial: every failure has its
   // own message, so the node's message names the failure it shows.
   const causes = new Map<number, Error>()
@@ -8013,15 +8300,13 @@ async function runLazyHistory(
           loadSubset: (options: LoadSubsetOptions) => {
             if (options.subscription)
               seenSubscriptions.add(options.subscription)
-            // The query starts first, so its subscription makes the first
-            // request. The direct subscriber's and the Effect's requests are
-            // answered at once and stay out of the model.
-            querySubscription ??= options.subscription
-            if (
-              options.subscription !== querySubscription ||
-              boundary.claims(options)
-            )
+            if (startingEffect) effectSubscription = options.subscription
+            if (isPeer(options)) {
+              if (options.subscription === effectSubscription)
+                for (const key of requestedKeys(options))
+                  if (!children.has(key * 10)) effectReads.add(key)
               return true
+            }
             const keys = requestedKeys(options)
             if (options.where)
               whereChecks.push(childSelection(options.where, keys, childFilter))
@@ -8098,7 +8383,9 @@ async function runLazyHistory(
             }
             if (sync) {
               syncAnswered.add(serial)
-              writeServedRows()
+              const inserted = writeServedRows()
+              if (inserted.some((id) => effectReads.has(id / 10)))
+                reach?.reach(lazyEffectFirstState)
               return true
             }
             const deferred = createDeferred<void>()
@@ -8117,11 +8404,7 @@ async function runLazyHistory(
             })
           },
           unloadSubset: (options: LoadSubsetOptions) => {
-            if (
-              options.subscription !== querySubscription ||
-              boundary.claims(options)
-            )
-              return
+            if (isPeer(options)) return
             acquisitionEvents.push({
               kind: `unload`,
               token: options.signal
@@ -8417,6 +8700,7 @@ async function runLazyHistory(
     }
     if (directSubscriber) watcher = watchDirectly(children, boundary)
     if (withEffect) {
+      startingEffect = true
       effect = createEffect({
         query: (q) => {
           const joined = childFilter
@@ -8448,6 +8732,7 @@ async function runLazyHistory(
         onSourceError: () => {},
       })
       await flushPromises()
+      startingEffect = false
       report()
     }
     let announcements = 0
@@ -8513,6 +8798,7 @@ async function runLazyHistory(
     for (const [index, step] of steps.entries()) {
       const label = `step ${index} ${JSON.stringify(step)}`
       watch.begin()
+      effectReads.clear()
       // A demand change that leaves the projected tree as it was keeps the
       // tree's identity and announces nothing.
       const treeBefore = query.health
@@ -8656,6 +8942,8 @@ async function runLazyHistory(
             [...load.keys].filter((key) => !model.demand.loaded.has(key)),
           ),
         )
+      const wasReloading = model.reloading
+      const heldRecovery = wasReloading && loads.length > 0
       applyLazyStep(model, step, holdChildReady)
       if (truncates) lastReplay = `truncate`
       else if (step.kind === `reload`) lastReplay = `reload`
@@ -8750,6 +9038,13 @@ async function runLazyHistory(
       }
       await flushPromises()
       const stepRequests = [...requests]
+      if (!wasReloading && model.reloading)
+        oracleAssertion(`the new query run loads every held key`, () =>
+          expect(
+            new Set(stepRequests.flatMap(({ keys }) => [...keys])),
+            `${label}: demand after the child's recovery`,
+          ).toEqual(model.demand.held),
+        )
       if (contractionRetryKeys.length > 0)
         oracleAssertion(`failed demand retries after contraction`, () =>
           expect(
@@ -8883,6 +9178,7 @@ async function runLazyHistory(
           ).toEqual([]),
         )
       deriveDemandGate(model)
+      if (model.gate !== `loading`) model.reloading = false
       observeStep?.(index, {
         status: query.status,
         hasError: query.health.error !== null,
@@ -8931,8 +9227,17 @@ async function runLazyHistory(
           )
 
       oracleAssertion(`runLazyHistory:6063`, () =>
-        expect(query.status, `${label}: query status`).toBe(model.gate),
+        expect(query.status, `${label}: query status`).toBe(
+          model.reloading ? `error` : model.gate,
+        ),
       )
+      oracleAssertion(`query reload after the child's recovery`, () =>
+        expect(query.health.reloading, `${label}: query reloading`).toBe(
+          model.reloading,
+        ),
+      )
+      if (heldRecovery && step.kind === `settle-ok` && query.status === `ready`)
+        reach?.reach(lazySourceRecoveryState)
       watcher?.check(label)
       const { demand } = model
       if (watcher && demand.replayActive)
@@ -9270,7 +9575,54 @@ describe(`lazy join demand grammar`, () => {
     steps: ReadonlyArray<LazyStep>
     options?: Omit<NonNullable<Parameters<typeof runLazyHistory>[1]>, `reach`>
   }
+  const sourceRecoveryPrefix = {
+    steps: [
+      { kind: `fail` },
+      { kind: `reload` },
+      { kind: `child-ready` },
+      { kind: `settle-ok` },
+    ],
+    holdChildReady: true,
+  } as const
+  const effectFirstPrefix = {
+    steps: [
+      ...sourceRecoveryPrefix.steps,
+      { kind: `sync-next` },
+      { kind: `parent`, key: 3 },
+    ],
+    holdChildReady: true,
+  } as const
   const lazyFixedHistories: Array<LazyFixedHistory> = [
+    {
+      name: `the query waits for fresh demand after the child's failed first load`,
+      steps: sourceRecoveryPrefix.steps,
+      options: { holdChildReady: true },
+    },
+    {
+      name: `the Effect sees a synchronous insert by the recovered query`,
+      steps: effectFirstPrefix.steps,
+      options: { holdChildReady: true, withEffect: true },
+    },
+    {
+      name: `a failed new load ends recovery in error`,
+      steps: [
+        { kind: `fail` },
+        { kind: `reload` },
+        { kind: `child-ready` },
+        { kind: `settle-fail` },
+      ],
+      options: { holdChildReady: true },
+    },
+    {
+      name: `the child's reload cannot retry a query's request-only failure`,
+      steps: [
+        { kind: `settle-fail` },
+        { kind: `reload` },
+        { kind: `child-ready` },
+        { kind: `settle-ok` },
+      ],
+      options: { holdChildReady: true },
+    },
     {
       name: `fresh startup after failed replay retains every supplied row`,
       steps: [
@@ -10438,6 +10790,8 @@ describe(`lazy join demand grammar`, () => {
     unparentInErrorPrefix,
     childFilterNarrowPrefix,
     childFilterReplacePrefix,
+    sourceRecoveryPrefix,
+    effectFirstPrefix,
   ]
   // The driver options a lazy history runs under, by name.
   type LazyOptions = {
@@ -10589,8 +10943,8 @@ describe(`lazy join demand grammar`, () => {
       statement: `Lazy parent demand, request failures, replay and health observations refine the shared demand and source models. A narrowed or replayed acquisition requests the subscription's own where combined with the current demand keys, and each request selects exactly the child rows its where names.`,
       // RR3-L (docs-settled, subject to review): the narrowing sentence is the
       // ARCHITECTURE request-data rule added with this law.
-      authority: `The source-health and lazy-demand laws and independent models stated above; ARCHITECTURE "Request data is immutable": the replay sentence (the same where as before the truncate) and the narrowed-acquisition sentence (docs-settled, may be vetoed in review).`,
-      limits: `The unchanged prefixes, ten-step suffix, controlled driver options and final cleanup observation cuts. A child filter is the subquery active = true over children whose provider rows include an inactive sibling per parent; the judged where is the production filter over those rows, with no provider claim.`,
+      authority: `The source-health and lazy-demand laws and independent models stated above, including ARCHITECTURE laws 9, 10 and 16 for publication, initial demand and recovery (RULES R9, I5). ARCHITECTURE "Request data is immutable" specifies replay with the same where as before the truncate and the narrowed acquisition (docs-settled, may be vetoed in review).`,
+      limits: `The prefixes include a failed first load followed by fresh demand and a synchronous child insert after an Effect read. The driver varies a suffix of up to ten steps and checks Effect rows at quiet checkpoints. A child filter is the subquery active = true over children whose provider rows include an inactive sibling per parent. The judged where is the production filter over those rows, with no provider claim. Cleanup is observed at the final notifications named above.`,
     },
     owns: [
       `src/collection/health-tree.ts`,
@@ -10603,17 +10957,33 @@ describe(`lazy join demand grammar`, () => {
       arbitrary: lazyArbitrary,
       runs: 100,
       fixedSeeds: [20261214],
-      states: [unparentInErrorState, childFilterNarrowState],
+      states: lazyConstructedStates,
       measured: [
         ...lazyReachStates,
-        unparentInErrorState,
-        childFilterNarrowState,
+        ...lazyConstructedStates,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
       ],
-      // The failed first load puts the query in error; the parent is added,
-      // then removed, while the error stands. The generated steps follow.
+      // The child's failed first load can be followed by its recovery.
+      // Vary the other readers, filter, window and generated suffix. Keep
+      // the Effect present for the sibling's synchronous insert.
       constructed: [
+        {
+          name: `the query loads again when the child recovers`,
+          enters: [lazySourceRecoveryState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: sourceRecoveryPrefix, rest: steps.rest },
+            options,
+          ],
+        },
+        {
+          name: `the recovered query writes after the Effect read`,
+          enters: [lazySourceRecoveryState, lazyEffectFirstState],
+          build: ([steps, options]: LazyHistory): LazyHistory => [
+            { prefix: effectFirstPrefix, rest: steps.rest },
+            { ...options, withEffect: true },
+          ],
+        },
         {
           name: `unparent while the query is in error`,
           enters: [unparentInErrorState],
@@ -10777,13 +11147,11 @@ describe(`lazy join demand grammar`, () => {
       states: lazyCoveredReachStates,
       measured: [
         ...lazyReachStates,
-        unparentInErrorState,
-        childFilterNarrowState,
+        ...lazyConstructedStates,
         ...lazyRetryReachStates,
         ...[
           ...lazyReachStates,
-          unparentInErrorState,
-          childFilterNarrowState,
+          ...lazyConstructedStates,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -10956,14 +11324,12 @@ describe(`lazy join demand grammar`, () => {
       states: lazyRecoveryReachStates,
       measured: [
         ...lazyReachStates,
-        unparentInErrorState,
-        childFilterNarrowState,
+        ...lazyConstructedStates,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...[
           ...lazyReachStates,
-          unparentInErrorState,
-          childFilterNarrowState,
+          ...lazyConstructedStates,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -11166,8 +11532,7 @@ describe(`lazy join demand grammar`, () => {
       ),
       measured: [
         ...lazyReachStates,
-        unparentInErrorState,
-        childFilterNarrowState,
+        ...lazyConstructedStates,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...lazyRecoveryReachStates,
@@ -11544,8 +11909,7 @@ describe(`lazy join demand grammar`, () => {
         ...lazyCoveredReachStates,
         ...[
           ...lazyReachStates,
-          unparentInErrorState,
-          childFilterNarrowState,
+          ...lazyConstructedStates,
           ...lazyRetryReachStates,
           ...lazyCoveredReachStates,
         ].map((state) => `base:${state}`),
@@ -11736,8 +12100,7 @@ describe(`lazy join demand grammar`, () => {
       ),
       measured: [
         ...lazyReachStates,
-        unparentInErrorState,
-        childFilterNarrowState,
+        ...lazyConstructedStates,
         ...lazyRetryReachStates,
         ...lazyCoveredReachStates,
         ...lazyRecoveryReachStates,

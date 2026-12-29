@@ -14,15 +14,21 @@ export function scheduleQueryGraphRun(
   jobId: unknown,
   dependencies: Iterable<GraphDependency>,
   run: () => void,
-  contextId = getActiveTransaction()?.id ?? getActivePublicationContext(),
+  dependencyContext?: SchedulerContextId,
 ): void {
+  const contextId =
+    dependencyContext ??
+    getActiveTransaction()?.id ??
+    getActivePublicationContext()
   const deps = [...dependencies]
   if (contextId !== undefined) {
     if (transactionScopedScheduler.markTraversedDeps(contextId, jobId, deps)) {
-      return
-    }
-    for (const dep of deps) {
-      dep.scheduleGraphRun({ contextId })
+      // Only a dependent pulling this graph supplies a context. Direct
+      // input may arrive after the graph ran, even in the same publication.
+      // Let the scheduler coalesce it with any still-queued turn.
+      if (dependencyContext !== undefined) return
+    } else {
+      for (const dep of deps) dep.scheduleGraphRun({ contextId })
     }
   }
   transactionScopedScheduler.schedule({

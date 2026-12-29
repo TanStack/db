@@ -2,8 +2,8 @@
  * # Live queries recover after a Query Collection's failed first load
  *
  * This oracle owns recovery after an eager Query Collection's first load
- * fails, checked on Collection status and each live query's rows and status
- * after preload and retry. It owns `src/query.ts#queryCollectionOptions`.
+ * fails. It checks promise settlement, Collection status and each live query's
+ * rows and status after preload and retry. It owns `src/query.ts#queryCollectionOptions`.
  *
  * ```ts
  * first.preload() // → every live query shows 'error' and no rows when the first fetch fails
@@ -30,8 +30,8 @@
  * item after that.
  *
  * The model: once the preloads settle, the Collection and every live query
- * show `error` with no rows, after one fetch. Once the retry settles, the
- * Collection and every live query are `ready` with item 1.
+ * show `error` with no rows, after one fetch. The successful reload must
+ * fulfill (R7) even if every reader already shows `ready` with item 1.
  *
  * Limits: the oracle does not judge the number of fetches after the retry.
  * A live query's own reload unsubscribes from the Collection before its new
@@ -60,8 +60,8 @@ type RecoveryView = {
   queries: Array<{ status: string; rows: Array<string> }>
 }
 type RecoveryExpected = {
-  failed: RecoveryView & { fetches: number }
-  recovered: RecoveryView
+  failed: RecoveryView & { fetches: number; preloadsSettled: boolean }
+  recovered: RecoveryView & { reload: `fulfilled` }
 }
 
 const histories: ReadonlyArray<RecoveryHistory> = (
@@ -89,12 +89,26 @@ function expectedRecovery(history: RecoveryHistory): RecoveryExpected {
       collection: `error`,
       queries: each({ status: `error`, rows: [] }),
       fetches: 1,
+      preloadsSettled: true,
     },
     recovered: {
       collection: `ready`,
       queries: each({ status: `ready`, rows: [`1`] }),
+      reload: `fulfilled`,
     },
   }
+}
+
+// A Collection can reach its expected status while the caller still waits.
+// Bound each wait inside the driver so even a pending step reaches cleanup.
+function settlement(step: Promise<unknown>) {
+  const outcome = step.then(
+    () => `fulfilled` as const,
+    () => `rejected` as const,
+  )
+  return vi
+    .waitFor(() => outcome, { timeout: 250 })
+    .catch(() => `pending` as const)
 }
 
 async function runRecovery(
@@ -135,7 +149,7 @@ async function runRecovery(
   })
   // A checkpoint waits until every live query shows the status the law owes
   // there, or a quarter second, and then observes whatever production shows.
-  const settle = (status: string) =>
+  const waitForStatus = (status: string) =>
     vi
       .waitFor(
         () => {
@@ -149,13 +163,22 @@ async function runRecovery(
   console.error = () => {}
   try {
     for (const query of queries) query.subscribeChanges(() => {})
-    await Promise.allSettled(queries.map((query) => query.preload()))
-    await settle(`error`)
-    observe(`failed`, { ...view(), fetches })
-    await (history.via === `collection` ? items.reload() : first.reload())
-    await settle(`ready`)
+    const preloads = await settlement(
+      Promise.allSettled(queries.map((query) => query.preload())),
+    )
+    await waitForStatus(`error`)
+    const preloadsSettled = preloads === `fulfilled`
+    observe(`failed`, { ...view(), fetches, preloadsSettled })
+    if (!preloadsSettled) return
+    const reload = await settlement(
+      history.via === `collection` ? items.reload() : first.reload(),
+    )
+    await waitForStatus(`ready`)
     const recovered = view()
-    if (recovered.queries.every(({ status }) => status === `ready`)) {
+    if (
+      reload === `fulfilled` &&
+      recovered.queries.every(({ status }) => status === `ready`)
+    ) {
       if (history.via === `collection`)
         observe(`reach`, `the Collection's reload recovers every live query`)
       else if (history.peer)
@@ -163,7 +186,7 @@ async function runRecovery(
       if (history.nested)
         observe(`reach`, `a live query over a live query recovers`)
     }
-    observe(`recovered`, recovered)
+    observe(`recovered`, { ...recovered, reload })
   } finally {
     console.error = consoleError
     for (const query of queries.reverse()) await query.cleanup()
@@ -176,7 +199,7 @@ describe(`Query Collection live query recovery oracle`, () => {
     id: `query-db.live-query-source-recovery`,
     law: {
       statement: `Every live query over a Query Collection whose first load failed recovers when the Collection's reload or one live query's reload succeeds, also through a nested live query.`,
-      authority: `RULES R9 and the TLA+ model's NewQ (decision F1 (b)), stated in packages/db/tests/source-health-oracle.test.ts and ARCHITECTURE law 16.`,
+      authority: `RULES R7, R9 and the TLA+ model's NewQ (decision F1 (b)), stated in packages/db/tests/source-health-oracle.test.ts and ARCHITECTURE law 16.`,
       limits: `An eager Query Collection with one Query and up to three live queries; the retry succeeds; fetch counts after the retry are not judged.`,
     },
     owns: [`src/query.ts#queryCollectionOptions`],
@@ -204,5 +227,24 @@ describe(`Query Collection live query recovery oracle`, () => {
         pass
       )
     },
+    calibrations: [
+      {
+        name: `ready rows cannot stand in for the caller's reload promise`,
+        history: { enumerated: 3 },
+        law: `every live query recovers with the Collection`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `recovered`
+              ? {
+                  ...entry,
+                  value: {
+                    ...(entry.value as RecoveryView),
+                    reload: `pending`,
+                  },
+                }
+              : entry,
+          ),
+      },
+    ],
   })
 })
