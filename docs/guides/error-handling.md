@@ -258,7 +258,12 @@ Two rules make `status` predictable:
   ready.
 - **A query takes the worst status of its sources until it is ready.** If any
   source fails its first load, the query's status is `error`, and `preload()`
-  rejects with the cause.
+  rejects with the cause. Once that source's `reload()` succeeds and no
+  source still shows an error (status `error`, or an `error` in its
+  `health`), the query reloads itself and becomes `ready`
+  when its data has loaded, whichever component called `reload()`. If any
+  source was cleaned up while the query was in `error`, call `reload()` on
+  the query itself to restart it.
 
 When a query reaches `error` or `crashed`, the rows it already showed stay;
 they no longer update. A binding that throws to an error boundary shows the
@@ -464,9 +469,13 @@ visible changes until the reload completes.
 On a live query, `reload()` reloads each of its sources that has an `error`,
 then the query itself if its own node has an `error`: its first load failed,
 or a request for more data failed. To reload one source instead, call
-`reload()` on that source's Collection; a query in `error` stays there until
-its own `reload()`. A source's reload also loads the query's data again, so it
-clears all of the query's failed requests when that replay succeeds.
+`reload()` on that source's Collection. If a source failed its first load,
+the affected queries reload themselves once that source recovers and no
+source still shows an error. Call `reload()` on the query itself if any
+source was cleaned up while the query was in `error`, or if only the query's
+own request for data failed during its first load. A source's reload also
+loads the query's data again, so it clears all of the query's failed
+requests when that replay succeeds.
 
 ```ts
 // Retry a failed first load every 30 seconds until the backend is back.

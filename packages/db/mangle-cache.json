@@ -59,7 +59,6 @@
   "cleaningUp": "an",
   "contextId": "ao",
   "dirtyKeys": "ap",
-  "fatalQueryError": "aq",
   "heldOptimisticRows": "ar",
   "idleCallbackId": "as",
   "initialWindow": "au",
@@ -687,8 +686,8 @@
   "endHold": "fm",
   "holdAtFailure": "hL",
   "holdRows": "j7",
-  "reloadPublicCollection": "kj",
   "nowKey": "j3",
   "syncedOrderCheck": "kk",
-  "wasKey": "kl"
+  "wasKey": "kl",
+  "failedRun": "aq"
 }

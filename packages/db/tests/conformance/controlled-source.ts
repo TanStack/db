@@ -19,14 +19,20 @@ import type {
  *   function crashes the Collection from any active status.
  * - Any later run that does not throw succeeds: a `reload()` of the source,
  *   or of a live query over it, starts a run that writes the rows the source
- *   holds as one snapshot and marks it ready.
+ *   holds as one snapshot and marks it ready. With snapshotOnReload off,
+ *   the new run just marks ready, retaining the existing rows.
  * - `settle()` resolves every pending on-demand subset request.
  * - `reportError`, `reportHealthy` are the run's reports.
  */
 export function makeControlledSource<T extends { id: string }>(
   createCollection: (options: any) => Collection<any, any, any>,
   id: string,
-  { rows, start, syncMode }: ControlledSourceOptions<T>,
+  {
+    rows,
+    start,
+    syncMode,
+    snapshotOnReload = true,
+  }: ControlledSourceOptions<T> & { snapshotOnReload?: boolean },
 ): ControlledSourceHandle<T> {
   let controls:
     | {
@@ -68,9 +74,11 @@ export function makeControlledSource<T extends { id: string }>(
               }
             : undefined
         if (runs > 1) {
-          params.begin({ snapshot: true })
-          held.forEach((value) => params.write({ type: `insert`, value }))
-          params.commit()
+          if (snapshotOnReload) {
+            params.begin({ snapshot: true })
+            held.forEach((value) => params.write({ type: `insert`, value }))
+            params.commit()
+          }
           params.markReady()
           return loader
         }

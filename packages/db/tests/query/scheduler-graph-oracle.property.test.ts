@@ -6,6 +6,7 @@
  * ```ts
  * scheduler.flush(ctx) // → every acyclic job runs once, after its queued deps, in O(V + E) work
  * scheduler.flush(cyclicCtx) // → throws unresolved-dependency error
+ * withPublicationContext(write) // → later input reaches even a graph that ran earlier in this publication
  * source.commit(update) // → stacked diamond depth L evaluates O(L) nodes, never O(2^L)
  * ```
  *
@@ -24,6 +25,9 @@
  * a single source update publishes the exact independently modeled output row
  * while keeping total `Map`/`Set` scheduling work O(L) / O(J).
  *
+ * Fresh graph input joins a queued turn. Once that turn takes its input,
+ * later input requires another turn before publication finishes (law 9).
+ *
  * Limits: tests synchronous in-memory jobs and eager single-row live-query
  * chains (J=12..40) and stacked diamonds (L=3..8).
  */
@@ -33,10 +37,16 @@ import { createCollection } from '../../src/collection/index.js'
 import { BTreeIndex } from '../../src/indexes/btree-index.js'
 import { createLiveQueryCollection, eq } from '../../src/query/index.js'
 import { scheduleQueryGraphRun } from '../../src/query/live/graph-scheduler.js'
-import { Scheduler, transactionScopedScheduler } from '../../src/scheduler.js'
+import {
+  Scheduler,
+  getActivePublicationContext,
+  transactionScopedScheduler,
+  withPublicationContext,
+} from '../../src/scheduler.js'
 import { createTransaction } from '../../src/transactions.js'
 import { differs, oracleProperty, pass, violation } from '../oracle-config.js'
 import type { Collection } from '../../src/collection/index.js'
+import type { GraphDependency } from '../../src/query/live/graph-scheduler.js'
 import type { ChangeMessage } from '../../src/types.js'
 
 type SchedulerDagHistory = {
@@ -796,6 +806,113 @@ describe(`scheduler topological and live-query DAG work`, () => {
                   },
                 }
               : entry,
+          ),
+      },
+    ],
+  })
+
+  // Dependency traversal can be reused throughout a publication. An input
+  // can only join work still queued. For example, a sibling's synchronous
+  // load may change an Effect's input after its graph already ran.
+  const timings = [`queued`, `running`, `completed`, `unscoped`] as const
+  const notifications = timings.flatMap((timing) =>
+    [false, true].flatMap((shared) =>
+      [1, 2].map((writes) => ({ timing, shared, writes })),
+    ),
+  )
+  type GraphRead = number | `ancestor`
+  oracleProperty<(typeof notifications)[number], Array<GraphRead>>({
+    id: `scheduler-graph.input-during-publication`,
+    law: {
+      statement: `A graph consumes fresh input in the same publication, coalescing only queued work and reusing unchanged prerequisites. Outside a context each job runs immediately on its own.`,
+      authority: `ARCHITECTURE law 9, Coherent publication, and Scheduler's queued job contract.`,
+      limits: `One reader, one burst of one or two inputs, optionally a shared ancestor. The inputs come before, during or after the first callback in a publication, or outside any context.`,
+    },
+    owns: [`src/scheduler.ts`, `src/query/live/graph-scheduler.ts`],
+    histories: { enumerated: notifications, states: timings },
+    label: ({ timing, shared, writes }) =>
+      `${timing}, inputs ${writes}, shared ancestor ${shared}`,
+    // The callback reads once, at entry. In a publication the whole
+    // burst precedes the next read, and a shared ancestor runs once.
+    // Outside a context each job runs immediately on its own.
+    model: ({ timing, shared, writes }) => {
+      if (timing === `unscoped`)
+        return Array.from({ length: writes + 1 }, (_, i) => i)
+      const reads: Array<GraphRead> =
+        timing === `queued` ? [writes] : [0, writes]
+      if (shared) reads.unshift(`ancestor`)
+      return reads
+    },
+    driver: ({ timing, shared, writes }, observe) => {
+      const reads: Array<GraphRead> = []
+      let value = 0
+      let phase: (typeof timings)[number] = `queued`
+      const ancestor: GraphDependency = {
+        scheduleGraphRun: (options) =>
+          scheduleQueryGraphRun(
+            ancestor,
+            [],
+            () => reads.push(`ancestor`),
+            options?.contextId,
+          ),
+      }
+      const deps = shared ? [ancestor] : []
+      const read = () => {
+        phase = `running`
+        reads.push(value)
+        if (timing === `running` && value === 0) write()
+        phase = `completed`
+      }
+      const reader: GraphDependency = {
+        scheduleGraphRun: (options) =>
+          scheduleQueryGraphRun(reader, deps, read, options?.contextId),
+      }
+      const write = () => {
+        observe(
+          `reach`,
+          getActivePublicationContext() === undefined ? `unscoped` : phase,
+        )
+        for (let i = 0; i < writes; i++) {
+          value++
+          reader.scheduleGraphRun()
+        }
+        // A new consumer pulls the same ancestor without any new input to it.
+        if (shared) scheduleQueryGraphRun(`peer`, deps, () => {})
+      }
+      if (timing === `unscoped`) {
+        reader.scheduleGraphRun()
+        write()
+      } else {
+        withPublicationContext(() => {
+          reader.scheduleGraphRun()
+          if (timing === `queued`) write()
+          // The extra edge orders the peer after the read without depending
+          // on which of two independent jobs the scheduler chooses first.
+          if (timing === `completed`)
+            scheduleQueryGraphRun(write, [reader, ...deps], write)
+        })
+      }
+      observe(`reads`, reads)
+    },
+    check: (_history, trace, expected) =>
+      differs(
+        `reads`,
+        `the graph consumes the last input`,
+        trace.find((entry) => entry.checkpoint === `reads`)?.value,
+        expected,
+      ) ?? pass,
+    calibrations: [
+      {
+        name: `a completed job misses a later input`,
+        history: {
+          enumerated: notifications.findIndex(
+            ({ timing }) => timing === `completed`,
+          ),
+        },
+        law: `the graph consumes the last input`,
+        corrupt: (trace) =>
+          trace.map((entry) =>
+            entry.checkpoint === `reads` ? { ...entry, value: [0] } : entry,
           ),
       },
     ],

@@ -60,8 +60,14 @@ R7 Reload. reload() starts a new sync run like a sync-side truncate. Nothing vis
 R9 Live-query reload. reload() on a live query in 'error' reloads each of its sources in
    'error' or with a node `error`. Its status stays 'error' while any source still has a
    failure, including a source whose reload is in flight (it keeps its 'error' gate). Once no
-   source has a failure, the query moves to 'loading', or straight to 'ready'. Adapters retry inside their
-   first load (for example query-db's retry or the queryFn) before calling fail().
+   source has a failure, the query reloads itself: it keeps 'error' with `reloading`, also
+   while a source still loads its first ready, until its new run is 'ready' (I5; NewQ shows
+   'loading' there). Adapters retry inside their first load (for example query-db's retry or
+   the queryFn) before calling fail().
+   This holds whatever reloaded the sources (NewQ applies at every step), so a reload of a
+   source, or of any one query over it, recovers every query over it (#2482). A query whose
+   first load failed only through its own request waits for its own reload (not in the TLA+
+   model, which has no request before a query's first ready).
 R8 Persisted Collections. A completed local restore of previously synced rows opens the gate
    (status 'ready') even if the remote has not connected; remote problems after that are
    reported (R4/R5), including before the remote's first sync. A remote that fails before the
