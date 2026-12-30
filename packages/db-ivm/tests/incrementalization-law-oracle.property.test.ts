@@ -22,9 +22,10 @@
  * client publication, or readiness.
  *
  * The plain evaluators below define the expected relations for reductions,
- * joins, groups, and ordered windows. They use arrays and Maps, not D2
- * operators. The shared checker then delivers each generated logical change as
- * one atomic batch and as legal one-row steps.
+ * joins, groups, and ordered windows. An anti join keeps only the unmatched
+ * left rows. These evaluators use arrays and Maps. The shared checker then
+ * delivers each generated logical change as one atomic batch and as legal
+ * one-row steps.
  *
  * The generated domain uses small JSON tuples with integer weights. Named
  * cases force empty batches, duplicate weights, replacements, cancellation,
@@ -271,6 +272,8 @@ function registerIncrementalization<T>(
         `src/operators/reduce.ts#reduce`,
         `src/operators/groupBy.ts#groupBy`,
         `src/operators/join.ts#join`,
+        `src/operators/join.ts#JoinOperator.run`,
+        `src/operators/join.ts#emitOuterResults`,
         `src/operators/orderBy.ts#orderByWithFractionalIndex`,
         `src/operators/groupedOrderBy.ts#groupedOrderByWithFractionalIndex`,
       ],
@@ -653,6 +656,18 @@ describe(`DBSP incrementalization laws`, () => {
         outputPolicy: outerJoinPolicy,
         build: (left, right) => left.pipe(join(right, `right`)),
         evaluate: rightJoined,
+      })
+      reach.binary({
+        name: `left anti join`,
+        initialLeft: worlds[0]!.left,
+        initialRight: worlds[0]!.right,
+        batches,
+        leftPolicy: keyedPolicy,
+        rightPolicy: keyedPolicy,
+        outputPolicy: outerJoinPolicy,
+        build: (left, right) => left.pipe(join(right, `anti`)),
+        evaluate: (left, right) =>
+          leftJoined(left, right).filter(([[, [, match]]]) => match === null),
       })
       reach.binary({
         name: `join then grouped reduction`,

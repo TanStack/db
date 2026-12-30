@@ -89,7 +89,9 @@
  * diamond. A diamond does not separate a reader that ignores its
  * dependencies, which publishes once there because it runs after both inner
  * queries publish; it checks that both dependencies changing in one
- * transaction still give one batch. Another set starts the joined reader on
+ * transaction still give one batch. Each side also changes value while its
+ * match disappears in the same transaction. The unmatched row must carry
+ * the new value (#2530). Another set starts the joined reader on
  * each deferred path over a `DbClient`-built `inner`, the only path whose sync
  * start the client defers, with a source row before the transactions. The
  * driver measures that state: the client's binding deferred the sync start of
@@ -106,14 +108,8 @@
  * `DbClient.preloadLiveQuery()` through the public adapter API; they do not
  * call `preloadLiveQuery()`, whose Collection is not public. A dependency read inside an include, a
  * pooled live query, and a sync transaction outside an optimistic transaction
- * are outside this oracle. A transaction never deletes one source's key beside a
- * write that sets the same key on the other source. Decision by Kyle Mathews
- * (GitHub KyleAMathews), 2026-12-08: that pair hits a separate left and full
- * join defect, in which the joined row keeps the value from before the
- * transaction (#2530); it is fixed apart from this oracle, and
- * `live-query-dependency-publication-known-defects.test.ts` keeps it open until
- * then. No law here judges scheduling work: a shared ancestor is scheduled once
- * per path that reaches it, which #2534 tracks by the same decision.
+ * are outside this oracle. No law here judges scheduling work. A shared
+ * ancestor is scheduled once per path that reaches it (#2534).
  */
 import { describe } from 'vitest'
 import { oracleProperty } from '../oracle-property.js'
@@ -126,8 +122,10 @@ import {
   diamondReaderFirstState,
   driver,
   historyArb,
+  lostMatchStates,
   model,
   readerFirstStates,
+  withLostMatch,
   withReaderFirstOpening,
 } from './live-query-dependency-publication-oracle.js'
 import type {
@@ -136,12 +134,13 @@ import type {
 } from './live-query-dependency-publication-oracle.js'
 
 describe(`live-query dependency publication`, () => {
+  const sides = [`A`, `B`] as const
   oracleProperty<History, Expected>({
     id: `live-query-dependency.atomic-publication`,
     law: {
       statement: `After each optimistic transaction, a live-query Collection or Effect that reads another live-query Collection has published at most one change batch, exactly one when its rows changed, and its rows equal the full join of its source Collections' rows, however each live-query Collection was built.`,
       authority: `The scheduler's single-batch promise (#628), graph turn step 7 of src/query/live/ARCHITECTURE.md, the glossary's atomic publication, and the source-health law that a live-query Collection's behavior does not depend on how it was built.`,
-      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it. Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: no transaction deletes one source's key beside a write that sets it on the other source, a separate join defect that the known-defects witness keeps open.`,
+      limits: `One optimistic transaction that never commits, checked after each transaction's mutate() call, over two ready local source Collections that may hold rows when readers start before the transactions, two keys, a full join through one level of live-query nesting (chain or diamond), the four public construction paths (a wrapper that builds a new sync object without the options' symbol keys is outside them, decision by Kyle Mathews, GitHub KyleAMathews, 2026-12-10), and a reader started before the transactions or by the client's deferred start inside a transaction or a change publication; includes, pooled live queries, and sync transactions are outside it.`,
     },
     owns: [
       `src/query/live/collection-registry.ts`,
@@ -157,8 +156,28 @@ describe(`live-query dependency publication`, () => {
         ...Object.values(readerFirstStates),
         diamondReaderFirstState,
         ...Object.values(deferredStartStates),
+        ...Object.values(lostMatchStates),
       ],
+      // Both former known-defect histories now use the ordinary comparison.
+      fixed: sides.map((side) => ({
+        name: `update ${side} after deleting its match`,
+        history: withLostMatch(
+          {
+            shape: `chain`,
+            inner: `standalone`,
+            joined: `standalone`,
+            seed: [],
+            transactions: [],
+          },
+          side,
+        ),
+      })),
       constructed: [
+        ...sides.map((side) => ({
+          name: lostMatchStates[side],
+          enters: [lostMatchStates[side]],
+          build: (generated: History) => withLostMatch(generated, side),
+        })),
         ...constructions.map((inner) => ({
           name: `B before A in a chain, inner ${inner}`,
           enters: [readerFirstStates[inner]],

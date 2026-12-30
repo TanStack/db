@@ -19,8 +19,6 @@ import type { Observation, Verdict } from '../oracle-property.js'
 
 // The model, history grammar, production driver and check of
 // live-query-dependency-publication-oracle.test.ts, which states the law.
-// They live here, apart from the registration, so that the known-defects
-// witness can run them without registering the oracle's tests.
 
 export type Construction = (typeof constructions)[number]
 export type DeferredStart = (typeof deferredStarts)[number]
@@ -64,34 +62,7 @@ const seedWriteArb = fc.record({
   value: fc.constantFrom(0 as const, 1 as const),
 })
 export const maxTransactions = 6
-// The grammar leaves out a known defect of left and full joins: when one
-// transaction deletes one source's row and sets the other source's row with
-// the same key, the joined row keeps the old value (see the coverage map). A
-// transaction drops a write that sets a key that the other source deletes in
-// it. A delete beside an insert of the same key, which publishes correctly,
-// goes too, because the grammar does not know which writes find their key.
-function withoutStaleJoinPair(writes: Array<Write>): Array<Write> {
-  return writes.filter(
-    (write) =>
-      write.value === null ||
-      writes.every(
-        (other) =>
-          other.value !== null ||
-          other.key !== write.key ||
-          other.source === write.source,
-      ),
-  )
-}
-const transactionArb = fc
-  .array(writeArb, { minLength: 1, maxLength: 4 })
-  .map(withoutStaleJoinPair, (value) => {
-    const writes = value as Array<Write>
-    if (withoutStaleJoinPair(writes).length !== writes.length)
-      throw new Error(
-        `a transaction outside the grammar: ${JSON.stringify(value)}`,
-      )
-    return writes
-  })
+const transactionArb = fc.array(writeArb, { minLength: 1, maxLength: 4 })
 function historyRecord(
   joined: fc.Arbitrary<History[`joined`]>,
   seedLength: number,
@@ -211,20 +182,38 @@ export function model(history: History): Expected {
   return { start, transactions }
 }
 
-// Reach is a predicate over the history: some transaction holds a write that
-// changes B before a write that changes A.
-function readerFirst(history: History): boolean {
+export const lostMatchStates = {
+  A: `A changes value and loses its match in B`,
+  B: `B changes value and loses its match in A`,
+} as const
+
+// Compare the two sources at transaction boundaries. An insert beside a
+// delete, or a write that restores the old value, does not enter this state.
+function transactionStates(history: History) {
   const rows = seededRows(history)
-  return history.transactions.some((writes) => {
+  const states = new Set<string>()
+  for (const writes of history.transactions) {
+    const before = fullJoin(rows.A, rows.B)
     let changedB = false
-    let entered = false
     for (const write of writes) {
       const changed = applyWrite(rows[write.source], write)
       if (changed && write.source === `B`) changedB = true
-      if (changed && write.source === `A` && changedB) entered = true
+      if (changed && write.source === `A` && changedB)
+        states.add(
+          history.shape === `chain`
+            ? readerFirstStates[history.inner]
+            : diamondReaderFirstState,
+        )
     }
-    return entered
-  })
+    for (const { aId, aValue, bId, bValue } of before) {
+      if (aId === null || bId === null) continue
+      if (!rows.B.has(bId) && rows.A.has(aId) && rows.A.get(aId) !== aValue)
+        states.add(lostMatchStates.A)
+      if (!rows.A.has(aId) && rows.B.has(bId) && rows.B.get(bId) !== bValue)
+        states.add(lostMatchStates.B)
+    }
+  }
+  return states
 }
 
 type Row = { id: number; value: number }
@@ -364,13 +353,7 @@ export async function driver(
   observe: (checkpoint: string, value: unknown) => void,
   splitOpening = false,
 ): Promise<void> {
-  if (readerFirst(history))
-    observe(
-      `reach`,
-      history.shape === `chain`
-        ? readerFirstStates[history.inner]
-        : diamondReaderFirstState,
-    )
+  for (const state of transactionStates(history)) observe(`reach`, state)
   const deferredStart = deferredStarts.find((path) => path === history.joined)
   const seeded = seededRows(history)
   const client = new DbClient()
@@ -685,6 +668,37 @@ export function withReaderFirstOpening(generated: History): History {
     ...generated,
     seed: generated.seed.filter((write) => write.key !== 1),
     transactions: [readerFirstOpening, ...generated.transactions].slice(
+      0,
+      maxTransactions,
+    ),
+  }
+}
+
+// Start with a matched pair. On the next turn the surviving row changes
+// while the other disappears. Keep the generated reader and later writes.
+export function withLostMatch(
+  generated: History,
+  updated: Write[`source`],
+): History {
+  const key = 2
+  const pair: Array<Write> = [
+    { source: `A`, key, value: 0 },
+    { source: `B`, key, value: 0 },
+  ]
+  const update: Write = { source: updated, key, value: 1 }
+  const remove: Write = {
+    source: updated === `A` ? `B` : `A`,
+    key,
+    value: null,
+  }
+  const change =
+    generated.transactions[0]?.[0]?.source === updated
+      ? [update, remove]
+      : [remove, update]
+  return {
+    ...generated,
+    seed: generated.seed.filter((write) => write.key !== key),
+    transactions: [pair, change, ...generated.transactions].slice(
       0,
       maxTransactions,
     ),
