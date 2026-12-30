@@ -28,7 +28,7 @@ Have you created a collection adapter or integration? We'd love to feature it he
 *Share your starter templates and boilerplates here*
 
 ### Example Applications
-*Community-built example apps showcasing TanStack DB features*
+- **[Reylo task list](https://github.com/reylosql/reylo/tree/main/examples/trpc)** - Filter and sort a Query Collection locally with `useLiveQuery`
 
 ## Learning Resources
 
