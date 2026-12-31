@@ -519,19 +519,21 @@ export class OrderedSourceLoader {
       { kind: `repair`, epoch: this.orderingInvalidationGeneration },
       [`idle`],
     )
-    this.ownPrefixCount = this.info.offset + this.info.limit
+    const count = this.info.offset + this.info.limit
+    this.lastPage = { count, boundary: undefined }
+    this.ownPrefixCount = count
     this.requestAndObserve(
       (tracking) =>
         this.subscription.requestSnapshot({
           ...tracking,
           orderBy: normalizeOrderByPaths(this.info.orderBy, this.alias),
-          limit: this.info.offset + this.info.limit,
+          limit: count,
           boundedPrefix: this.readsBoundedPrefix,
         }),
       `ordered-repair`,
       windowOperationGeneration,
       true,
-      this.info.offset + this.info.limit,
+      count,
     )
   }
 
@@ -640,20 +642,24 @@ export class OrderedSourceLoader {
     },
     // Keep this chain's acquisitions unless its applied prefix covers them.
     keptChain?: number,
-  ): void {
-    if (
-      (!this.coversSource() && !prefix && keptChain === undefined) ||
-      this.subscription.hasPendingTruncateReplacement
-    )
-      return
-    this.releaseOwned(
-      this.settledFiniteAcquisitions,
-      (release, { count, chain }) =>
-        (keptChain !== undefined ? chain !== keptChain : this.coversSource()) ||
-        (prefix !== undefined &&
-          release !== prefix.release &&
-          count !== undefined &&
-          count <= prefix.count),
+  ): boolean {
+    const selected = (
+      release: ReleaseLoadSubset,
+      {
+        count,
+        chain,
+      }: { count: number | undefined; chain: number | undefined },
+    ) =>
+      (keptChain !== undefined ? chain !== keptChain : this.coversSource()) ||
+      (prefix !== undefined &&
+        release !== prefix.release &&
+        count !== undefined &&
+        count <= prefix.count)
+    if (!this.subscription.hasPendingTruncateReplacement) {
+      this.releaseOwned(this.settledFiniteAcquisitions, selected)
+    }
+    return [...this.settledFiniteAcquisitions].some(([release, entry]) =>
+      selected(release, entry),
     )
   }
 
@@ -843,26 +849,27 @@ export class OrderedSourceLoader {
       return
     }
     this.retiringSupersededAcquisitions = true
+    let hasSupersededAcquisition: boolean
     try {
-      this.retireSettledFiniteAcquisitions(this.work.prefix, epoch)
+      hasSupersededAcquisition = this.retireSettledFiniteAcquisitions(
+        this.work.prefix,
+        epoch,
+      )
     } finally {
       this.retiringSupersededAcquisitions = false
-      const hasSupersededAcquisition = [
-        ...this.settledFiniteAcquisitions.values(),
-      ].some(({ chain }) => chain !== epoch)
-      if (!this.active || (!verifyJoinedWindow && !hasSupersededAcquisition)) {
-        // A release can start a replay. Leave enough authority for that
-        // replay to finish retiring older leases without releasing its own.
-        this.repairRetries = 0
-        // Retirement can deliver a newer invalidation or raise the debt to a
-        // full-source read. Keep that debt for the next pass; otherwise this
-        // chain has paid its own epoch.
-        this.moveWork(
-          { kind: `idle` },
-          [`repair`],
-          this.repairNeedsReplacement() ? this.debt : `none`,
-        )
-      }
+    }
+    if (!this.active || (!verifyJoinedWindow && !hasSupersededAcquisition)) {
+      // A release can start a replay. Leave enough authority for that
+      // replay to finish retiring older leases without releasing its own.
+      this.repairRetries = 0
+      // Retirement can deliver a newer invalidation or raise the debt to a
+      // full-source read. Keep that debt for the next pass; otherwise this
+      // chain has paid its own epoch.
+      this.moveWork(
+        { kind: `idle` },
+        [`repair`],
+        this.repairNeedsReplacement() ? this.debt : `none`,
+      )
     }
   }
 
@@ -906,7 +913,8 @@ export class OrderedSourceLoader {
         : [this.info.valueExtractorForRawRow(biggest)]
     const boundary = minValues?.[0]
     if (
-      this.lastPage?.count === count &&
+      this.lastPage !== undefined &&
+      this.lastPage.count >= count &&
       sameBoundaryValue(this.lastPage.boundary, boundary)
     ) {
       // A non-repair page runs only with idle work, where finishing is a no-op.
@@ -1265,7 +1273,7 @@ export class OrderedSourceLoader {
               })
               // Full-source coverage also retires a repair request that
               // settles after it.
-              this.retireSettledFiniteAcquisitions()
+              if (this.coversSource()) this.retireSettledFiniteAcquisitions()
               // A prefix issued before an ordering invalidation proves no
               // current coverage. A repair defers pruning to chain completion:
               // an unload can evict rows and reenter replay or publication.
