@@ -11778,4 +11778,116 @@ describe(`failureReason follows the still-failing Queries`, () => {
       client.clear()
     }
   })
+
+  it(`reconciles prior unowned direct writes when an unrelated key is written during refetch`, async () => {
+    type Row = { id: string; v: number }
+    const settle = async () => {
+      for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0))
+    }
+
+    const cases = [
+      {
+        writeDuring: null as `A` | `B` | null,
+        via: `invalidate` as const,
+        subscribe: true,
+        batch: true,
+        expected: { A: 2, B: undefined, C: 1 },
+      },
+      {
+        writeDuring: `A` as const,
+        via: `invalidate` as const,
+        subscribe: true,
+        batch: true,
+        expected: { A: 3, B: undefined, C: 1 },
+      },
+      {
+        writeDuring: `B` as const,
+        via: `invalidate` as const,
+        subscribe: true,
+        batch: true,
+        expected: { A: 2, B: 1, C: 1 },
+      },
+      {
+        writeDuring: `B` as const,
+        via: `refetch` as const,
+        subscribe: true,
+        batch: true,
+        expected: { A: 2, B: 1, C: 1 },
+      },
+      {
+        writeDuring: `B` as const,
+        via: `invalidate` as const,
+        subscribe: false,
+        batch: true,
+        expected: { A: 2, B: 1, C: 1 },
+      },
+      {
+        writeDuring: `B` as const,
+        via: `invalidate` as const,
+        subscribe: true,
+        batch: false,
+        expected: { A: 2, B: 1, C: 1 },
+      },
+    ]
+
+    let idx = 0
+    for (const c of cases) {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      let server: Array<Row> = []
+      let release!: () => void
+      let hold = false
+      const key = [`prior-direct-write-refetch`, idx++]
+      const collection = createCollection(
+        queryCollectionOptions({
+          queryKey: key,
+          queryFn: async () => {
+            const snapshot = server.map((r) => ({ ...r }))
+            if (hold) await new Promise<void>((r) => (release = r))
+            return snapshot
+          },
+          queryClient: qc,
+          getKey: (r: Row) => r.id,
+        }),
+      )
+      const sub = c.subscribe ? collection.subscribeChanges(() => {}) : null
+      await collection.preload()
+      const write = async (row: Row) => {
+        if (c.batch) {
+          await collection.utils.writeBatch(() => {
+            collection.utils.writeUpsert(row)
+          })
+        } else {
+          await collection.utils.writeUpsert(row)
+        }
+      }
+
+      await write({ id: `A`, v: 1 })
+      server = [
+        { id: `A`, v: 2 },
+        { id: `C`, v: 1 },
+      ]
+      hold = true
+      const done =
+        c.via === `invalidate`
+          ? qc.invalidateQueries({ queryKey: key })
+          : collection.utils.refetch()
+      await settle()
+      if (c.writeDuring === `B`) await write({ id: `B`, v: 1 })
+      if (c.writeDuring === `A`) await write({ id: `A`, v: 3 })
+      hold = false
+      release()
+      await done
+      await settle()
+      expect({
+        A: collection.get(`A`)?.v,
+        B: collection.get(`B`)?.v,
+        C: collection.get(`C`)?.v,
+      }).toEqual(c.expected)
+      sub?.unsubscribe()
+      await collection.cleanup()
+      qc.clear()
+    }
+  })
 })
