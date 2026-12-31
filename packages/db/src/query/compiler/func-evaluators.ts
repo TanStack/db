@@ -16,11 +16,18 @@ function unary(evaluate: (value: unknown) => unknown) {
       evaluate(argument!(data))
 }
 
-// Numeric functions share left-to-right argument evaluation and nullish zeros.
+// Numeric functions share left-to-right argument evaluation. Like SQL
+// arithmetic, a null or undefined operand makes the result null instead of
+// reading the missing value as 0.
 function binary(evaluate: (left: number, right: number) => unknown) {
   return ([left, right]: Array<FuncArgEvaluator>): FuncArgEvaluator =>
-    (data) =>
-      evaluate(left!(data) ?? 0, right!(data) ?? 0)
+    (data) => {
+      const leftValue = left!(data)
+      const rightValue = right!(data)
+      return isUnknown(leftValue) || isUnknown(rightValue)
+        ? null
+        : evaluate(leftValue, rightValue)
+    }
 }
 
 /**
@@ -254,11 +261,16 @@ export function compileConcat(
   compiledArgs: Array<FuncArgEvaluator>,
 ): FuncArgEvaluator {
   return (data) => {
-    return compiledArgs
-      .map((evaluator) => {
-        const arg = evaluator(data)
+    const args = compiledArgs.map((evaluator) => evaluator(data))
+    // Like SQL `||`, a null or undefined part makes the result null
+    // instead of reading the missing value as an empty string.
+    if (args.some(isUnknown)) {
+      return null
+    }
+    return args
+      .map((arg) => {
         try {
-          return String(arg ?? ``)
+          return String(arg)
         } catch {
           try {
             return JSON.stringify(arg) || ``
@@ -375,7 +387,13 @@ const builtInFuncCompilers = {
     typeof value === `string` ? value.toLowerCase() : value,
   ),
   length: unary((value) =>
-    typeof value === `string` || Array.isArray(value) ? value.length : 0,
+    // SQL length(NULL) is NULL; undefined stays undefined, matching the
+    // declared return type. Other non-string, non-array values keep 0.
+    isUnknown(value)
+      ? value
+      : typeof value === `string` || Array.isArray(value)
+        ? value.length
+        : 0,
   ),
   concat: compileConcat,
   coalesce: compileCoalesce,

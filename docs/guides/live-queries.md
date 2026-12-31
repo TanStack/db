@@ -881,7 +881,7 @@ For a complete reference of all available functions, see the [Expression Functio
 
 Comparisons follow SQL/PostgreSQL conventions rather than raw JavaScript:
 
-- **`null` / `undefined` use three-valued logic.** Any comparison involving `null` or `undefined` evaluates to `UNKNOWN`, so the row is not matched. For example `eq(user.score, null)` matches nothing — use a dedicated null check (e.g. `isUndefined`) to match missing values.
+- **`null` / `undefined` use three-valued logic.** Any comparison involving `null` or `undefined` evaluates to `UNKNOWN`, so the row is not matched. For example `eq(user.score, null)` matches nothing — use a dedicated null check (e.g. `isUndefined`) to match missing values. Scalar functions propagate missing values the same way SQL does: `add(user.priority, 1)`, `concat(user.due, '!')`, and `length(user.due)` are `null` when the field is `null` or `undefined`, rather than reading it as `0` or `''`. Use `coalesce` when a missing value should count as `0` or `''`.
 - **`NaN` follows PostgreSQL float semantics.** `eq(row.value, NaN)` matches `NaN` rows. In ascending numeric order, `NaN` follows even `Infinity`. An invalid Date behaves like `NaN`. See [comparing values](./sorting.md#comparing-values) for direction and null placement.
 
 ## Select

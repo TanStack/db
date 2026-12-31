@@ -193,10 +193,21 @@ type MapToNumber<T> = T extends string | Array<any>
       ? null
       : T
 
+// Scalar functions follow SQL null propagation: a null or undefined
+// argument makes the result null, so the result type admits null exactly
+// when an argument's type admits null or undefined. An untyped argument
+// keeps the value type.
+type NullPropagatingResult<TArguments, TResult> =
+  IsAny<TArguments> extends true
+    ? TResult
+    : [Extract<ExtractType<TArguments>, null | undefined>] extends [never]
+      ? TResult
+      : TResult | null
+
 // Helper type for binary numeric operations.
-// Runtime coalesces nullish operands to 0 for these operations, so nullable
-// operands don't make the result nullable.
-type BinaryNumericReturnType = BasicExpression<number>
+type BinaryNumericReturnType<T1, T2> = BasicExpression<
+  NullPropagatingResult<T1 | T2, number>
+>
 
 type DivideReturnType = BasicExpression<number | null>
 
@@ -409,7 +420,7 @@ export function concat<T extends StringifiableScalar>(
 ): ConcatToArrayWrapper<T>
 export function concat<T extends Array<ExpressionLike>>(
   ...args: T
-): WithAggregate<BasicExpression<string>, T>
+): WithAggregate<BasicExpression<NullPropagatingResult<T[number], string>>, T>
 export function concat(
   ...args: Array<ExpressionLike | ToArrayWrapper<any>>
 ): BasicExpression<string> | ConcatToArrayWrapper<any> {
@@ -547,31 +558,31 @@ export function caseWhen(...args: Array<CaseWhenValue>): any {
 export function add<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
-): WithAggregate<BinaryNumericReturnType, [T1, T2]> {
+): WithAggregate<BinaryNumericReturnType<T1, T2>, [T1, T2]> {
   return new Func(`add`, [
     toExpression(left),
     toExpression(right),
-  ]) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
+  ]) as WithAggregate<BinaryNumericReturnType<T1, T2>, [T1, T2]>
 }
 
 export function subtract<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
-): WithAggregate<BinaryNumericReturnType, [T1, T2]> {
+): WithAggregate<BinaryNumericReturnType<T1, T2>, [T1, T2]> {
   return new Func(`subtract`, [
     toExpression(left),
     toExpression(right),
-  ]) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
+  ]) as WithAggregate<BinaryNumericReturnType<T1, T2>, [T1, T2]>
 }
 
 export function multiply<T1 extends ExpressionLike, T2 extends ExpressionLike>(
   left: T1,
   right: T2,
-): WithAggregate<BinaryNumericReturnType, [T1, T2]> {
+): WithAggregate<BinaryNumericReturnType<T1, T2>, [T1, T2]> {
   return new Func(`multiply`, [
     toExpression(left),
     toExpression(right),
-  ]) as WithAggregate<BinaryNumericReturnType, [T1, T2]>
+  ]) as WithAggregate<BinaryNumericReturnType<T1, T2>, [T1, T2]>
 }
 
 export function divide<T1 extends ExpressionLike, T2 extends ExpressionLike>(

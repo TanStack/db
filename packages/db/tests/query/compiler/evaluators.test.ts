@@ -124,6 +124,13 @@ describe(`evaluators`, () => {
           const compiled = compileExpression(func)
 
           expect(compiled({})).toBe(0)
+          // SQL: length(NULL) is NULL, not 0
+          expect(
+            compileExpression(new Func(`length`, [new Value(null)]))({}),
+          ).toBeNull()
+          expect(
+            compileExpression(new Func(`length`, [new Value(undefined)]))({}),
+          ).toBeUndefined()
         })
 
         it(`handles length with array`, () => {
@@ -136,8 +143,6 @@ describe(`evaluators`, () => {
         it(`handles concat with various types`, () => {
           const func = new Func(`concat`, [
             new Value(`Hello`),
-            new Value(null),
-            new Value(undefined),
             new Value(42),
             new Value({ a: 1 }),
             new Value([1, 2, 3]),
@@ -147,6 +152,17 @@ describe(`evaluators`, () => {
           const result = compiled({})
           expect(result).toContain(`Hello`)
           expect(result).toContain(`42`)
+          // SQL: 'due' || '!' is NULL when due is NULL
+          expect(
+            compileExpression(
+              new Func(`concat`, [new Value(null), new Value(`!`)]),
+            )({}),
+          ).toBeNull()
+          expect(
+            compileExpression(
+              new Func(`concat`, [new Value(`due`), new Value(undefined)]),
+            )({}),
+          ).toBeNull()
         })
 
         it(`handles concat with objects that can't be stringified`, () => {
@@ -221,25 +237,30 @@ describe(`evaluators`, () => {
         })
       })
       describe(`math functions`, () => {
-        it(`handles add with null values (should default to 0)`, () => {
+        it(`handles add with null values (SQL NULL propagation)`, () => {
           const func = new Func(`add`, [new Value(null), new Value(undefined)])
           const compiled = compileExpression(func)
 
-          expect(compiled({})).toBe(0)
+          expect(compiled({})).toBeNull()
+          expect(
+            compileExpression(new Func(`add`, [new Value(1), new Value(2)]))(
+              {},
+            ),
+          ).toBe(3)
         })
 
         it(`handles subtract with null values`, () => {
           const func = new Func(`subtract`, [new Value(null), new Value(5)])
           const compiled = compileExpression(func)
 
-          expect(compiled({})).toBe(-5)
+          expect(compiled({})).toBeNull()
         })
 
         it(`handles multiply with null values`, () => {
           const func = new Func(`multiply`, [new Value(null), new Value(5)])
           const compiled = compileExpression(func)
 
-          expect(compiled({})).toBe(0)
+          expect(compiled({})).toBeNull()
         })
 
         it(`handles divide with zero divisor`, () => {
@@ -254,6 +275,11 @@ describe(`evaluators`, () => {
           const compiled = compileExpression(func)
 
           expect(compiled({})).toBeNull()
+          expect(
+            compileExpression(
+              new Func(`divide`, [new Value(null), new Value(5)]),
+            )({}),
+          ).toBeNull()
         })
       })
       describe(`date/time functions`, () => {
