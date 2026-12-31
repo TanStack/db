@@ -67,10 +67,8 @@
  * `legal operations complete`.
  *
  * History grammar: `ivm.index-refinement` keeps the original twelve-addition
- * two-key grammar. The join route applies the same signed additions one
- * at a time as join deltas with structural and prefix identity. The same
- * entry and presence checks apply, including getPresenceKeys after cancellation.
- * The incrementalization oracle checks whole batches and the joined rows.
+ * two-key grammar. Each addition also runs as a single-key join delta
+ * under both identity modes. The incrementalization oracle checks whole batches.
  * `ivm.index-bucket-promotion` adds up to twenty-four signed
  * additions (including zero multiplicity) across mixed and single-bucket
  * concentrated histories so generated runs and constructed histories both
@@ -312,7 +310,6 @@ const add = (value: Value, multiplicity: number): Addition => ({
   multiplicity,
 })
 
-// Shared prefixes in different layouts, including NaN and signed zero.
 const fixedHistories: ReadonlyArray<{
   name: string
   additions: Array<Addition>
@@ -463,7 +460,6 @@ function indexExpectations(
     expected.set(`${mode}: map allocations`, {
       mapAllocations:
         (mode === `untracked` ? 1 : 2) +
-        // One temporary bucket Map per staged key, with no presence Map.
         (staged(mode) ? additions.length : 0) +
         expectedPromotions(additions, mode) +
         expectedPrefixLevels(additions, mode),
@@ -2929,11 +2925,8 @@ describe(`Index refinement oracle`, () => {
           build: (generated: Array<Addition>) => {
             const value = generated[0]?.value
             const prefix = Array.isArray(value) ? value[0] : `a`
-            return [
-              add([prefix, 0], 1),
-              add([prefix, 1], 1),
-              ...generated.slice(0, 10),
-            ]
+            const pair = [add([prefix, 0], 1), add([prefix, 1], 1)]
+            return [...pair, ...generated].slice(0, 12)
           },
         },
       ],

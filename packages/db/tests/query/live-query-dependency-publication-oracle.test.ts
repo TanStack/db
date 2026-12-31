@@ -1,8 +1,7 @@
 /**
- * This oracle owns the atomic publication of a live-query Collection, or an
- * Effect, that reads another live-query Collection: one optimistic transaction
- * that writes several of its source Collections publishes one change batch. It
- * owns the dependency lookup in `src/query/live/collection-registry.ts`, the
+ * After an optimistic transaction, a join over source or live-query
+ * Collections must publish the current rows in one batch when they change.
+ * This covers dependency lookup in `src/query/live/collection-registry.ts`, the
  * graph scheduling in `src/query/live/graph-scheduler.ts`, and
  * `CollectionConfigBuilder.scheduleGraphRun`, which a dependent calls.
  *
@@ -22,16 +21,7 @@
  * retract that row when `inner` published A's row: two batches, and a row that
  * no state of the sources ever held.
  *
- * Two parts prevent it. The dependency lookup finds the graph builder behind
- * each source Collection that is a live-query Collection. The graph scheduler
- * queues that dependency's run before the reader's in the same transaction, and
- * runs the reader only after it. The lookup must find the builder however the
- * live-query Collection was built: `createLiveQueryCollection`,
- * `createCollection(liveQueryCollectionOptions(...))`,
- * `createCollection({ ...liveQueryCollectionOptions(...), utils })`, which
- * replaces the options' utils, and `DbClient.collection(collectionOptions(id, ()
- * => liveQueryCollectionOptions(...)))` all build the same live query. Decision
- * by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: the spread that replaces
+ * Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: replacing
  * utils is a supported path. The builder travels on the options' `sync` object,
  * so a wrapper that builds a new `sync` object without the options' symbol
  * keys, such as
@@ -40,85 +30,28 @@
  * options' `sync` keeps the builder. Decision by Kyle Mathews (GitHub
  * KyleAMathews), 2026-12-10: that wrapper is outside the supported paths.
  *
- * The lookup also finds a dependency that has not started.
- * `DbClient.preloadLiveQuery()` and a framework render defer the sync start of
- * each Collection that the client binds from a descriptor, start the reader,
- * then resume those starts. A reader that starts that way inside a scheduling
- * context, a transaction's `mutate()` callback or a change publication,
- * schedules a dependency whose sync start is deferred. That dependency has no
- * graph to run yet, so the scheduler leaves it out, and it schedules its own
- * runs when it starts. The law holds there too, and the reader's start must
- * not throw.
+ * For direct joins, a pair can keep its IDs as both join values move.
+ * Inserting a sibling before or after the move must give the same rows.
+ * Two siblings can also lose their last match while only one changes
+ * payload. Both must appear with their final values.
  *
- * The law: for every history of optimistic transactions over A and B, after
- * each transaction a reader has published at most one change batch, exactly one
- * when the joined rows changed, and the rows rebuilt from its batches equal the
- * full join of A's and B's rows. The authority is the scheduler's single-batch
- * promise (#628: a transaction that touches several source Collections gives one
- * batch of changes from a live query), graph turn step 7 of
- * `src/query/live/ARCHITECTURE.md` (dependent live-query graphs run through the
- * transaction-scoped scheduler), the glossary's atomic publication, and the
- * source-health law that a live-query Collection's behavior does not depend on
- * how it was built. A reader that breaks the law shows its subscriber, or the
- * Effect's handler, a joined row with one side missing, then a retraction. When
- * the readers have started, before the transactions, their rows equal the join
- * of the rows the sources already held; how many batches carry those rows is
- * not part of the law. A callback with no changes shows no row, so it is not a
- * change batch here.
- *
- * The model replays the writes over two maps, starting from the rows the
- * sources hold when their sync runs start, and full joins them by id. The
- * history chooses the shape (`chain` joins `inner` with B; `diamond` joins
- * `inner` with a second live-query Collection over B), the path that built
- * each live-query Collection, up to three source rows, and up to six
- * transactions of up to four writes. The joined reader has two more paths, the
- * client's deferred start: inside the first transaction's `mutate()` callback,
- * before its writes, or inside a change publication of another Collection,
- * before the transactions. On these paths the client's binding builds the
- * reader with `createLiveQueryCollection`. A reader that starts inside the
+ * Replay writes over two maps, joining by ID for nested readers and
+ * by value for direct readers. A reader that starts inside the
  * first transaction starts over empty sources. Over existing rows, such a
  * reader owes what it owes outside a transaction: the rows when it was
  * created, then one batch for the transaction (decision by Kyle Mathews,
  * GitHub KyleAMathews, 2026-12-10). An Effect does that. A subscriber shows
  * only the rows after the write, a known defect (#2547), and this model counts
  * every batch inside the first transaction toward it, so it cannot judge that
- * start yet. A write sets or deletes one
- * of two keys; the driver turns it into an insert, update, or delete from the
- * history alone. One set of constructed histories opens with B's write before
- * A's in a chain, once for each path that built `inner`, and once in a
- * diamond. A diamond does not separate a reader that ignores its
- * dependencies, which publishes once there because it runs after both inner
- * queries publish; it checks that both dependencies changing in one
- * transaction still give one batch. Each side also changes value while its
- * match disappears in the same transaction. The unmatched row must carry
- * the new value (#2530). Another set starts the joined reader on
- * each deferred path over a `DbClient`-built `inner`, the only path whose sync
- * start the client defers, with a source row before the transactions. The
- * driver measures that state: the client's binding deferred the sync start of
- * `inner`. The production driver reads each reader's batches, through
- * `subscribeChanges` with the initial state on the joined live-query Collection
- * and `onBatch` on an Effect over the same query, and its rows. The check
- * compares them with the model once the readers have started and when each
- * transaction's `tx.mutate()` call returns.
+ * start yet. Compare the Collection, subscription and Effect at start and
+ * each `mutate()` return. A change owes one nonempty batch per reader,
+ * an unchanged result at most one. A direct Effect update must carry
+ * the preceding projection for the same source IDs.
  *
- * A direct reader also joins on a mutable value. The same pair of source
- * IDs can still match after both values move, even when another row has
- * already entered the destination. The public key stays the same, but the
- * reader must publish the new values. The direct histories check all four
- * join types against a nested loop at the same checkpoints. The join
- * field and payload vary independently. Two rows can lose their last
- * match while only one changes payload. An Effect update must also show
- * the previous projection of the pair, even when it moves to a new key.
- *
- * Limits for nested readers: one transaction that never commits (it rolls back at the end), so
- * the check runs after each history transaction's `mutate()` call and not
- * after a commit; ready local source Collections; one level of live-query
- * nesting; two keys; and a full join. The deferred paths follow the steps of
- * `DbClient.preloadLiveQuery()` through the public adapter API; they do not
- * call `preloadLiveQuery()`, whose Collection is not public. A dependency read inside an include, a
- * pooled live query, and a sync transaction outside an optimistic transaction
- * are outside this oracle. No law here judges scheduling work. A shared
- * ancestor is scheduled once per path that reaches it (#2534).
+ * Only optimistic writes to ready local Collections are covered. The
+ * deferred paths use the adapter API because `preloadLiveQuery()` keeps
+ * its Collection private. Includes, pooling and scheduling work (#2534)
+ * are outside this oracle.
  */
 import { describe } from 'vitest'
 import { oracleProperty } from '../oracle-property.js'
@@ -173,7 +106,6 @@ describe(`live-query dependency publication`, () => {
         ...Object.values(deferredStartStates),
         ...Object.values(lostMatchStates),
       ],
-      // Both former known-defect histories now use the ordinary comparison.
       fixed: sides.map((side) => ({
         name: `update ${side} after deleting its match`,
         history: withLostMatch(
@@ -213,9 +145,6 @@ describe(`live-query dependency publication`, () => {
         ...deferredStarts.map((joined) => ({
           name: `joined reader started by ${joined}, inner client`,
           enters: [deferredStartStates[joined]],
-          // Before the transactions, a source row that the deferred inner
-          // query must load when it starts. Inside the first transaction,
-          // the grammar starts over empty sources.
           build: (generated: History): History => ({
             ...generated,
             inner: `client`,
@@ -245,8 +174,6 @@ describe(`live-query dependency publication`, () => {
   })
 })
 
-// A moved pair is identified by its source IDs across both snapshots.
-// A newly matched pair by itself cannot expose an obsolete value.
 const movingPair = (kind: ValueJoin[`kind`]) =>
   `${kind} join retains a pair across a change of join value`
 
@@ -261,8 +188,7 @@ const siblingCases = [
 const lostSiblingMatch = (kind: ValueJoin[`kind`], side: `A` | `B`) =>
   `${kind} join loses the last match of two ${side} rows while one changes payload`
 
-// The two opening transactions have identical snapshots. The actual
-// position of the extra insert distinguishes the order that lost a row.
+// Snapshots alone cannot distinguish the two insert orders.
 function joinStates(
   { kind, seed, transactions }: ValueJoin,
   expected: Expected,
@@ -272,23 +198,17 @@ function joinStates(
   for (const [index, { rows }] of expected.transactions.entries()) {
     for (const { aId, bId, aValue } of previous) {
       if (aId === null || bId === null) continue
-      const moved = rows.find(
-        (row) => row.aId === aId && row.bId === bId && row.aValue !== aValue,
-      )
-      if (!moved) continue
+      const moved = rows.find((row) => row.aId === aId && row.bId === bId)
+      if (!moved || moved.aValue === aValue) continue
       states.add(movingPair(kind))
       if (index !== 0 || seed.some((w) => w.source === `A` && w.key !== aId))
         continue
-      const writes = transactions[index]!
-      const insert = writes.findIndex(
-        (w) => w.source === `A` && w.key !== aId && w.value === moved.aValue,
+      const arrivals = transactions[0]!.filter((w) => w.value === moved.aValue)
+      const insert = arrivals.findIndex(
+        (w) => w.source === `A` && w.key !== aId,
       )
-      const left = writes.findIndex(
-        (w) => w.source === `A` && w.key === aId && w.value === moved.aValue,
-      )
-      const right = writes.findIndex(
-        (w) => w.source === `B` && w.key === bId && w.value === moved.aValue,
-      )
+      const left = arrivals.findIndex((w) => w.source === `A` && w.key === aId)
+      const right = arrivals.findIndex((w) => w.source === `B` && w.key === bId)
       if (insert < 0 || left < 0 || right < 0) continue
       if (insert < left && insert < right) states.add(moveOrder(kind, true))
       if (insert > left && insert > right) states.add(moveOrder(kind, false))
@@ -301,27 +221,37 @@ function joinStates(
       const payload = side === `A` ? `aPayload` : `bPayload`
       const match = previous[0]![peer]
       if (match === null || previous[1]![peer] !== match) continue
-      const survivors = rows.filter(
-        (row) =>
-          row[peer] === null &&
-          previous.some(
-            (old) => old[id] === row[id] && old[group] === row[group],
-          ),
-      )
-      if (
-        survivors.length === 2 &&
-        survivors.filter((row) =>
-          previous.some(
-            (old) => old[id] === row[id] && old[payload] !== row[payload],
-          ),
-        ).length === 1
-      )
+      let retained = 0
+      let changed = 0
+      for (const row of rows) {
+        const old = previous.find((r) => r[id] === row[id])
+        if (row[peer] !== null || !old || row[group] !== old[group]) continue
+        retained++
+        if (row[payload] !== old[payload]) changed++
+      }
+      if (retained === 2 && changed === 1)
         states.add(lostSiblingMatch(kind, side))
     }
     previous = rows
   }
-  return [...states]
+  return states
 }
+
+const joinCases = [
+  ...joinKinds.flatMap((kind) =>
+    [true, false].map((first) => ({
+      name: moveOrder(kind, first),
+      enters: [movingPair(kind), moveOrder(kind, first)],
+      build: (generated: ValueJoin) => withMovingPair(generated, kind, first),
+    })),
+  ),
+  ...siblingCases.map(([kind, side]) => ({
+    name: lostSiblingMatch(kind, side),
+    enters: [lostSiblingMatch(kind, side)],
+    build: (generated: ValueJoin) =>
+      withLostSiblingMatch(generated, kind, side),
+  })),
+]
 
 oracleProperty<ValueJoin, Expected>({
   id: `live-query-dependency.join-value`,
@@ -339,14 +269,7 @@ oracleProperty<ValueJoin, Expected>({
     arbitrary: valueJoinArb,
     runs: 40,
     fixedSeeds: [2530],
-    states: [
-      ...joinKinds.flatMap((kind) => [
-        movingPair(kind),
-        moveOrder(kind, true),
-        moveOrder(kind, false),
-      ]),
-      ...siblingCases.map(([kind, side]) => lostSiblingMatch(kind, side)),
-    ],
+    states: [...new Set(joinCases.flatMap(({ enters }) => enters))],
     fixed: [
       {
         name: `a second row enters the destination before the pair moves`,
@@ -357,22 +280,7 @@ oracleProperty<ValueJoin, Expected>({
         ),
       },
     ],
-    constructed: [
-      ...joinKinds.flatMap((kind) =>
-        [true, false].map((first) => ({
-          name: moveOrder(kind, first),
-          enters: [movingPair(kind), moveOrder(kind, first)],
-          build: (generated: ValueJoin) =>
-            withMovingPair(generated, kind, first),
-        })),
-      ),
-      ...siblingCases.map(([kind, side]) => ({
-        name: lostSiblingMatch(kind, side),
-        enters: [lostSiblingMatch(kind, side)],
-        build: (generated: ValueJoin) =>
-          withLostSiblingMatch(generated, kind, side),
-      })),
-    ],
+    constructed: joinCases,
   },
   reached: (history, _trace, expected) => joinStates(history, expected),
   model,
@@ -404,15 +312,10 @@ oracleProperty<ValueJoin, Expected>({
           if (entry.checkpoint !== `transaction 0`) return entry
           const reading = entry.value as Reading
           if (`thrown` in reading) return entry
-          const effect = reading.effect
-          const updates = effect.updates.map(({ value }) => ({
-            value,
-            previousValue: value,
-          }))
-          return {
-            ...entry,
-            value: { ...reading, effect: { ...effect, updates } },
-          }
+          const effect = structuredClone(reading.effect)
+          for (const update of effect.updates)
+            update.previousValue = update.value
+          return { ...entry, value: { ...reading, effect } }
         }),
     },
   ],

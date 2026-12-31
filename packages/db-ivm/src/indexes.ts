@@ -386,12 +386,8 @@ export class Index<TKey, TValue, TPrefix = any> {
   }
 
   /**
-   * Apply a join delta for one key and return the rows that survived its
-   * retractions. Only those rows join the other input's changes.
-   *
-   * Use the existing bucket in a one-key index. Replacing the last row
-   * must not delete and reinsert a hot key in both long-lived maps.
-   * get() snapshots the survivors before the arrivals change the bucket.
+   * Snapshot survivors between retractions and arrivals. Staging one key
+   * avoids deleting and reinserting it in both long-lived maps on replacement.
    */
   applyJoinDelta(
     key: TKey,

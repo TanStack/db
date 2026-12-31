@@ -22,10 +22,9 @@
  * client publication, or readiness.
  *
  * The plain evaluators below define the expected relations for reductions,
- * joins, groups, and ordered windows. An anti join keeps only the unmatched
- * left rows. These evaluators use arrays and Maps. The shared checker then
- * delivers each generated logical change as one atomic batch and as legal
- * one-row steps.
+ * joins, groups, and ordered windows. They use arrays and Maps, not D2
+ * operators. The shared checker then delivers each generated logical change as
+ * one atomic batch and as legal one-row steps.
  *
  * The generated domain uses small JSON tuples with integer weights. Named
  * cases force empty batches, duplicate weights, replacements, cancellation,
@@ -707,8 +706,7 @@ describe(`DBSP incrementalization laws`, () => {
         evaluate: joinedSums,
       })
     },
-    // No pair matches at either cut. A join that adds arrivals before
-    // removing departures computes two cross products just to cancel them.
+    // Neither snapshot has matches. Emitting intermediate pairs wastes a cross product.
     [
       {
         name: `two disjoint groups exchange keys`,
