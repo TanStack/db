@@ -17,6 +17,9 @@ import type { Collection } from '../../src/collection/index.js'
 import type { DeferredLiveQueryCollections } from '../../src/live-query-options.js'
 import type { Observation, Verdict } from '../oracle-property.js'
 
+// The model, history grammar, production driver and check of
+// live-query-dependency-publication-oracle.test.ts, which states the law.
+
 export type Construction = (typeof constructions)[number]
 export type DeferredStart = (typeof deferredStarts)[number]
 export type Write = {
@@ -29,6 +32,8 @@ export type History = {
   shape: `chain` | `diamond`
   inner: Construction
   joined: Construction | DeferredStart
+  // The rows A and B hold when their sync runs start, as writes that set a
+  // key. A later write of the same key wins.
   seed: Array<Write>
   transactions: Array<Array<Write>>
 }
@@ -39,21 +44,28 @@ export const constructions = [
   `replaced-utils`,
   `client`,
 ] as const
-// Only descriptors bound by DbClient can defer a dependency's sync start.
+// Two more paths build the joined reader as `DbClient.preloadLiveQuery()` and
+// a framework render do, inside a scheduling context: the first
+// transaction's `mutate()` callback, or a change publication of another
+// Collection before the transactions. The client defers the sync start of
+// each Collection that it binds from a descriptor, starts the reader, and
+// then resumes those sync starts. On these paths the client's binding
+// builds the reader with `createLiveQueryCollection`, so the reader's own
+// construction is that one.
 export const deferredStarts = [
   `preload-in-transaction`,
   `preload-in-publication`,
 ] as const
-const seedFields = {
+const writeFields = {
   source: fc.constantFrom(`A` as const, `B` as const),
   key: fc.constantFrom(1 as const, 2 as const),
-  value: fc.constantFrom(0 as const, 1 as const),
-}
-const writeFields = {
-  ...seedFields,
   value: fc.constantFrom(0 as const, 1 as const, null),
 }
-const maxTransactions = 6
+const seedFields = {
+  ...writeFields,
+  value: fc.constantFrom(0 as const, 1 as const),
+}
+export const maxTransactions = 6
 function transactionArb(write: fc.Arbitrary<Write>) {
   return fc.array(fc.array(write, { minLength: 1, maxLength: 4 }), {
     minLength: 1,
@@ -73,6 +85,11 @@ function historyRecord(
     transactions: transactionArb(fc.record(writeFields)),
   })
 }
+// A reader that starts inside the first transaction starts over empty
+// source Collections. Over existing rows it owes the rows when it was
+// created, then one batch for the transaction, as outside a transaction. A
+// subscriber skips the first of those (#2547), and the model counts every
+// batch inside the first transaction toward it.
 export const historyArb: fc.Arbitrary<History> = fc.oneof(
   {
     weight: 5,
@@ -87,7 +104,10 @@ export const historyArb: fc.Arbitrary<History> = fc.oneof(
   },
 )
 
-// A write to B can schedule the reader ahead of its dependency on A.
+// The state in which a reader that does not wait for its dependency publishes
+// twice: a write that changes B comes before a write that changes A in the
+// same transaction. In a chain, B is the reader's direct source; in a
+// diamond, the second live-query Collection reads it.
 export const readerFirstStates = {
   standalone: `B written before A, inner built by createLiveQueryCollection`,
   options: `B written before A, inner built from its options`,
@@ -96,6 +116,10 @@ export const readerFirstStates = {
 } as const
 export const diamondReaderFirstState = `B written before A in a diamond`
 
+// The state in which a reader that schedules every dependency's graph run
+// calls one that has no sync run: the reader starts in a scheduling context
+// while the client holds back the sync start of `inner`, which only a
+// descriptor that the client binds allows.
 export const deferredStartStates = {
   'preload-in-transaction': `a reader starts in a transaction while a live-query Collection it reads has a deferred sync start`,
   'preload-in-publication': `a reader starts in a change publication while a live-query Collection it reads has a deferred sync start`,
@@ -115,9 +139,11 @@ export type Expected = {
   transactions: Array<{ rows: Array<JoinedRow>; changed: boolean }>
 }
 
+// The source rows each write leaves: a value sets the key, null deletes it.
+// It reports whether the write changed the key.
 function applyWrite(rows: Map<number, Row>, { key, value, payload }: Write) {
-  const before = rows.get(key)
   if (value === null) return rows.delete(key)
+  const before = rows.get(key)
   rows.set(key, { id: key, value, payload })
   return before?.value !== value || before.payload !== payload
 }
@@ -188,12 +214,11 @@ function seededRows(history: Publication) {
 // Replay the source writes and recompute only at transaction boundaries.
 export function model(history: Publication): Expected {
   const rows = seededRows(history)
-  const recompute = () => joinRows(rows, history)
-  const start = recompute()
+  const start = joinRows(rows, history)
   let previous = JSON.stringify(start)
   const transactions = history.transactions.map((writes) => {
     for (const write of writes) applyWrite(rows[write.source], write)
-    const joined = recompute()
+    const joined = joinRows(rows, history)
     const changed = JSON.stringify(joined) !== previous
     previous = JSON.stringify(joined)
     return { rows: joined, changed }
@@ -210,18 +235,17 @@ export const lostMatchStates = {
 function transactionStates(history: History) {
   const rows = seededRows(history)
   const states = new Set<string>()
+  const reader =
+    history.shape === `chain`
+      ? readerFirstStates[history.inner]
+      : diamondReaderFirstState
   for (const writes of history.transactions) {
     const before = joinRows(rows, history)
     let changedB = false
     for (const write of writes) {
       const changed = applyWrite(rows[write.source], write)
       if (changed && write.source === `B`) changedB = true
-      if (changed && write.source === `A` && changedB)
-        states.add(
-          history.shape === `chain`
-            ? readerFirstStates[history.inner]
-            : diamondReaderFirstState,
-        )
+      if (changed && write.source === `A` && changedB) states.add(reader)
     }
     for (const { aId, aValue, bId, bValue } of before) {
       if (aId === null || bId === null) continue
@@ -254,7 +278,12 @@ function sourceCollection(
   })
 }
 
-// The descriptor lets the client bind the same query with a deferred start.
+// Builds one live-query Collection on the path `construction` names. For a
+// query type still generic here, TypeScript cannot choose an overload of
+// `createCollection` or `collectionOptions`, so the other two paths cast to
+// the standalone path's Collection type.
+// The `DbClient` path also returns its descriptor: a query that the client
+// binds reads it, so the client can defer its sync start.
 function liveQueryCollection(
   construction: Construction,
   client: DbClient,
@@ -292,6 +321,8 @@ function built(collection: Collection<any, any>): {
   return { collection, source: collection }
 }
 
+// Another Collection whose sync writes one row on demand, so that a change
+// publication can run the reader's start.
 function publicationTrigger() {
   let publish: (() => void) | undefined
   const trigger = createCollection<Row, number>({
@@ -314,7 +345,7 @@ function publicationTrigger() {
   return { trigger, publish: () => publish!() }
 }
 
-// The projection omits unmatched fields. Normalize them to SQL nulls.
+// A published row leaves out the side that a full join did not match.
 type PublishedRow = Partial<Record<keyof JoinedRow, number>>
 function joinedRow(value: PublishedRow): JoinedRow {
   return {
@@ -327,22 +358,26 @@ function joinedRow(value: PublishedRow): JoinedRow {
   }
 }
 
+// Rebuilds a reader's rows from its batches, and counts the batches that
+// carried a change since the last checkpoint.
 function batchRecorder() {
   const rows = new Map<unknown, JoinedRow>()
   let batches = 0
   return {
     record(
       changes: ReadonlyArray<{
-        type: `insert` | `enter` | `update` | `delete` | `exit`
+        kind: `set` | `delete`
         key: unknown
         value: unknown
       }>,
     ) {
+      // A callback with no changes shows the reader's consumer no row, so it
+      // is not a change batch of this law (a declared abstraction).
       if (changes.length === 0) return
       batches++
-      for (const { type, key, value } of changes) {
-        if (type === `delete` || type === `exit`) rows.delete(key)
-        else rows.set(key, joinedRow(value as PublishedRow))
+      for (const change of changes) {
+        if (change.kind === `delete`) rows.delete(change.key)
+        else rows.set(change.key, joinedRow(change.value as PublishedRow))
       }
     },
     take() {
@@ -409,9 +444,17 @@ export async function driver(
   let effect: ReturnType<typeof createEffect> | undefined
   const subscribe = (reader: Collection<any, string | number>) => {
     joined = reader
-    subscription = reader.subscribeChanges(fromCollection.record, {
-      includeInitialState: true,
-    })
+    subscription = reader.subscribeChanges(
+      (changes) =>
+        fromCollection.record(
+          changes.map((change) => ({
+            kind: change.type === `delete` ? `delete` : `set`,
+            key: change.key,
+            value: change.value,
+          })),
+        ),
+      { includeInitialState: true },
+    )
     effect = createEffect({
       query,
       onBatch: (events) => {
@@ -423,15 +466,18 @@ export async function driver(
             previousValue: previous ? joinedRow(previous) : null,
           })
         }
-        fromEffect.record(events)
+        fromEffect.record(
+          events.map((event) => ({
+            kind: event.type === `exit` ? `delete` : `set`,
+            key: event.key,
+            value: event.value,
+          })),
+        )
       },
     })
   }
-  const snapshot = () => ({
-    collection: fromCollection.take(),
-    effect: { ...fromEffect.take(), updates: updates.splice(0) },
-    rows: sortRows([...joined!.values()].map(joinedRow)),
-  })
+  // The client's path: bind the query, deferring the sync start of each
+  // Collection it binds from a descriptor, start the reader, then resume.
   const startDeferred = () => {
     const deferred: DeferredLiveQueryCollections = new Set()
     const prepared = prepareLiveQueryValue(
@@ -442,6 +488,7 @@ export async function driver(
       client,
       deferred,
     ) as object
+    // Reach is measured: the client deferred the sync start of `inner`.
     if (deferred.has(inner.collection as never))
       observe(`reach`, deferredStartStates[deferredStart!])
     subscribe(
@@ -475,13 +522,20 @@ export async function driver(
       })
       trigger.publish()
       listener.unsubscribe()
+      // A start that throws is an observation the check judges.
       if (failures.length > 0) {
         observe(`start`, { thrown: String(failures[0]) })
         return
       }
       if (!joined) throw new Error(`the change publication did not run`)
     }
-    if (deferredStart !== `preload-in-transaction`) observe(`start`, snapshot())
+    if (deferredStart !== `preload-in-transaction`)
+      observe(`start`, {
+        collection: fromCollection.take(),
+        effect: { ...fromEffect.take(), updates: updates.splice(0) },
+        rows: sortRows([...joined!.values()].map(joinedRow)),
+      })
+    // Writes turn into an insert, update, or delete from the history alone.
     const present = {
       A: new Set(seeded.A.keys()),
       B: new Set(seeded.B.keys()),
@@ -525,7 +579,11 @@ export async function driver(
         observe(`transaction ${index}`, { thrown: String(error) })
         return
       }
-      observe(`transaction ${index}`, snapshot())
+      observe(`transaction ${index}`, {
+        collection: fromCollection.take(),
+        effect: { ...fromEffect.take(), updates: updates.splice(0) },
+        rows: sortRows([...joined!.values()].map(joinedRow)),
+      })
     }
   } finally {
     subscription?.unsubscribe()
@@ -544,8 +602,14 @@ type Published = { batches: number; rows: Array<JoinedRow> }
 
 export const atomicPublicationLaw = `atomic dependent publication`
 
-function owed(changed: boolean | undefined, batches: number): number | string {
-  if (changed === undefined || (!changed && batches <= 1)) return batches
+// A transaction that changed the joined rows owes exactly one batch; one that
+// left them unchanged owes at most one.
+function batchesOwed(changed: boolean, batches: number): boolean {
+  return changed ? batches === 1 : batches <= 1
+}
+// The expected value a failure reports: the count itself when it is owed.
+function owed(changed: boolean, batches: number): number | string {
+  if (batchesOwed(changed, batches)) return batches
   return changed ? 1 : `at most 1`
 }
 
@@ -560,22 +624,53 @@ export type Reading =
 
 const thrownDifference = `a throw from the reader's start or the transaction`
 
-// Startup checks the rows only. Each mutate() also owes one batch per
-// reader if the rows changed, and at most one otherwise.
+// When the readers have started, before the transactions, their rows equal
+// the join of the seed. How many batches carry those rows is not part of the
+// law. A reader that starts in the first transaction has no such checkpoint.
+function checkStart(
+  history: Publication,
+  trace: ReadonlyArray<Observation>,
+  start: Array<JoinedRow>,
+): Verdict | undefined {
+  if (`joined` in history && history.joined === `preload-in-transaction`)
+    return undefined
+  const law = atomicPublicationLaw
+  const actual = trace.find((entry) => entry.checkpoint === `start`)?.value as
+    Reading | undefined
+  if (actual === undefined)
+    return differs(`start`, law, undefined, start, `the checkpoint is missing`)
+  if (`thrown` in actual)
+    return differs(`start`, law, actual.thrown, `no throw`, thrownDifference)
+  return (
+    differs(`start`, law, actual.rows, start, `the joined rows`) ??
+    differs(
+      `start`,
+      law,
+      actual.collection.rows,
+      start,
+      `the rows rebuilt from the subscriber's batches`,
+    ) ??
+    differs(
+      `start`,
+      law,
+      actual.effect.rows,
+      start,
+      `the rows rebuilt from the Effect's batches`,
+    )
+  )
+}
+
 export function check(
   history: Publication,
   trace: ReadonlyArray<Observation>,
   expected: Expected,
 ): Verdict {
   const law = atomicPublicationLaw
-  const start = { rows: expected.start, changed: undefined }
-  const snapshots = [start, ...expected.transactions]
-  const deferred =
-    `joined` in history && history.joined === `preload-in-transaction`
+  const started = checkStart(history, trace, expected.start)
+  if (started) return started
   let before = expected.start
-  for (const [index, transaction] of snapshots.entries()) {
-    if (deferred && index === 0) continue
-    const checkpoint = index === 0 ? `start` : `transaction ${index - 1}`
+  for (const [index, transaction] of expected.transactions.entries()) {
+    const checkpoint = `transaction ${index}`
     const actual = trace.find((entry) => entry.checkpoint === checkpoint)
       ?.value as Reading | undefined
     if (actual !== undefined && `thrown` in actual)
@@ -629,7 +724,7 @@ export function check(
           ))
     if (verdict) return verdict
     // A pair keeps its identity when both join values move.
-    if (`kind` in history && actual && transaction.changed !== undefined) {
+    if (`kind` in history && actual) {
       for (const { value, previousValue } of actual.effect.updates) {
         const old = before.find(
           (row) => row.aId === value.aId && row.bId === value.bId,
@@ -649,11 +744,10 @@ export function check(
   return pass
 }
 
-function prepend(history: Publication, ...opening: Array<Array<Write>>) {
-  return [...opening, ...history.transactions].slice(0, maxTransactions)
-}
-
-const readerFirstOpening: Array<Write> = [
+// Each reader-first constructed history opens with B's write before A's, then
+// runs the generated transactions. It keeps the generated seed but key 1, so
+// both writes change their source.
+export const readerFirstOpening: Array<Write> = [
   { source: `B`, key: 1, value: 0 },
   { source: `A`, key: 1, value: 0 },
 ]
@@ -661,8 +755,15 @@ export function withReaderFirstOpening(generated: History): History {
   return {
     ...generated,
     seed: generated.seed.filter((write) => write.key !== 1),
-    transactions: prepend(generated, readerFirstOpening),
+    transactions: [readerFirstOpening, ...generated.transactions].slice(
+      0,
+      maxTransactions,
+    ),
   }
+}
+
+function prepend(history: Publication, ...opening: Array<Array<Write>>) {
+  return [...opening, ...history.transactions].slice(0, maxTransactions)
 }
 
 // Keep both write orders and the generated suffix.

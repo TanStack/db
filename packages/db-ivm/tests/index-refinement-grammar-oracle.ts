@@ -8,6 +8,10 @@ export type Prefix = number | string | bigint
 export type Value = [Prefix, number | string] | number | string
 export type Addition = { key: `k1` | `k2`; value: Value; multiplicity: number }
 
+// ---------------------------------------------------------------------------
+// History grammar
+// ---------------------------------------------------------------------------
+
 const prefixes: ReadonlyArray<Prefix> = [
   Number.NaN,
   0,
@@ -40,26 +44,29 @@ export const historyArbitrary: fc.Arbitrary<Array<Addition>> = fc
     }),
     { maxLength: 12 },
   )
-  .map(
-    (steps) => {
-      const additions: Array<Addition> = []
-      for (const { repeat, ...step } of steps) {
-        const previous =
-          repeat !== undefined && additions.length
-            ? additions[repeat % additions.length]
-            : undefined
-        additions.push(
-          previous
-            ? { ...previous, multiplicity: -previous.multiplicity }
-            : step,
-        )
-      }
-      return additions
-    },
-    // Replay constructed cancellations as explicit additions.
-    (history) =>
-      (history as Array<Addition>).map((addition) => ({
-        ...addition,
-        repeat: undefined,
-      })),
-  )
+  .map((steps) => {
+    const additions: Array<Addition> = []
+    for (const { key, value, multiplicity, repeat } of steps) {
+      const earlier =
+        repeat === undefined
+          ? undefined
+          : additions[repeat % (additions.length || 1)]
+      additions.push(
+        earlier === undefined
+          ? { key, value, multiplicity }
+          : {
+              key: earlier.key,
+              value: earlier.value,
+              multiplicity: -earlier.multiplicity,
+            },
+      )
+    }
+    return additions
+  }, replayAdditions)
+
+function replayAdditions(history: unknown) {
+  return (history as Array<Addition>).map((addition) => ({
+    ...addition,
+    repeat: undefined,
+  }))
+}

@@ -4282,8 +4282,7 @@ describe(`Index refinement oracle`, () => {
 
   // The fixed regressions run through the same production driver, model, and
   // comparison as the generated campaign, with no hand-written expected
-  // answer. The mapped grammar cannot take them back, so they form one
-  // enumerated property.
+  // answer.
   oracleProperty({
     id: `ivm.index-refinement-fixed`,
     law: {

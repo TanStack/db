@@ -1,7 +1,8 @@
 /**
- * After an optimistic transaction, a join over source or live-query
- * Collections must publish the current rows in one batch when they change.
- * This covers dependency lookup in `src/query/live/collection-registry.ts`, the
+ * This oracle owns the atomic publication of a live-query Collection, or an
+ * Effect, that reads another live-query Collection: one optimistic transaction
+ * that writes several of its source Collections publishes one change batch. It
+ * owns the dependency lookup in `src/query/live/collection-registry.ts`, the
  * graph scheduling in `src/query/live/graph-scheduler.ts`, and
  * `CollectionConfigBuilder.scheduleGraphRun`, which a dependent calls.
  *
@@ -21,7 +22,16 @@
  * retract that row when `inner` published A's row: two batches, and a row that
  * no state of the sources ever held.
  *
- * Decision by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: replacing
+ * Two parts prevent it. The dependency lookup finds the graph builder behind
+ * each source Collection that is a live-query Collection. The graph scheduler
+ * queues that dependency's run before the reader's in the same transaction, and
+ * runs the reader only after it. The lookup must find the builder however the
+ * live-query Collection was built: `createLiveQueryCollection`,
+ * `createCollection(liveQueryCollectionOptions(...))`,
+ * `createCollection({ ...liveQueryCollectionOptions(...), utils })`, which
+ * replaces the options' utils, and `DbClient.collection(collectionOptions(id, ()
+ * => liveQueryCollectionOptions(...)))` all build the same live query. Decision
+ * by Kyle Mathews (GitHub KyleAMathews), 2026-12-08: the spread that replaces
  * utils is a supported path. The builder travels on the options' `sync` object,
  * so a wrapper that builds a new `sync` object without the options' symbol
  * keys, such as
@@ -30,28 +40,81 @@
  * options' `sync` keeps the builder. Decision by Kyle Mathews (GitHub
  * KyleAMathews), 2026-12-10: that wrapper is outside the supported paths.
  *
- * For direct joins, a pair can keep its IDs as both join values move.
- * Inserting a sibling before or after the move must give the same rows.
- * Two siblings can also lose their last match while only one changes
- * payload. Both must appear with their final values.
+ * The lookup also finds a dependency that has not started.
+ * `DbClient.preloadLiveQuery()` and a framework render defer the sync start of
+ * each Collection that the client binds from a descriptor, start the reader,
+ * then resume those starts. A reader that starts that way inside a scheduling
+ * context, a transaction's `mutate()` callback or a change publication,
+ * schedules a dependency whose sync start is deferred. That dependency has no
+ * graph to run yet, so the scheduler leaves it out, and it schedules its own
+ * runs when it starts. The law holds there too, and the reader's start must
+ * not throw.
  *
- * Replay writes over two maps, joining by ID for nested readers and
- * by value for direct readers. A reader that starts inside the
+ * The law: for every history of optimistic transactions over A and B, after
+ * each transaction a reader has published at most one change batch, exactly one
+ * when the joined rows changed, and the rows rebuilt from its batches equal the
+ * full join of A's and B's rows. The authority is the scheduler's single-batch
+ * promise (#628: a transaction that touches several source Collections gives one
+ * batch of changes from a live query), graph turn step 7 of
+ * `src/query/live/ARCHITECTURE.md` (dependent live-query graphs run through the
+ * transaction-scoped scheduler), the glossary's atomic publication, and the
+ * source-health law that a live-query Collection's behavior does not depend on
+ * how it was built. A reader that breaks the law shows its subscriber, or the
+ * Effect's handler, a joined row with one side missing, then a retraction. When
+ * the readers have started, before the transactions, their rows equal the join
+ * of the rows the sources already held; how many batches carry those rows is
+ * not part of the law. A callback with no changes shows no row, so it is not a
+ * change batch here.
+ *
+ * The model replays the writes over two maps, starting from the rows the
+ * sources hold when their sync runs start, and full joins them by id. The
+ * history chooses the shape (`chain` joins `inner` with B; `diamond` joins
+ * `inner` with a second live-query Collection over B), the path that built
+ * each live-query Collection, up to three source rows, and up to six
+ * transactions of up to four writes. The joined reader has two more paths, the
+ * client's deferred start: inside the first transaction's `mutate()` callback,
+ * before its writes, or inside a change publication of another Collection,
+ * before the transactions. On these paths the client's binding builds the
+ * reader with `createLiveQueryCollection`. A reader that starts inside the
  * first transaction starts over empty sources. Over existing rows, such a
  * reader owes what it owes outside a transaction: the rows when it was
  * created, then one batch for the transaction (decision by Kyle Mathews,
  * GitHub KyleAMathews, 2026-12-10). An Effect does that. A subscriber shows
  * only the rows after the write, a known defect (#2547), and this model counts
  * every batch inside the first transaction toward it, so it cannot judge that
- * start yet. Compare the Collection, subscription and Effect at start and
- * each `mutate()` return. A change owes one nonempty batch per reader,
- * an unchanged result at most one. A direct Effect update must carry
- * the preceding projection for the same source IDs.
+ * start yet. A write sets or deletes one
+ * of two keys; the driver turns it into an insert, update, or delete from the
+ * history alone. One set of constructed histories opens with B's write before
+ * A's in a chain, once for each path that built `inner`, and once in a
+ * diamond. A diamond does not separate a reader that ignores its
+ * dependencies, which publishes once there because it runs after both inner
+ * queries publish; it checks that both dependencies changing in one
+ * transaction still give one batch. Each side also changes value while its
+ * match disappears in the same transaction. The unmatched row must carry
+ * the new value (#2530). Another set starts the joined reader on
+ * each deferred path over a `DbClient`-built `inner`, the only path whose sync
+ * start the client defers, with a source row before the transactions. The
+ * driver measures that state: the client's binding deferred the sync start of
+ * `inner`. The production driver reads each reader's batches, through
+ * `subscribeChanges` with the initial state on the joined live-query Collection
+ * and `onBatch` on an Effect over the same query, and its rows. The check
+ * compares them with the model once the readers have started and when each
+ * transaction's `tx.mutate()` call returns.
  *
- * Only optimistic writes to ready local Collections are covered. The
- * deferred paths use the adapter API because `preloadLiveQuery()` keeps
- * its Collection private. Includes, pooling and scheduling work (#2534)
- * are outside this oracle.
+ * Direct joins use a mutable value. A pair can move to a new value
+ * without changing its source IDs, and two siblings can lose their last
+ * match while one changes payload. Check each Effect update against the
+ * preceding projection for the same IDs.
+ *
+ * Limits: one transaction that never commits (it rolls back at the end), so
+ * the check runs after each history transaction's `mutate()` call and not
+ * after a commit; ready local source Collections. Nested readers use one level of live-query
+ * nesting, two keys and a full join. The deferred paths follow the steps of
+ * `DbClient.preloadLiveQuery()` through the public adapter API; they do not
+ * call `preloadLiveQuery()`, whose Collection is not public. A dependency read inside an include, a
+ * pooled live query, and a sync transaction outside an optimistic transaction
+ * are outside this oracle. No law here judges scheduling work. A shared
+ * ancestor is scheduled once per path that reaches it (#2534).
  */
 import { describe } from 'vitest'
 import { oracleProperty } from '../oracle-property.js'
@@ -74,6 +137,10 @@ import {
   withMovingPair,
   withReaderFirstOpening,
 } from './live-query-dependency-publication-oracle.js'
+import {
+  retainStartingRows,
+  staleJoinHistories,
+} from './live-query-dependency-publication-regressions-oracle.js'
 import type {
   Expected,
   History,
@@ -106,19 +173,7 @@ describe(`live-query dependency publication`, () => {
         ...Object.values(deferredStartStates),
         ...Object.values(lostMatchStates),
       ],
-      fixed: sides.map((side) => ({
-        name: `update ${side} after deleting its match`,
-        history: withLostMatch(
-          {
-            shape: `chain`,
-            inner: `standalone`,
-            joined: `standalone`,
-            seed: [],
-            transactions: [],
-          },
-          side,
-        ),
-      })),
+      fixed: staleJoinHistories,
       constructed: [
         ...sides.map((side) => ({
           name: lostMatchStates[side],
@@ -292,15 +347,7 @@ oracleProperty<ValueJoin, Expected>({
       law: atomicPublicationLaw,
       history: { constructed: `inner pair moves after the insert` },
       difference: `the joined rows`,
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === `transaction 0`
-            ? {
-                ...entry,
-                value: trace.find((x) => x.checkpoint === `start`)!.value,
-              }
-            : entry,
-        ),
+      corrupt: retainStartingRows,
     },
     {
       name: `an Effect that reports the new value as its previousValue`,

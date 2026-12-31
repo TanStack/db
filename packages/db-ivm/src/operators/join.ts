@@ -1,3 +1,52 @@
+/**
+ * # Direct Join Algorithms for Incremental View Maintenance
+ *
+ * High-performance join operations implementing all join types (inner, left, right, full, anti)
+ * with minimal state and optimized performance.
+ *
+ * ## Algorithm
+ *
+ * For each tick, the algorithm processes incoming changes (deltas) and emits join results:
+ *
+ * 1. **Build deltas**: Create delta indexes from input messages using `Index.fromMultiSets()`
+ * 2. **Matched pairs**: Join departures against old rows, survivors against the opposite
+ *    delta, and arrivals against new rows. Two retractions must not produce a positive old pair.
+ * 3. **Outer results**: Retract unmatched rows before the first match and emit the
+ *    updated rows after the last match leaves.
+ *
+ * **Consolidated multiplicity tracking** enables O(1) presence checks instead of scanning index buckets.
+ *
+ * ## State
+ *
+ * **Indexes** store the actual data:
+ * - `indexA: Index<K, V1>` - all left-side rows accumulated over time
+ * - `indexB: Index<K, V2>` - all right-side rows accumulated over time
+ *
+ * **Consolidated multiplicity tracking** (built into Index):
+ * - Each Index maintains sum of multiplicities per key internally
+ * - Provides O(1) presence checks: `index.hasPresence(key)` and `index.getConsolidatedMultiplicity(key)`
+ * - Avoids scanning entire index buckets just to check if key has any rows
+ *
+ * ## Join Types
+ *
+ * - **Inner**: Standard delta terms only
+ * - **Outer**: Inner results + null-extended unmatched rows with transition handling
+ * - **Anti**: Unmatched rows only (no inner results)
+ *
+ * ## Key Optimizations
+ *
+ * - **No temporary result index**: Stage one changed key at a time
+ * - **Early-out checks**: Skip phases when no deltas present
+ * - **Zero-entry pruning**: Keep maps compact, O(distinct keys) memory
+ * - **Final presence logic**: Avoid emit→retract churn within same tick
+ *
+ * ## Correctness
+ *
+ * - **Ordering**: Use the old rows for retractions and the new rows for additions
+ * - **Presence**: Key matched iff mass ≠ 0, transitions trigger null handling
+ * - **Bag semantics**: Proper multiplicity handling including negatives
+ */
+
 import { BinaryOperator, DifferenceStreamWriter } from '../graph.js'
 import { StreamBuilder } from '../d2.js'
 import { MultiSet } from '../multiset.js'
@@ -5,11 +54,13 @@ import { Index } from '../indexes.js'
 import type { DifferenceStreamReader } from '../graph.js'
 import type { IStreamBuilder, KeyValue, PipedOperator } from '../types.js'
 
+/**
+ * Type of join to perform
+ */
 export type JoinType = `inner` | `left` | `right` | `full` | `anti`
 
 /**
- * Each index tracks the total weight per key. Outer joins emit unmatched
- * rows when the opposite weight reaches zero, and retract them on a first match.
+ * Operator that joins two input streams using direct join algorithms
  */
 export class JoinOperator<K, V1, V2> extends BinaryOperator<
   [K, V1] | [K, V2] | [K, [V1, V2]] | [K, [V1 | null, V2 | null]]
@@ -29,6 +80,7 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
   }
 
   run(): void {
+    // Build deltas from input messages
     const deltaA = Index.fromMultiSets<K, V1>(
       this.inputAMessages() as Array<MultiSet<[K, V1]>>,
     )
@@ -36,6 +88,7 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
       this.inputBMessages() as Array<MultiSet<[K, V2]>>,
     )
 
+    // Early-out if nothing changed
     if (deltaA.size === 0 && deltaB.size === 0) return
 
     const results = new MultiSet<[K, [V1 | null, V2 | null]]>()
@@ -72,8 +125,6 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
           continue
         }
 
-        // Multiplying two retractions would publish a positive copy of
-        // the old pair. Only surviving left rows can join the right delta.
         const remaining = indexA.applyJoinDelta(key, changes)
         for (const row of changes)
           if (Math.sign(row[1]) === -1) emit(key, row, previous)
@@ -99,12 +150,19 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     }
     emitOuter(this.#indexA, this.#indexB, false)
 
+    // Send results
     if (results.getInner().length > 0) {
       this.output.sendData(results)
     }
   }
 }
 
+/**
+ * Emit the null-extended rows of one side of an outer join. `delta` and
+ * `index` hold that side's rows, and `otherDelta` and `otherIndex` hold the
+ * rows that would match them. With `left`, the side is the left input, so its
+ * row comes first in the result pair.
+ */
 function emitOuterResults<K, V>(
   delta: Index<K, V>,
   index: Index<K, V>,
@@ -139,6 +197,11 @@ function emitOuterResults<K, V>(
   }
 }
 
+/**
+ * Joins two input streams
+ * @param other - The other stream to join with
+ * @param type - The type of join to perform
+ */
 export function join<
   K,
   V1 extends (T extends KeyValue<infer _KT, infer VT> ? VT : never),
