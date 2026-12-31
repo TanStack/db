@@ -133,11 +133,13 @@ type MergeCut =
   | 'handler-refetch-other-key'
   | 'handler-refetch-same-key'
   | 'user-refetch'
+  | 'prior-direct-write-refetch'
 const mergeCuts: Array<MergeCut> = [
   'initial-load',
   'handler-refetch-other-key',
   'handler-refetch-same-key',
   'user-refetch',
+  'prior-direct-write-refetch',
 ]
 /** The original keyed overlay model judges source keys and later direct keys.
  * It uses authored source snapshots; it reads neither cache nor Collection. */
@@ -148,7 +150,7 @@ function mergeCutModel(cut: MergeCut): Array<Observation> {
           { id: '1', value: 'a' },
           { id: '2', value: 'b' },
         ]
-      : cut === 'user-refetch'
+      : cut === 'user-refetch' || cut === 'prior-direct-write-refetch'
         ? [
             { id: '1', value: 'new1' },
             { id: '2', value: 'new2' },
@@ -158,7 +160,9 @@ function mergeCutModel(cut: MergeCut): Array<Observation> {
             { id: '2', value: 'old2' },
           ]
   const written =
-    cut === 'initial-load' || cut === 'user-refetch'
+    cut === 'initial-load' ||
+    cut === 'user-refetch' ||
+    cut === 'prior-direct-write-refetch'
       ? { id: '3', value: 'c' }
       : { id: cut === 'handler-refetch-same-key' ? '1' : '2', value: 'B' }
   const expected = mergeDirectWritesOverFetch(fetched, [written])
@@ -167,7 +171,7 @@ function mergeCutModel(cut: MergeCut): Array<Observation> {
     ...(cut === 'initial-load'
       ? [{ checkpoint: 'pending-status', value: 'pending' }]
       : []),
-    ...(cut === 'user-refetch'
+    ...(cut === 'user-refetch' || cut === 'prior-direct-write-refetch'
       ? [{ checkpoint: 'waiter-visible', value: expected }]
       : []),
     { checkpoint: 'visible', value: expected },
@@ -320,10 +324,12 @@ oracleProperty({
               { id: `1`, value: `a` },
               { id: `2`, value: `b` },
             ]
-          : [
-              { id: `1`, value: `old1` },
-              { id: `2`, value: `old2` },
-            ]
+          : cut === `prior-direct-write-refetch`
+            ? []
+            : [
+                { id: `1`, value: `old1` },
+                { id: `2`, value: `old2` },
+              ]
       const held: Array<ReturnType<typeof createDeferred<void>>> = []
       let hold = cut === `initial-load`
       const queryClient = createQueryClient()
@@ -399,8 +405,16 @@ oracleProperty({
         )
         held[0]!.resolve()
         await ready
-      } else if (cut === `user-refetch`) {
-        await collection.preload()
+      } else if (
+        cut === `user-refetch` ||
+        cut === `prior-direct-write-refetch`
+      ) {
+        if (cut === `prior-direct-write-refetch`) {
+          await collection.preload()
+          await collection.utils.writeUpsert({ id: `1`, value: `prior` })
+        } else {
+          await collection.preload()
+        }
         server = [
           { id: `1`, value: `new1` },
           { id: `2`, value: `new2` },
