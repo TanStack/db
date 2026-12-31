@@ -562,13 +562,22 @@ function evaluateLike(
   const searchValue = caseInsensitive ? value.toLowerCase() : value
   const searchPattern = caseInsensitive ? pattern.toLowerCase() : pattern
 
-  // Convert SQL LIKE pattern to regex
-  // First escape all regex special chars except % and _
-  let regexPattern = searchPattern.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)
-
-  // Then convert SQL wildcards to regex
-  regexPattern = regexPattern.replace(/%/g, `.*`) // % matches any sequence
-  regexPattern = regexPattern.replace(/_/g, `.`) // _ matches any single char
+  // Convert SQL LIKE pattern to regex, honoring PostgreSQL's default escape.
+  let regexPattern = ``
+  for (let index = 0; index < searchPattern.length; index++) {
+    const unit = searchPattern[index]!
+    if (unit === `\\`) {
+      const next = searchPattern[index + 1]
+      regexPattern += (next ?? `\\`).replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)
+      if (next !== undefined) index++
+    } else if (unit === `%`) {
+      regexPattern += `.*`
+    } else if (unit === `_`) {
+      regexPattern += `.`
+    } else {
+      regexPattern += unit.replace(/[.*+?^${}()|[\]\\]/g, `\\$&`)
+    }
+  }
 
   const regex = new RegExp(`^${regexPattern}$`, 's')
   return regex.test(searchValue)

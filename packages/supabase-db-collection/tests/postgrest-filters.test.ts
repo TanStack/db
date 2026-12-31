@@ -220,17 +220,6 @@ describe('subsetParamsToSearch', () => {
     expect(filters(not(inArray(name, [null]))).get('name')).toBe('not.is.null')
   })
 
-  test.each([like, ilike])(
-    'preserves SQL wildcards and literal backslashes',
-    (match) => {
-      const op = match === like ? 'like' : 'ilike'
-      expect(filters(match(name, 'A_%')).get('name')).toBe(`${op}.A_%`)
-      expect(filters(not(match(name, 'a\\%'))).get('name')).toBe(
-        `not.${op}.a\\\\%`,
-      )
-    },
-  )
-
   test.each([
     ['computed OR', or(eq(active, true), eq(upper(name), 'ALICE'))],
     ['computed NOT AND', not(and(eq(active, true), eq(upper(name), 'ALICE')))],

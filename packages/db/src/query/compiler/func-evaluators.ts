@@ -181,12 +181,15 @@ export function compileIn(
 /**
  * Evaluates LIKE/ILIKE patterns
  *
- * `%` matches any sequence of characters (including none), `_` matches
- * exactly one. The pattern is matched with an iterative two-pointer walk
- * instead of being compiled to a RegExp: patterns with many `%` wildcards
- * would produce overlapping `.*` segments whose catastrophic backtracking
- * makes near-miss inputs take exponential time (CWE-1333). The walk is
- * O(value.length * pattern.length) in the worst case.
+ * Unescaped `%` matches any sequence of characters (including none),
+ * unescaped `_` matches exactly one. A backslash is the default escape:
+ * `\%`, `\_`, and `\\` are the literals `%`, `_`, and `\`. A backslash
+ * before any other character is consumed and that character is literal. A
+ * trailing backslash is a literal backslash. The pattern is matched with an
+ * iterative two-pointer walk instead of being compiled to a RegExp: patterns
+ * with many `%` wildcards would produce overlapping `.*` segments whose
+ * catastrophic backtracking makes near-miss inputs take exponential time
+ * (CWE-1333). The walk is O(value.length * pattern.length) in the worst case.
  */
 function evaluateLike(
   value: any,
@@ -199,6 +202,28 @@ function evaluateLike(
 
   const searchValue = caseInsensitive ? value.toLowerCase() : value
   const searchPattern = caseInsensitive ? pattern.toLowerCase() : pattern
+  const kinds: Array<number> = []
+  const literals: Array<string> = []
+  for (let index = 0; index < searchPattern.length; index++) {
+    const unit = searchPattern[index]!
+    if (unit === `\\` && index + 1 < searchPattern.length) {
+      kinds.push(2)
+      literals.push(searchPattern[index + 1]!)
+      index++
+    } else if (unit === `\\`) {
+      kinds.push(2)
+      literals.push(`\\`)
+    } else if (unit === `%`) {
+      kinds.push(0)
+      literals.push(``)
+    } else if (unit === `_`) {
+      kinds.push(1)
+      literals.push(``)
+    } else {
+      kinds.push(2)
+      literals.push(unit)
+    }
+  }
 
   let valueIndex = 0
   let patternIndex = 0
@@ -207,15 +232,15 @@ function evaluateLike(
   let starValueIndex = 0
 
   while (valueIndex < searchValue.length) {
-    const patternChar =
-      patternIndex < searchPattern.length
-        ? searchPattern[patternIndex]
-        : undefined
-    if (patternChar === `%`) {
+    const kind = kinds[patternIndex]
+    if (kind === 0) {
       starPatternIndex = patternIndex
       starValueIndex = valueIndex
       patternIndex++
-    } else if (patternChar === `_` || patternChar === searchValue[valueIndex]) {
+    } else if (
+      kind === 1 ||
+      (kind === 2 && literals[patternIndex] === searchValue[valueIndex])
+    ) {
       valueIndex++
       patternIndex++
     } else if (starPatternIndex !== -1) {
@@ -229,10 +254,10 @@ function evaluateLike(
   }
 
   // The value is consumed; only trailing `%` wildcards may remain
-  while (searchPattern[patternIndex] === `%`) {
+  while (kinds[patternIndex] === 0) {
     patternIndex++
   }
-  return patternIndex === searchPattern.length
+  return patternIndex === kinds.length
 }
 
 function compileLikePattern(

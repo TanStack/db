@@ -863,6 +863,13 @@ function isSafeCoalesceOperand(
   )
 }
 
+// SQLite treats a trailing ESCAPE '\' as a dangling escape and matches
+// nothing. TanStack LIKE treats that trailing backslash as a literal, so
+// append one more escape when the pattern ends with an odd backslash run.
+function sqliteLikePatternSql(patternSql: string): string {
+  return `(SELECT CASE WHEN (length(p) - length(rtrim(p, '\\'))) % 2 = 1 THEN (p || '\\') ELSE p END FROM (SELECT ${patternSql} AS p))`
+}
+
 function compileSqlExpression(
   expression: IR.BasicExpression,
   context: SqlExpressionCompilationContext = `predicate`,
@@ -1104,13 +1111,13 @@ function compileSqlExpression(
     case `like`:
       return {
         supported: true,
-        sql: `(${argSql[0]} LIKE ${argSql[1]})`,
+        sql: `(${argSql[0]} LIKE ${sqliteLikePatternSql(argSql[1]!)} ESCAPE '\\')`,
         params,
       }
     case `ilike`:
       return {
         supported: true,
-        sql: `(LOWER(${argSql[0]}) LIKE LOWER(${argSql[1]}))`,
+        sql: `(LOWER(${argSql[0]}) LIKE ${sqliteLikePatternSql(`LOWER(${argSql[1]})`)} ESCAPE '\\')`,
         params,
       }
     case `isNull`:

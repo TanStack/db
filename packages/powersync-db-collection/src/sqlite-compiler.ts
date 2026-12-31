@@ -278,14 +278,14 @@ function compileFunction(
       if (compiledArgs.length !== 2) {
         throw new Error(`like expects 2 arguments`)
       }
-      return `${compiledArgs[0]} LIKE ${compiledArgs[1]}`
+      return `${compiledArgs[0]} LIKE ${sqliteLikePatternSql(compiledArgs[1]!)} ESCAPE '\\'`
     }
 
     case `ilike`: {
       if (compiledArgs.length !== 2) {
         throw new Error(`ilike expects 2 arguments`)
       }
-      return `${compiledArgs[0]} LIKE ${compiledArgs[1]} COLLATE NOCASE`
+      return `${compiledArgs[0]} LIKE ${sqliteLikePatternSql(compiledArgs[1]!)} ESCAPE '\\' COLLATE NOCASE`
     }
 
     // String case functions
@@ -338,6 +338,13 @@ function compileFunction(
           `Supported operators: eq, gt, gte, lt, lte, and, or, not, isNull, in, like, ilike, upper, lower, length, concat, add, coalesce`,
       )
   }
+}
+
+// SQLite treats a trailing ESCAPE '\' as a dangling escape and matches
+// nothing. TanStack LIKE treats that trailing backslash as a literal, so
+// append one more escape when the pattern ends with an odd backslash run.
+function sqliteLikePatternSql(patternSql: string): string {
+  return `(SELECT CASE WHEN (length(p) - length(rtrim(p, '\\'))) % 2 = 1 THEN (p || '\\') ELSE p END FROM (SELECT ${patternSql} AS p))`
 }
 
 /**
