@@ -103,8 +103,8 @@
  *
  * Direct joins use a mutable value. A pair can move to a new value
  * without changing its source IDs, and two siblings can lose their last
- * match while one changes payload. Check each Effect update against the
- * preceding projection for the same IDs.
+ * match while one changes payload. Each retained pair whose projection
+ * changes must emit an update with its previous projection.
  *
  * Limits: one transaction that never commits (it rolls back at the end), so
  * the check runs after each history transaction's `mutate()` call and not
@@ -311,7 +311,7 @@ const joinCases = [
 oracleProperty<ValueJoin, Expected>({
   id: `live-query-dependency.join-value`,
   law: {
-    statement: `After each optimistic transaction, a joined live-query Collection and Effect publish the same rows as a fresh join, with at most one change batch and exactly one when the result changes. Each Effect update carries the preceding row as previousValue.`,
+    statement: `After each optimistic transaction, a joined live-query Collection and Effect publish the same rows as a fresh join, with at most one change batch and exactly one when the result changes. A changed pair that remains joined emits an Effect update. Each update carries the preceding row as previousValue.`,
     authority: `Joins, composite result keys and Delta Events in docs/guides/live-queries.md, #628 and publication law 9 of src/query/live/ARCHITECTURE.md.`,
     limits: `Two local sources with two IDs each, two join values and two independent payloads, direct inner, left, right and full equality joins with default keys. Checked after preload and each mutate() before settlement.`,
   },
@@ -353,7 +353,7 @@ oracleProperty<ValueJoin, Expected>({
       name: `an Effect that reports the new value as its previousValue`,
       law: atomicPublicationLaw,
       history: { constructed: `inner pair moves after the insert` },
-      difference: `the Effect's previousValue`,
+      difference: `the Effect's updates and previousValue`,
       corrupt: (trace) =>
         trace.map((entry) => {
           if (entry.checkpoint !== `transaction 0`) return entry

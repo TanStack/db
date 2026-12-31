@@ -159,7 +159,7 @@ function modelPair(a?: Row, b?: Row): JoinedRow {
   }
 }
 
-function sortRows(rows: Array<JoinedRow>): Array<JoinedRow> {
+function sortRows<T>(rows: Array<T>): Array<T> {
   return rows
     .map((row) => [JSON.stringify(row), row] as const)
     .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
@@ -723,21 +723,30 @@ export function check(
             `the Effect's batches in this transaction`,
           ))
     if (verdict) return verdict
-    // A pair keeps its identity when both join values move.
     if (`kind` in history && actual) {
-      for (const { value, previousValue } of actual.effect.updates) {
-        const old = before.find(
-          (row) => row.aId === value.aId && row.bId === value.bId,
+      // A retained pair must update if its projection changes. An unordered
+      // Effect may also update an equal projection.
+      const updates = actual.effect.updates
+      const expectedUpdates: Array<EffectUpdate> = []
+      for (const value of transaction.rows) {
+        const samePair = (row: JoinedRow) =>
+          row.aId === value.aId && row.bId === value.bId
+        const previousValue = before.find(samePair)
+        if (!previousValue) continue
+        if (
+          JSON.stringify(previousValue) !== JSON.stringify(value) ||
+          updates.some((event) => samePair(event.value))
         )
-        const mismatch = differs(
-          checkpoint,
-          law,
-          previousValue,
-          old,
-          `the Effect's previousValue`,
-        )
-        if (mismatch) return mismatch
+          expectedUpdates.push({ value, previousValue })
       }
+      const mismatch = differs(
+        checkpoint,
+        law,
+        sortRows(updates),
+        sortRows(expectedUpdates),
+        `the Effect's updates and previousValue`,
+      )
+      if (mismatch) return mismatch
     }
     before = transaction.rows
   }
