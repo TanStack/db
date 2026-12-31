@@ -25,9 +25,10 @@ const prefixes: ReadonlyArray<Prefix> = [
 const valueArbitrary: fc.Arbitrary<Value> = fc.oneof(
   {
     weight: 3,
-    arbitrary: fc
-      .tuple(fc.constantFrom(...prefixes), fc.constantFrom(0, 1, `x`))
-      .map(([prefix, payload]): Value => [prefix, payload]),
+    arbitrary: fc.tuple(
+      fc.constantFrom(...prefixes),
+      fc.constantFrom(0, 1, `x`),
+    ),
   },
   fc.constantFrom<Value>(5, 6, `u`),
 )
@@ -38,27 +39,35 @@ export const historyArbitrary: fc.Arbitrary<Array<Addition>> = fc
     fc.record({
       key: fc.constantFrom(`k1` as const, `k2` as const),
       value: valueArbitrary,
-      multiplicity: fc.constantFrom(-2, -1, 1, 2),
+      multiplicity: fc.constantFrom<number>(-2, -1, 1, 2),
       repeat: fc.option(fc.nat({ max: 11 }), { nil: undefined }),
     }),
     { maxLength: 12 },
   )
-  .map((steps) => {
-    const additions: Array<Addition> = []
-    for (const { key, value, multiplicity, repeat } of steps) {
-      const earlier =
-        repeat === undefined
-          ? undefined
-          : additions[repeat % (additions.length || 1)]
-      additions.push(
-        earlier === undefined
-          ? { key, value, multiplicity }
-          : {
-              key: earlier.key,
-              value: earlier.value,
-              multiplicity: -earlier.multiplicity,
-            },
-      )
-    }
-    return additions
-  })
+  .map(
+    (steps) => {
+      const additions: Array<Addition> = []
+      for (const { key, value, multiplicity, repeat } of steps) {
+        const earlier =
+          repeat === undefined
+            ? undefined
+            : additions[repeat % (additions.length || 1)]
+        additions.push(
+          earlier === undefined
+            ? { key, value, multiplicity }
+            : {
+                key: earlier.key,
+                value: earlier.value,
+                multiplicity: -earlier.multiplicity,
+              },
+        )
+      }
+      return additions
+    },
+    // Constructed histories can always be replayed as explicit additions.
+    (history) =>
+      (history as Array<Addition>).map((addition) => ({
+        ...addition,
+        repeat: undefined,
+      })),
+  )

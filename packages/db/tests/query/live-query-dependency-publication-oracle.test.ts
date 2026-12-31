@@ -105,7 +105,10 @@
  * IDs can still match after both values move, even when another row has
  * already entered the destination. The public key stays the same, but the
  * reader must publish the new values. The direct histories check all four
- * join types against a nested loop at the same checkpoints.
+ * join types against a nested loop at the same checkpoints. The join
+ * field and payload vary independently. Two rows can lose their last
+ * match while only one changes payload. An Effect update must also show
+ * the previous projection of the pair, even when it moves to a new key.
  *
  * Limits for nested readers: one transaction that never commits (it rolls back at the end), so
  * the check runs after each history transaction's `mutate()` call and not
@@ -134,12 +137,14 @@ import {
   readerFirstStates,
   valueJoinArb,
   withLostMatch,
+  withLostSiblingMatch,
   withMovingPair,
   withReaderFirstOpening,
 } from './live-query-dependency-publication-oracle.js'
 import type {
   Expected,
   History,
+  Reading,
   ValueJoin,
 } from './live-query-dependency-publication-oracle.js'
 
@@ -245,12 +250,85 @@ describe(`live-query dependency publication`, () => {
 const movingPair = (kind: ValueJoin[`kind`]) =>
   `${kind} join retains a pair across a change of join value`
 
+const moveOrder = (kind: ValueJoin[`kind`], first: boolean) =>
+  `${kind} pair moves ${first ? `after` : `before`} the insert`
+const siblingCases = [
+  [`left`, `A`],
+  [`right`, `B`],
+  [`full`, `A`],
+  [`full`, `B`],
+] as const
+const lostSiblingMatch = (kind: ValueJoin[`kind`], side: `A` | `B`) =>
+  `${kind} join loses the last match of two ${side} rows while one changes payload`
+
+// The two opening transactions have identical snapshots. The actual
+// position of the extra insert distinguishes the order that lost a row.
+function joinStates(
+  { kind, seed, transactions }: ValueJoin,
+  expected: Expected,
+) {
+  const states = new Set<string>()
+  let previous = expected.start
+  for (const [index, { rows }] of expected.transactions.entries()) {
+    for (const { aId, bId, aValue } of previous) {
+      if (aId === null || bId === null) continue
+      const moved = rows.find(
+        (row) => row.aId === aId && row.bId === bId && row.aValue !== aValue,
+      )
+      if (!moved) continue
+      states.add(movingPair(kind))
+      if (index !== 0 || seed.some((w) => w.source === `A` && w.key !== aId))
+        continue
+      const writes = transactions[index]!
+      const insert = writes.findIndex(
+        (w) => w.source === `A` && w.key !== aId && w.value === moved.aValue,
+      )
+      const left = writes.findIndex(
+        (w) => w.source === `A` && w.key === aId && w.value === moved.aValue,
+      )
+      const right = writes.findIndex(
+        (w) => w.source === `B` && w.key === bId && w.value === moved.aValue,
+      )
+      if (insert < 0 || left < 0 || right < 0) continue
+      if (insert < left && insert < right) states.add(moveOrder(kind, true))
+      if (insert > left && insert > right) states.add(moveOrder(kind, false))
+    }
+    for (const [join, side] of siblingCases) {
+      if (kind !== join || previous.length !== 2 || rows.length !== 2) continue
+      const id = side === `A` ? `aId` : `bId`
+      const peer = side === `A` ? `bId` : `aId`
+      const group = side === `A` ? `aValue` : `bValue`
+      const payload = side === `A` ? `aPayload` : `bPayload`
+      const match = previous[0]![peer]
+      if (match === null || previous[1]![peer] !== match) continue
+      const survivors = rows.filter(
+        (row) =>
+          row[peer] === null &&
+          previous.some(
+            (old) => old[id] === row[id] && old[group] === row[group],
+          ),
+      )
+      if (
+        survivors.length === 2 &&
+        survivors.filter((row) =>
+          previous.some(
+            (old) => old[id] === row[id] && old[payload] !== row[payload],
+          ),
+        ).length === 1
+      )
+        states.add(lostSiblingMatch(kind, side))
+    }
+    previous = rows
+  }
+  return [...states]
+}
+
 oracleProperty<ValueJoin, Expected>({
   id: `live-query-dependency.join-value`,
   law: {
-    statement: `After each optimistic transaction, a joined live-query Collection and Effect publish the same rows as a fresh join, with at most one change batch and exactly one when the result changes.`,
-    authority: `Joins and composite result keys in docs/guides/live-queries.md, #628 and publication law 9 of src/query/live/ARCHITECTURE.md.`,
-    limits: `Two local sources with two IDs each, two join values, direct inner, left, right and full equality joins with default keys. Checked after preload and each mutate() before settlement.`,
+    statement: `After each optimistic transaction, a joined live-query Collection and Effect publish the same rows as a fresh join, with at most one change batch and exactly one when the result changes. Each Effect update carries the preceding row as previousValue.`,
+    authority: `Joins, composite result keys and Delta Events in docs/guides/live-queries.md, #628 and publication law 9 of src/query/live/ARCHITECTURE.md.`,
+    limits: `Two local sources with two IDs each, two join values and two independent payloads, direct inner, left, right and full equality joins with default keys. Checked after preload and each mutate() before settlement.`,
   },
   owns: [
     `src/query/live/graph-scheduler.ts`,
@@ -261,7 +339,14 @@ oracleProperty<ValueJoin, Expected>({
     arbitrary: valueJoinArb,
     runs: 40,
     fixedSeeds: [2530],
-    states: joinKinds.map(movingPair),
+    states: [
+      ...joinKinds.flatMap((kind) => [
+        movingPair(kind),
+        moveOrder(kind, true),
+        moveOrder(kind, false),
+      ]),
+      ...siblingCases.map(([kind, side]) => lostSiblingMatch(kind, side)),
+    ],
     fixed: [
       {
         name: `a second row enters the destination before the pair moves`,
@@ -272,32 +357,24 @@ oracleProperty<ValueJoin, Expected>({
         ),
       },
     ],
-    constructed: joinKinds.flatMap((kind) =>
-      [true, false].map((first) => ({
-        name: `${kind} pair moves ${first ? `after` : `before`} the insert`,
-        enters: [movingPair(kind)],
-        build: (generated: ValueJoin) => withMovingPair(generated, kind, first),
+    constructed: [
+      ...joinKinds.flatMap((kind) =>
+        [true, false].map((first) => ({
+          name: moveOrder(kind, first),
+          enters: [movingPair(kind), moveOrder(kind, first)],
+          build: (generated: ValueJoin) =>
+            withMovingPair(generated, kind, first),
+        })),
+      ),
+      ...siblingCases.map(([kind, side]) => ({
+        name: lostSiblingMatch(kind, side),
+        enters: [lostSiblingMatch(kind, side)],
+        build: (generated: ValueJoin) =>
+          withLostSiblingMatch(generated, kind, side),
       })),
-    ),
+    ],
   },
-  reached: ({ kind }, _trace, expected) => {
-    let previous = expected.start
-    for (const { rows } of expected.transactions) {
-      for (const { aId, bId, aValue } of previous) {
-        if (
-          aId !== null &&
-          bId !== null &&
-          rows.some(
-            (row) =>
-              row.aId === aId && row.bId === bId && row.aValue !== aValue,
-          )
-        )
-          return [movingPair(kind)]
-      }
-      previous = rows
-    }
-    return []
-  },
+  reached: (history, _trace, expected) => joinStates(history, expected),
   model,
   driver,
   check,
@@ -316,6 +393,27 @@ oracleProperty<ValueJoin, Expected>({
               }
             : entry,
         ),
+    },
+    {
+      name: `an Effect that reports the new value as its previousValue`,
+      law: atomicPublicationLaw,
+      history: { constructed: `inner pair moves after the insert` },
+      difference: `the Effect's previousValue`,
+      corrupt: (trace) =>
+        trace.map((entry) => {
+          if (entry.checkpoint !== `transaction 0`) return entry
+          const reading = entry.value as Reading
+          if (`thrown` in reading) return entry
+          const effect = reading.effect
+          const updates = effect.updates.map(({ value }) => ({
+            value,
+            previousValue: value,
+          }))
+          return {
+            ...entry,
+            value: { ...reading, effect: { ...effect, updates } },
+          }
+        }),
     },
   ],
 })

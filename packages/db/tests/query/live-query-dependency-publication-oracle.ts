@@ -22,7 +22,12 @@ import type { Observation, Verdict } from '../oracle-property.js'
 
 export type Construction = (typeof constructions)[number]
 export type DeferredStart = (typeof deferredStarts)[number]
-export type Write = { source: `A` | `B`; key: 1 | 2; value: 0 | 1 | null }
+export type Write = {
+  source: `A` | `B`
+  key: 1 | 2
+  value: 0 | 1 | null
+  payload?: 0 | 1
+}
 export type History = {
   shape: `chain` | `diamond`
   inner: Construction
@@ -51,16 +56,20 @@ export const deferredStarts = [
   `preload-in-transaction`,
   `preload-in-publication`,
 ] as const
-const writeArb = fc.record({
+const identityFields = {
   source: fc.constantFrom(`A` as const, `B` as const),
   key: fc.constantFrom(1 as const, 2 as const),
-  value: fc.constantFrom(0 as const, 1 as const, null),
-})
-const seedWriteArb = fc.record({
-  source: fc.constantFrom(`A` as const, `B` as const),
-  key: fc.constantFrom(1 as const, 2 as const),
+}
+const seedFields = {
+  ...identityFields,
   value: fc.constantFrom(0 as const, 1 as const),
-})
+}
+const writeFields = {
+  ...identityFields,
+  value: fc.constantFrom(0 as const, 1 as const, null),
+}
+const seedWriteArb = fc.record(seedFields)
+const writeArb = fc.record(writeFields)
 export const maxTransactions = 6
 const transactionArb = fc.array(writeArb, { minLength: 1, maxLength: 4 })
 function historyRecord(
@@ -118,11 +127,14 @@ export const deferredStartStates = {
   'preload-in-publication': `a reader starts in a change publication while a live-query Collection it reads has a deferred sync start`,
 } as const
 
+type Row = { id: number; value: number; payload?: number }
 type JoinedRow = {
   aId: number | null
   aValue: number | null
   bId: number | null
   bValue: number | null
+  aPayload: number | null
+  bPayload: number | null
 }
 export type Expected = {
   start: Array<JoinedRow>
@@ -131,26 +143,36 @@ export type Expected = {
 
 // The source rows each write leaves: a value sets the key, null deletes it.
 // It reports whether the write changed the key.
-function applyWrite(rows: Map<number, number>, write: Write): boolean {
+function applyWrite(rows: Map<number, Row>, write: Write): boolean {
   const before = rows.get(write.key)
   if (write.value === null) rows.delete(write.key)
-  else rows.set(write.key, write.value)
-  return before !== rows.get(write.key)
+  else
+    rows.set(write.key, {
+      id: write.key,
+      value: write.value,
+      payload: write.payload,
+    })
+  const after = rows.get(write.key)
+  return before?.value !== after?.value || before?.payload !== after?.payload
+}
+
+function modelPair(a?: Row, b?: Row): JoinedRow {
+  return {
+    aId: a?.id ?? null,
+    aValue: a?.value ?? null,
+    bId: b?.id ?? null,
+    bValue: b?.value ?? null,
+    aPayload: a?.payload ?? null,
+    bPayload: b?.payload ?? null,
+  }
 }
 
 function fullJoin(
-  a: ReadonlyMap<number, number>,
-  b: ReadonlyMap<number, number>,
+  a: ReadonlyMap<number, Row>,
+  b: ReadonlyMap<number, Row>,
 ): Array<JoinedRow> {
   const ids = new Set([...a.keys(), ...b.keys()])
-  return sortRows(
-    [...ids].map((id) => ({
-      aId: a.has(id) ? id : null,
-      aValue: a.get(id) ?? null,
-      bId: b.has(id) ? id : null,
-      bValue: b.get(id) ?? null,
-    })),
-  )
+  return sortRows([...ids].map((id) => modelPair(a.get(id), b.get(id))))
 }
 
 function sortRows(rows: Array<JoinedRow>): Array<JoinedRow> {
@@ -167,42 +189,49 @@ export type ValueJoin = Pick<History, `seed` | `transactions`> & {
   kind: (typeof joinKinds)[number]
 }
 type Publication = History | ValueJoin
+const payload = fc.constantFrom(0 as const, 1 as const)
 export const valueJoinArb: fc.Arbitrary<ValueJoin> = fc.record({
   kind: fc.constantFrom(...joinKinds),
-  seed: fc.array(seedWriteArb, { maxLength: 4 }),
-  transactions: fc.array(transactionArb, {
-    minLength: 1,
-    maxLength: maxTransactions,
-  }),
+  seed: fc.array(fc.record({ ...seedFields, payload }), { maxLength: 4 }),
+  transactions: fc.array(
+    fc.array(fc.record({ ...writeFields, payload }), {
+      minLength: 1,
+      maxLength: 4,
+    }),
+    {
+      minLength: 1,
+      maxLength: maxTransactions,
+    },
+  ),
 })
 
 // Recompute the SQL join from the two current maps. A row can match
 // several peers. Preserve each unmatched row once on a retained side.
 function joinByValue(
-  a: ReadonlyMap<number, number>,
-  b: ReadonlyMap<number, number>,
+  a: ReadonlyMap<number, Row>,
+  b: ReadonlyMap<number, Row>,
   kind: ValueJoin[`kind`],
 ) {
   const rows: Array<JoinedRow> = []
   const matched = new Set<number>()
-  for (const [aId, aValue] of a) {
+  for (const left of a.values()) {
     const count = rows.length
-    for (const [bId, bValue] of b) {
-      if (aValue !== bValue) continue
-      rows.push({ aId, aValue, bId, bValue })
-      matched.add(bId)
+    for (const right of b.values()) {
+      if (left.value !== right.value) continue
+      rows.push(modelPair(left, right))
+      matched.add(right.id)
     }
     if (rows.length === count && (kind === `left` || kind === `full`))
-      rows.push({ aId, aValue, bId: null, bValue: null })
+      rows.push(modelPair(left))
   }
   if (kind === `right` || kind === `full`)
-    for (const [bId, bValue] of b)
-      if (!matched.has(bId)) rows.push({ aId: null, aValue: null, bId, bValue })
+    for (const right of b.values())
+      if (!matched.has(right.id)) rows.push(modelPair(undefined, right))
   return sortRows(rows)
 }
 
 function seededRows(history: Publication) {
-  const rows = { A: new Map<number, number>(), B: new Map<number, number>() }
+  const rows = { A: new Map<number, Row>(), B: new Map<number, Row>() }
   for (const write of history.seed) applyWrite(rows[write.source], write)
   return rows
 }
@@ -251,21 +280,28 @@ function transactionStates(history: History) {
     }
     for (const { aId, aValue, bId, bValue } of before) {
       if (aId === null || bId === null) continue
-      if (!rows.B.has(bId) && rows.A.has(aId) && rows.A.get(aId) !== aValue)
+      if (
+        !rows.B.has(bId) &&
+        rows.A.has(aId) &&
+        rows.A.get(aId)?.value !== aValue
+      )
         states.add(lostMatchStates.A)
-      if (!rows.A.has(aId) && rows.B.has(bId) && rows.B.get(bId) !== bValue)
+      if (
+        !rows.A.has(aId) &&
+        rows.B.has(bId) &&
+        rows.B.get(bId)?.value !== bValue
+      )
         states.add(lostMatchStates.B)
     }
   }
   return states
 }
 
-type Row = { id: number; value: number }
 let sequence = 0
 
 function sourceCollection(
   name: string,
-  rows: ReadonlyMap<number, number>,
+  rows: ReadonlyMap<number, Row>,
 ): Collection<Row, number> {
   return createCollection<Row, number>({
     id: `dependency-publication-${name}-${sequence++}`,
@@ -273,8 +309,7 @@ function sourceCollection(
     sync: {
       sync: ({ begin, write, commit, markReady }) => {
         begin()
-        for (const [id, value] of rows)
-          write({ type: `insert`, value: { id, value } })
+        for (const value of rows.values()) write({ type: `insert`, value })
         commit()
         markReady()
       },
@@ -357,6 +392,8 @@ function joinedRow(value: PublishedRow): JoinedRow {
     aValue: value.aValue ?? null,
     bId: value.bId ?? null,
     bValue: value.bValue ?? null,
+    aPayload: value.aPayload ?? null,
+    bPayload: value.bPayload ?? null,
   }
 }
 
@@ -431,10 +468,16 @@ export async function driver(
         aValue: left.value,
         bId: other.id,
         bValue: other.value,
+        ...(direct && { aPayload: left.payload, bPayload: other.payload }),
       }))
   const query = joinOf(inner.collection, right.collection)
   const fromCollection = batchRecorder()
   const fromEffect = batchRecorder()
+  const updates: Array<EffectUpdate> = []
+  const takeEffect = () => ({
+    ...fromEffect.take(),
+    updates: updates.splice(0),
+  })
   const tx = createTransaction({
     mutationFn: async () => {},
     autoCommit: false,
@@ -457,14 +500,23 @@ export async function driver(
     )
     effect = createEffect({
       query,
-      onBatch: (events) =>
+      onBatch: (events) => {
+        for (const event of events) {
+          if (event.type !== `update`) continue
+          const previous = event.previousValue as PublishedRow | undefined
+          updates.push({
+            value: joinedRow(event.value as PublishedRow),
+            previousValue: previous ? joinedRow(previous) : null,
+          })
+        }
         fromEffect.record(
           events.map((event) => ({
             kind: event.type === `exit` ? `delete` : `set`,
             key: event.key,
             value: event.value,
           })),
-        ),
+        )
+      },
     })
   }
   // The client's path: bind the query, deferring the sync start of each
@@ -523,7 +575,7 @@ export async function driver(
     if (deferredStart !== `preload-in-transaction`)
       observe(`start`, {
         collection: fromCollection.take(),
-        effect: fromEffect.take(),
+        effect: takeEffect(),
         rows: sortRows([...joined!.values()].map(joinedRow)),
       })
     // Writes turn into an insert, update, or delete from the history alone.
@@ -541,9 +593,14 @@ export async function driver(
         const value = write.value
         source.update(write.key, (draft) => {
           draft.value = value
+          if (direct) draft.payload = write.payload
         })
       } else {
-        source.insert({ id: write.key, value: write.value })
+        source.insert({
+          id: write.key,
+          value: write.value,
+          payload: write.payload,
+        })
         present[write.source].add(write.key)
       }
     }
@@ -567,7 +624,7 @@ export async function driver(
       }
       observe(`transaction ${index}`, {
         collection: fromCollection.take(),
-        effect: fromEffect.take(),
+        effect: takeEffect(),
         rows: sortRows([...joined!.values()].map(joinedRow)),
       })
     }
@@ -599,8 +656,13 @@ function owed(changed: boolean, batches: number): number | string {
   return changed ? 1 : `at most 1`
 }
 
-type Reading =
-  | { collection: Published; effect: Published; rows: Array<JoinedRow> }
+type EffectUpdate = { value: JoinedRow; previousValue: JoinedRow | null }
+export type Reading =
+  | {
+      collection: Published
+      effect: Published & { updates: Array<EffectUpdate> }
+      rows: Array<JoinedRow>
+    }
   | { thrown: string }
 
 const thrownDifference = `a throw from the reader's start or the transaction`
@@ -703,6 +765,25 @@ export function check(
             `the Effect's batches in this transaction`,
           ))
     if (verdict) return verdict
+    // Unordered Effects can also update an equal projection. Compare each
+    // reported previousValue to the same pair in the preceding snapshot.
+    if (`kind` in history && actual) {
+      const before =
+        index === 0 ? expected.start : expected.transactions[index - 1]!.rows
+      for (const { value, previousValue } of actual.effect.updates) {
+        const old = before.find(
+          (row) => row.aId === value.aId && row.bId === value.bId,
+        )
+        const mismatch = differs(
+          checkpoint,
+          law,
+          previousValue,
+          old,
+          `the Effect's previousValue`,
+        )
+        if (mismatch) return mismatch
+      }
+    }
   }
   return pass
 }
@@ -766,11 +847,11 @@ export function withMovingPair(
   const from = generated.seed[0]?.value ?? 0
   const to = from === 0 ? 1 : 0
   const seed: Array<Write> = [
-    { source: `A`, key: 1, value: from },
-    { source: `B`, key: 1, value: from },
+    { source: `A`, key: 1, value: from, payload: 0 },
+    { source: `B`, key: 1, value: from, payload: 0 },
   ]
   const move: Array<Write> = seed.map((write) => ({ ...write, value: to }))
-  const insert: Write = { source: `A`, key: 2, value: to }
+  const insert: Write = { source: `A`, key: 2, value: to, payload: 1 }
   return {
     kind,
     seed,
@@ -778,5 +859,28 @@ export function withMovingPair(
       insertFirst ? [insert, ...move] : [...move, insert],
       ...generated.transactions,
     ].slice(0, maxTransactions),
+  }
+}
+
+// Two rows share their last match. Only one changes its non-join field
+// when that match disappears. Both must survive, with their final payloads.
+export function withLostSiblingMatch(
+  generated: ValueJoin,
+  kind: ValueJoin[`kind`],
+  side: Write[`source`],
+): ValueJoin {
+  const value = generated.seed[0]?.value ?? 0
+  const first: Write = { source: side, key: 1, value, payload: 0 }
+  const peer: Write = { ...first, source: side === `A` ? `B` : `A` }
+  const update: Write = { ...first, payload: 1 }
+  const remove: Write = { ...peer, value: null }
+  const change =
+    generated.transactions[0]?.[0]?.source === side
+      ? [update, remove]
+      : [remove, update]
+  return {
+    kind,
+    seed: [first, { ...first, key: 2 }, peer],
+    transactions: [change, ...generated.transactions].slice(0, maxTransactions),
   }
 }

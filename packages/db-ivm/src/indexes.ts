@@ -393,8 +393,14 @@ export class Index<TKey, TValue, TPrefix = any> {
    * must not delete and reinsert a hot key in both long-lived maps.
    * get() snapshots the survivors before the arrivals change the bucket.
    */
-  applyJoinDelta(key: TKey, changes: Array<SingleValue<TValue>>) {
-    const bucket = new Index<TKey, TValue, TPrefix>({ trackPresence: false })
+  applyJoinDelta(
+    key: TKey,
+    changes: Array<SingleValue<TValue>>,
+  ): Array<SingleValue<TValue>> {
+    const bucket = new Index<TKey, TValue, TPrefix>({
+      prefixIdentity: this.#prefixIdentity,
+      trackPresence: false,
+    })
     const old = this.#inner.get(key)
     if (old !== undefined) bucket.#inner.set(key, old)
     let mass = this.getConsolidatedMultiplicity(key)

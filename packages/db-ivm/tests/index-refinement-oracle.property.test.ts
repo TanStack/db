@@ -68,8 +68,8 @@
  *
  * History grammar: `ivm.index-refinement` keeps the original twelve-addition
  * two-key grammar. The join route applies the same signed additions one
- * at a time as join deltas to a default Index. The same entry and presence
- * checks apply, including membership in getPresenceKeys after cancellation.
+ * at a time as join deltas with structural and prefix identity. The same
+ * entry and presence checks apply, including getPresenceKeys after cancellation.
  * The incrementalization oracle checks whole batches and the joined rows.
  * `ivm.index-bucket-promotion` adds up to twenty-four signed
  * additions (including zero multiplicity) across mixed and single-bucket
@@ -262,11 +262,23 @@ function scalarIdentity(value: Prefix): string {
 // `default` is `new Index()` with no options, as `join` builds its indexes:
 // the constructor's defaults, structural identity with presence tracked, are
 // part of the contract.
-type Mode = `structural` | `prefixIdentity` | `untracked` | `default` | `join`
+const refinementModes = [
+  `structural`,
+  `prefixIdentity`,
+  `untracked`,
+  `default`,
+  `join`,
+  `joinWithPrefix`,
+] as const
+type Mode = (typeof refinementModes)[number]
+
+function staged(mode: Mode) {
+  return mode === `join` || mode === `joinWithPrefix`
+}
 
 function identity(value: Value, mode: Mode = `structural`): string {
   if (!Array.isArray(value)) return scalarIdentity(value)
-  return mode === `prefixIdentity`
+  return mode === `prefixIdentity` || mode === `joinWithPrefix`
     ? `[${scalarIdentity(value[0])}]`
     : `[${scalarIdentity(value[0])},${scalarIdentity(value[1])}]`
 }
@@ -300,11 +312,15 @@ const add = (value: Value, multiplicity: number): Addition => ({
   multiplicity,
 })
 
-// Each history cancels or merges `NaN`-prefixed values in a different layout.
+// Shared prefixes in different layouts, including NaN and signed zero.
 const fixedHistories: ReadonlyArray<{
   name: string
   additions: Array<Addition>
 }> = [
+  {
+    name: `two rows share a string prefix with different payloads`,
+    additions: [add([`r`, 0], 1), add([`r`, 1], 1)],
+  },
   {
     name: `a single NaN-prefixed value cancels`,
     additions: [add([Number.NaN, 0], 1), add([Number.NaN, 0], -1)],
@@ -448,7 +464,7 @@ function indexExpectations(
       mapAllocations:
         (mode === `untracked` ? 1 : 2) +
         // One temporary bucket Map per staged key, with no presence Map.
-        (mode === `join` ? additions.length : 0) +
+        (staged(mode) ? additions.length : 0) +
         expectedPromotions(additions, mode) +
         expectedPrefixLevels(additions, mode),
     })
@@ -613,7 +629,8 @@ function driveIndex(
       mode === `default` || mode === `join`
         ? new Index<string, Value>()
         : new Index<string, Value>({
-            prefixIdentity: mode === `prefixIdentity`,
+            prefixIdentity:
+              mode === `prefixIdentity` || mode === `joinWithPrefix`,
             trackPresence: mode !== `untracked`,
           })
     mapCounter.counting = false
@@ -621,7 +638,7 @@ function driveIndex(
     for (const [step, addition] of additions.entries()) {
       mapCounter.counting = true
       const entry: [Value, number] = [addition.value, addition.multiplicity]
-      if (mode === `join`) index.applyJoinDelta(addition.key, [entry])
+      if (staged(mode)) index.applyJoinDelta(addition.key, [entry])
       else index.addValue(addition.key, entry)
       mapCounter.counting = false
       for (const key of [`k1`, `k2`]) {
@@ -2885,7 +2902,7 @@ function corruptAppendCut(
 // test in this file stands aside.
 
 describe(`Index refinement oracle`, () => {
-  // Preserve both storage modes and every get/has/presence cut.
+  const sharedPrefix = `two initial additions share a prefix but have different payloads`
   oracleProperty({
     id: `ivm.index-refinement`,
     law: {
@@ -2904,22 +2921,38 @@ describe(`Index refinement oracle`, () => {
       arbitrary: historyArbitrary,
       runs: 300,
       fixedSeeds: [20260930],
+      states: [sharedPrefix],
+      constructed: [
+        {
+          name: `two payloads under the same prefix`,
+          enters: [sharedPrefix],
+          build: (generated: Array<Addition>) => {
+            const value = generated[0]?.value
+            const prefix = Array.isArray(value) ? value[0] : `a`
+            return [
+              add([prefix, 0], 1),
+              add([prefix, 1], 1),
+              ...generated.slice(0, 10),
+            ]
+          },
+        },
+      ],
     },
-    model: (additions) =>
-      indexExpectations(additions, [
-        `structural`,
-        `prefixIdentity`,
-        `untracked`,
-        `default`,
-        `join`,
-      ]),
+    reached: ([first, second]) =>
+      first &&
+      second &&
+      first.key === second.key &&
+      first.multiplicity > 0 &&
+      second.multiplicity > 0 &&
+      Array.isArray(first.value) &&
+      Array.isArray(second.value) &&
+      scalarIdentity(first.value[0]) === scalarIdentity(second.value[0]) &&
+      first.value[1] !== second.value[1]
+        ? [sharedPrefix]
+        : [],
+    model: (additions) => indexExpectations(additions, refinementModes),
     driver: (additions, observe) =>
-      driveIndex(
-        additions,
-        [`structural`, `prefixIdentity`, `untracked`, `default`, `join`],
-        observe,
-        false,
-      ),
+      driveIndex(additions, refinementModes, observe),
     check: (_additions, trace, expected) => checkIndex(trace, expected),
     calibrations: [
       {
@@ -4263,28 +4296,19 @@ describe(`Index refinement oracle`, () => {
     law: {
       statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking keeps get and has, and each presence read throws.`,
       authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts.`,
-      limits: `The named NaN-prefix cancellation and merge regressions only, plus the untracked mode's presence cut.`,
+      limits: `The named shared-prefix cancellation and merge regressions only, plus the untracked mode's presence cut.`,
     },
     owns: [
+      `src/indexes.ts#Index.applyJoinDelta`,
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
     ],
     histories: fixedHistories,
     label: ({ name }) => `matches the multiset model when ${name}`,
-    model: ({ additions }) =>
-      indexExpectations(additions, [
-        `structural`,
-        `prefixIdentity`,
-        `untracked`,
-      ]),
+    model: ({ additions }) => indexExpectations(additions, refinementModes),
     driver: ({ additions }, observe) =>
-      driveIndex(
-        additions,
-        [`structural`, `prefixIdentity`, `untracked`],
-        observe,
-        false,
-      ),
+      driveIndex(additions, refinementModes, observe),
     check: (_history, trace, expected) => checkIndex(trace, expected),
     calibrations: [
       {
