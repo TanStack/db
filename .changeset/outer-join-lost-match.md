@@ -1,5 +1,4 @@
 ---
-'@tanstack/db-ivm': patch
 '@tanstack/db': patch
 ---
 

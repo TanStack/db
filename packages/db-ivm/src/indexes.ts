@@ -385,36 +385,6 @@ export class Index<TKey, TValue, TPrefix = any> {
     }
   }
 
-  /**
-   * Snapshot survivors between retractions and arrivals. Staging one key
-   * avoids deleting and reinserting it in both long-lived maps on replacement.
-   */
-  applyJoinDelta(
-    key: TKey,
-    changes: Array<SingleValue<TValue>>,
-  ): Array<SingleValue<TValue>> {
-    const bucket = new Index<TKey, TValue, TPrefix>({
-      prefixIdentity: this.#prefixIdentity,
-      trackPresence: false,
-    })
-    const old = this.#inner.get(key)
-    if (old !== undefined) bucket.#inner.set(key, old)
-    let mass = this.getConsolidatedMultiplicity(key)
-    for (const row of changes) {
-      mass += row[1]
-      if (Math.sign(row[1]) === -1) bucket.addValue(key, row)
-    }
-    const retained = bucket.get(key)
-    for (const row of changes)
-      if (Math.sign(row[1]) === 1) bucket.addValue(key, row)
-    const next = bucket.#inner.get(key)
-    if (next === undefined) this.#inner.delete(key)
-    else this.#inner.set(key, next)
-    if (mass === 0) this.#presence().delete(key)
-    else this.#presence().set(key, mass)
-    return retained
-  }
-
   /** Append the pairs to one output shared by all terms of a join. */
   join<V>(other: Index<TKey, V>): MultiSet<[TKey, [TValue, V]]>
   join<V>(

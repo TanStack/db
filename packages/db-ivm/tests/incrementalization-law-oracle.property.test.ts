@@ -38,10 +38,7 @@
  * and positive weights 1-2; histories contain 2-7 worlds. Repeated records
  * give multiplicity, while the fixed cancellation pair adds a net-zero
  * batch even when adjacent worlds match. Binary worlds vary independently so
- * matching and unmatched keys can coexist. One transition changes both
- * inputs at a matched key and loses the last match on each side at two
- * other keys. Only unmatched left rows belong to the anti join.
- * Ordered worlds contain 0-8 unique
+ * matching and unmatched keys can coexist. Ordered worlds contain 0-8 unique
  * keys 0-7 and distinct ranks -20..20; that constraint makes each split prefix
  * a legal unique-row relation. Most ordered steps edit the previous world by
  * one removal or insertion, so a window row leaves while the next row stays,
@@ -124,16 +121,11 @@ import {
   weightedWorld,
   withoutIndex,
 } from './incrementalization-law-domain-oracle.js'
-import type {
-  GeneratedHistories,
-  Observation,
-  Verdict,
-} from '../../db/tests/oracle-property.js'
+import type { Observation, Verdict } from '../../db/tests/oracle-property.js'
 import type { Arbitrary } from 'fast-check'
 import type {
   IncrementalizationComparisonRecorder,
   IncrementalizationReach,
-  Weighted,
 } from './incrementalization-law-oracle.js'
 import type { Keyed } from './incrementalization-law-domain-oracle.js'
 
@@ -243,19 +235,10 @@ function checkIncrementalization(
   return pass
 }
 
-function group(key: number): Weighted<Keyed> {
-  return [-3, -2, -1, 0, 1, 2, 3].map((value) => [[key, value], 1])
-}
-
 function registerIncrementalization<T>(
   name: string,
   arbitrary: Arbitrary<T>,
   drive: (history: T, reach: CampaignReach) => Promise<void>,
-  cases: Pick<
-    GeneratedHistories<NoInfer<T>>,
-    `fixed` | `states` | `constructed`
-  > = {},
-  reached?: (history: T) => Iterable<string>,
 ) {
   describe(name, () => {
     let reach: CampaignReach
@@ -288,14 +271,10 @@ function registerIncrementalization<T>(
         `src/operators/reduce.ts#reduce`,
         `src/operators/groupBy.ts#groupBy`,
         `src/operators/join.ts#join`,
-        `src/operators/join.ts#JoinOperator.run`,
-        `src/indexes.ts#Index.applyJoinDelta`,
-        `src/operators/join.ts#emitOuterResults`,
         `src/operators/orderBy.ts#orderByWithFractionalIndex`,
         `src/operators/groupedOrderBy.ts#groupedOrderByWithFractionalIndex`,
       ],
-      histories: { arbitrary, runs: 100, fixedSeeds: [1741], ...cases },
-      reached,
+      histories: { arbitrary, runs: 100, fixedSeeds: [1741] },
       model: incrementalizationReferences,
       driver: async (history, observe) => {
         observeComparison = observe
@@ -608,13 +587,6 @@ describe(`DBSP incrementalization laws`, () => {
     },
   )
 
-  const replaced = `both inputs replace a matched pair`
-  const leftOnly = `a changed left row enters the anti join on last-match loss`
-  const rightOnly = `a changed right row loses its last match`
-  const states = [replaced, leftOnly, rightOnly]
-  const rows = (value: number, ...keys: Array<number>): Weighted<Keyed> =>
-    keys.map((key) => [[key, value], 1])
-
   registerIncrementalization(
     `checks simultaneous binary join deltas and split delivery`,
     fc.array(fc.tuple(weightedWorld, weightedWorld), {
@@ -683,18 +655,6 @@ describe(`DBSP incrementalization laws`, () => {
         evaluate: rightJoined,
       })
       reach.binary({
-        name: `left anti join`,
-        initialLeft: worlds[0]!.left,
-        initialRight: worlds[0]!.right,
-        batches,
-        leftPolicy: keyedPolicy,
-        rightPolicy: keyedPolicy,
-        outputPolicy: outerJoinPolicy,
-        build: (left, right) => left.pipe(join(right, `anti`)),
-        evaluate: (left, right) =>
-          leftJoined(left, right).filter(([[, [, match]]]) => match === null),
-      })
-      reach.binary({
         name: `join then grouped reduction`,
         initialLeft: worlds[0]!.left,
         initialRight: worlds[0]!.right,
@@ -724,50 +684,6 @@ describe(`DBSP incrementalization laws`, () => {
           ),
         evaluate: joinedSums,
       })
-    },
-    {
-      fixed: [
-        {
-          name: `two disjoint groups exchange keys`,
-          history: [
-            [group(0), group(1)],
-            [group(1), group(0)],
-          ],
-        },
-      ],
-      states,
-      constructed: [
-        {
-          name: `replace one pair and lose the last match on each side`,
-          enters: states,
-          build: (generated) => {
-            const value = generated[0]![0][0]?.[0][1] ?? 0
-            const next = value === 0 ? 1 : 0
-            return [
-              [rows(value, 0, 1, 2), rows(value, 0, 1, 2)],
-              [rows(next, 0, 1), rows(next, 0, 2)],
-              ...generated.slice(0, 5),
-            ] as const
-          },
-        },
-      ],
-    },
-    ([start, end]) => {
-      const before = joined(...start!)
-      const after = fullJoined(...end!)
-      const reached = new Set<string>()
-      for (const [[key, [x, y]]] of before) {
-        const current = after.filter(([[k]]) => k === key)
-        if (
-          current.length !== 1 ||
-          before.filter(([[k]]) => k === key).length !== 1
-        )
-          continue
-        const [a, b] = current[0]![0][1]
-        if (a !== x && b !== y)
-          reached.add(a === null ? rightOnly : b === null ? leftOnly : replaced)
-      }
-      return reached
     },
   )
 

@@ -319,6 +319,9 @@ oracleProperty<ValueJoin, Expected>({
     `src/query/live/graph-scheduler.ts`,
     `src/query/live/collection-config-builder.ts#accumulateChanges`,
     `src/query/effect.ts#accumulateEffectChanges`,
+    `src/query/compiler/joins.ts#joinVersions`,
+    `src/query/compiler/joins.ts#consolidateJoinPairs`,
+    `src/query/compiler/joins.ts#processJoinResults`,
   ],
   histories: {
     arbitrary: valueJoinArb,

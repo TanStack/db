@@ -1,6 +1,7 @@
 import {
   join as joinOperator,
   map,
+  output,
   serializeValue,
   tap,
 } from '@tanstack/db-ivm'
@@ -16,6 +17,7 @@ import {
   UnsupportedJoinSourceTypeError,
   UnsupportedJoinTypeError,
 } from '../../errors.js'
+import { samePublishedValue } from '../../utils.js'
 import { getParentContextIdentity } from '../equality-value-identity.js'
 import { ensureCollectionIndexForField } from '../../indexes/index-runtime.js'
 import { validateJoinConditions } from '../join-conditions.js'
@@ -54,7 +56,7 @@ import type {
   QueryIR,
   QueryRef,
 } from '../ir.js'
-import type { IStreamBuilder, JoinType } from '@tanstack/db-ivm'
+import type { IStreamBuilder, JoinType, MultiSetArray } from '@tanstack/db-ivm'
 import type { Collection } from '../../collection/index.js'
 import type {
   InputRow,
@@ -807,19 +809,70 @@ function joinKeyPair(main: unknown, joined: unknown): string {
   return JSON.stringify([encodeNonFiniteKey(main), encodeNonFiniteKey(joined)])
 }
 
+type JoinSide = JoinInputValue | null
+type JoinPair = [JoinSide, JoinSide]
+
+// A retraction can rebuild the tuple for an indexed row. Compare each input
+// once per batch, even when the row joins many peers. The source key only
+// narrows the candidates, as different versions can share it.
+function joinVersions() {
+  const inputs = new Map<JoinSide, JoinSide>()
+  const byKey = new Map<string | undefined, Set<JoinSide>>()
+  return (row: JoinSide): JoinSide => {
+    const known = inputs.get(row)
+    if (known !== undefined) return known
+    const key = JSON.stringify(row?.[0])
+    let versions = byKey.get(key)
+    if (!versions) byKey.set(key, (versions = new Set()))
+    let version = row
+    for (const other of versions) {
+      if (samePublishedValue(other, row)) {
+        version = other
+        break
+      }
+    }
+    versions.add(version)
+    inputs.set(row, version)
+    return version
+  }
+}
+
+// Sum the signed contributions before a projection can observe transient
+// pairs. The join emits one batch containing all three delta terms.
+function consolidateJoinPairs(
+  stream: IStreamBuilder<[string, JoinPair]>,
+): IStreamBuilder<JoinPair> {
+  const pairs = stream.graph.newInput<JoinPair>()
+  stream.pipe(
+    output((batch) => {
+      const left = joinVersions()
+      const right = joinVersions()
+      const weights = new Map<JoinSide, Map<JoinSide, number>>()
+      for (const [[, [a, b]], weight] of batch.getInner()) {
+        const main = left(a)
+        const joined = right(b)
+        let peers = weights.get(main)
+        if (!peers) weights.set(main, (peers = new Map()))
+        peers.set(joined, (peers.get(joined) ?? 0) + weight)
+      }
+      const changes: MultiSetArray<JoinPair> = []
+      for (const [main, peers] of weights)
+        for (const [joined, weight] of peers)
+          if (weight) changes.push([[main, joined], weight])
+      pairs.writer.sendData(changes)
+    }),
+  )
+  return pairs
+}
+
 function processJoinResults(
   joinedSource: string,
   mainAliases: ReadonlyArray<string>,
   parentRouted: boolean,
-): (
-  pipeline: IStreamBuilder<
-    [key: string, [JoinInputValue | undefined, JoinInputValue | undefined]]
-  >,
-) => NamespacedAndKeyedStream {
+): (pipeline: IStreamBuilder<[string, JoinPair]>) => NamespacedAndKeyedStream {
   return (pipeline) =>
-    pipeline.pipe(
-      map((result) => {
-        const [_key, [main, joined]] = result
+    consolidateJoinPairs(pipeline).pipe(
+      map(([main, joined]) => {
         const mainKey = main?.[0]
         const mainNamespacedRow = main?.[1]
         const joinedKey = joined?.[0]

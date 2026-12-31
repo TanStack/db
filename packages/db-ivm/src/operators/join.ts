@@ -8,11 +8,12 @@
  *
  * For each tick, the algorithm processes incoming changes (deltas) and emits join results:
  *
- * 1. **Build deltas**: Create delta indexes from input messages using `Index.fromMultiSets()`
- * 2. **Matched pairs**: Join departures against old rows, survivors against the opposite
- *    delta, and arrivals against new rows. Two retractions must not produce a positive old pair.
- * 3. **Outer results**: Retract unmatched rows before the first match and emit the
- *    updated rows after the last match leaves.
+ * 1. **Build deltas**: Create delta indexes from input messages using `Index.fromMultiSet()`
+ * 2. **Inner results**: Emit `ΔA⋈B_old + A_old⋈ΔB + ΔA⋈ΔB` (matched pairs)
+ * 3. **Outer results**: For unmatched rows, emit null-extended tuples:
+ *    - New unmatched rows from deltas (when opposite side empty)
+ *    - Presence transitions: when key goes `0→>0` (retract nulls) or `>0→0` (emit nulls)
+ * 4. **Update state**: Append deltas to indexes (consolidated multiplicity tracking automatic)
  *
  * **Consolidated multiplicity tracking** enables O(1) presence checks instead of scanning index buckets.
  *
@@ -35,14 +36,14 @@
  *
  * ## Key Optimizations
  *
- * - **No temporary result index**: Stage one changed key at a time
+ * - **No temp copying**: Uses `(A⊎ΔA)⋈ΔB = A⋈ΔB ⊎ ΔA⋈ΔB` distributive property
  * - **Early-out checks**: Skip phases when no deltas present
  * - **Zero-entry pruning**: Keep maps compact, O(distinct keys) memory
  * - **Final presence logic**: Avoid emit→retract churn within same tick
  *
  * ## Correctness
  *
- * - **Ordering**: Use the old rows for retractions and the new rows for additions
+ * - **Ordering**: Pre-append snapshots for emissions, post-emit state updates
  * - **Presence**: Key matched iff mass ≠ 0, transitions trigger null handling
  * - **Bag semantics**: Proper multiplicity handling including negatives
  */
@@ -95,60 +96,23 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     const indexA = this.#indexA
     const indexB = this.#indexB
 
+    // All three terms and both outer sides see the pre-append indexes.
     const mode = this.#mode
-    const emitOuter = (a: Index<K, V1>, b: Index<K, V2>, before: boolean) => {
-      if (mode === `left` || mode === `full` || mode === `anti`)
-        emitOuterResults(deltaA, a, deltaB, b, results, true, before)
-      if (mode === `right` || mode === `full`)
-        emitOuterResults(deltaB, b, deltaA, a, results, false, before)
+    if (mode !== `anti`) {
+      deltaA.join(indexB, results)
+      indexA.join(deltaB, results)
+      deltaA.join(deltaB, results)
     }
-    emitOuter(indexA, indexB, true)
+    if (mode === `left` || mode === `full` || mode === `anti`)
+      emitOuterResults(deltaA, indexA, deltaB, indexB, results, true)
+    if (mode === `right` || mode === `full`)
+      emitOuterResults(deltaB, indexB, deltaA, indexA, results, false)
 
-    if (mode !== `anti` && indexA.size && deltaA.size && deltaB.size) {
-      const emit = (
-        key: K,
-        [left, weight]: [V1, number],
-        rows: Array<[V2, number]>,
-      ) => {
-        for (const [right, count] of rows)
-          results.add([key, [left, right]], weight * count)
-      }
-      for (const key of deltaA.keys()) {
-        const changes = deltaA.get(key)
-        const previous = indexB.get(key)
-        const incoming = deltaB.get(key)
-        if (!incoming.length) {
-          for (const row of changes) {
-            emit(key, row, previous)
-            indexA.addValue(key, row)
-          }
-          continue
-        }
-
-        const remaining = indexA.applyJoinDelta(key, changes)
-        for (const row of changes)
-          if (Math.sign(row[1]) === -1) emit(key, row, previous)
-        for (const row of remaining) emit(key, row, incoming)
-        indexB.applyJoinDelta(key, incoming)
-        const next = indexB.get(key)
-        for (const row of changes)
-          if (Math.sign(row[1]) === 1) emit(key, row, next)
-      }
-      for (const key of deltaB.keys()) {
-        if (deltaA.has(key)) continue
-        const changes = deltaB.get(key)
-        for (const row of indexA.get(key)) emit(key, row, changes)
-        for (const row of changes) indexB.addValue(key, row)
-      }
-    } else {
-      if (mode !== `anti`) indexA.join(deltaB, results)
-      if (indexB.size === 0) this.#indexB = deltaB
-      else indexB.append(deltaB)
-      if (mode !== `anti`) deltaA.join(this.#indexB, results)
-      if (indexA.size === 0) this.#indexA = deltaA
-      else indexA.append(deltaA)
-    }
-    emitOuter(this.#indexA, this.#indexB, false)
+    // An empty side can keep the delta itself.
+    if (indexA.size === 0) this.#indexA = deltaA
+    else indexA.append(deltaA)
+    if (indexB.size === 0) this.#indexB = deltaB
+    else indexB.append(deltaB)
 
     // Send results
     if (results.getInner().length > 0) {
@@ -170,29 +134,39 @@ function emitOuterResults<K, V>(
   otherIndex: Index<K, unknown>,
   results: MultiSet<any>,
   left: boolean,
-  before: boolean,
 ): void {
-  const emit = (source: Index<K, V>, key: K, sign: number) => {
-    for (const [value, weight] of source.get(key))
-      results.add([key, left ? [value, null] : [null, value]], sign * weight)
+  const add = (key: K, value: V, multiplicity: number) =>
+    results.add([key, left ? [value, null] : [null, value]], multiplicity)
+
+  // Emit unmatched rows from this side's delta
+  for (const key of delta.keys()) {
+    const finalMultiplicity =
+      otherIndex.getConsolidatedMultiplicity(key) +
+      otherDelta.getConsolidatedMultiplicity(key)
+
+    if (finalMultiplicity === 0) {
+      for (const [value, multiplicity] of delta.get(key)) {
+        add(key, value, multiplicity)
+      }
+    }
   }
 
-  if (before) {
-    // A changed key must wait for its updated rows when the last match leaves.
-    for (const key of otherDelta.getPresenceKeys()) {
-      const previous = otherIndex.getConsolidatedMultiplicity(key)
-      if (previous === 0) emit(index, key, -1)
-      else if (
-        !delta.has(key) &&
-        previous + otherDelta.getConsolidatedMultiplicity(key) === 0
-      )
-        emit(index, key, 1)
-    }
-  } else {
-    // A newly unmatched group includes siblings absent from the delta.
-    for (const key of delta.keys()) {
-      if (!otherIndex.hasPresence(key))
-        emit(otherDelta.hasPresence(key) ? index : delta, key, 1)
+  // Handle presence transitions from the other side's changes
+  for (const key of otherDelta.getPresenceKeys()) {
+    const before = otherIndex.getConsolidatedMultiplicity(key)
+    const after = before + otherDelta.getConsolidatedMultiplicity(key)
+
+    // Skip transition handling if presence doesn't flip (both zero or both non-zero)
+    // Note: Index updates happen later regardless - we're only skipping null-extension emissions here
+    if ((before === 0) === (after === 0)) continue
+
+    // Determine the type of transition:
+    // - 0 → non-zero: The other side becomes non-empty, this side's rows transition from unmatched to matched
+    //   → RETRACT previously emitted null-extended rows (emit with negative multiplicity)
+    // - non-zero → 0: The other side becomes empty, this side's rows transition from matched to unmatched
+    //   → EMIT new null-extended rows (emit with positive multiplicity)
+    for (const [value, multiplicity] of index.get(key)) {
+      add(key, value, before === 0 ? -multiplicity : multiplicity)
     }
   }
 }

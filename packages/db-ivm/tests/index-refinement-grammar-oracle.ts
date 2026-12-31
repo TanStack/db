@@ -25,10 +25,9 @@ const prefixes: ReadonlyArray<Prefix> = [
 const valueArbitrary: fc.Arbitrary<Value> = fc.oneof(
   {
     weight: 3,
-    arbitrary: fc.tuple(
-      fc.constantFrom(...prefixes),
-      fc.constantFrom(0, 1, `x`),
-    ),
+    arbitrary: fc
+      .tuple(fc.constantFrom(...prefixes), fc.constantFrom(0, 1, `x`))
+      .map(([prefix, payload]): Value => [prefix, payload]),
   },
   fc.constantFrom<Value>(5, 6, `u`),
 )
@@ -39,7 +38,7 @@ export const historyArbitrary: fc.Arbitrary<Array<Addition>> = fc
     fc.record({
       key: fc.constantFrom(`k1` as const, `k2` as const),
       value: valueArbitrary,
-      multiplicity: fc.constantFrom<number>(-2, -1, 1, 2),
+      multiplicity: fc.constantFrom(-2, -1, 1, 2),
       repeat: fc.option(fc.nat({ max: 11 }), { nil: undefined }),
     }),
     { maxLength: 12 },
@@ -62,11 +61,4 @@ export const historyArbitrary: fc.Arbitrary<Array<Addition>> = fc
       )
     }
     return additions
-  }, replayAdditions)
-
-function replayAdditions(history: unknown) {
-  return (history as Array<Addition>).map((addition) => ({
-    ...addition,
-    repeat: undefined,
-  }))
-}
+  })

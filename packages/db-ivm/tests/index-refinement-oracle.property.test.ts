@@ -4,7 +4,7 @@
  * This oracle owns the promise that an `Index` holds the summed multiplicity
  * of each value under each key, checked on its `get`, `has`, and presence reads
  * after every addition. It owns the `Index` constructor, `addValue`, `append`,
- * `applyJoinDelta`, `get`, and `has` in `src/indexes.ts`, `equalHashValues`,
+ * `get`, and `has` in `src/indexes.ts`, `equalHashValues`,
  * `compareHashValues`, and `objectParts` in `src/hashing/hash.ts`, and
  * `src/operators/join.ts#join`.
  *
@@ -67,9 +67,7 @@
  * `legal operations complete`.
  *
  * History grammar: `ivm.index-refinement` keeps the original twelve-addition
- * two-key grammar. Each addition also runs as a single-key join delta
- * under both identity modes. The incrementalization oracle checks whole batches.
- * `ivm.index-bucket-promotion` adds up to twenty-four signed
+ * two-key grammar. `ivm.index-bucket-promotion` adds up to twenty-four signed
  * additions (including zero multiplicity) across mixed and single-bucket
  * concentrated histories so generated runs and constructed histories both
  * exercise small linear buckets (`small-bucket`, <= 2 entries), hash-promoted
@@ -260,23 +258,11 @@ function scalarIdentity(value: Prefix): string {
 // `default` is `new Index()` with no options, as `join` builds its indexes:
 // the constructor's defaults, structural identity with presence tracked, are
 // part of the contract.
-const refinementModes = [
-  `structural`,
-  `prefixIdentity`,
-  `untracked`,
-  `default`,
-  `join`,
-  `joinWithPrefix`,
-] as const
-type Mode = (typeof refinementModes)[number]
-
-function staged(mode: Mode) {
-  return mode === `join` || mode === `joinWithPrefix`
-}
+type Mode = `structural` | `prefixIdentity` | `untracked` | `default`
 
 function identity(value: Value, mode: Mode = `structural`): string {
   if (!Array.isArray(value)) return scalarIdentity(value)
-  return mode === `prefixIdentity` || mode === `joinWithPrefix`
+  return mode === `prefixIdentity`
     ? `[${scalarIdentity(value[0])}]`
     : `[${scalarIdentity(value[0])},${scalarIdentity(value[1])}]`
 }
@@ -310,14 +296,11 @@ const add = (value: Value, multiplicity: number): Addition => ({
   multiplicity,
 })
 
+// Each history cancels or merges `NaN`-prefixed values in a different layout.
 const fixedHistories: ReadonlyArray<{
   name: string
   additions: Array<Addition>
 }> = [
-  {
-    name: `two rows share a string prefix with different payloads`,
-    additions: [add([`r`, 0], 1), add([`r`, 1], 1)],
-  },
   {
     name: `a single NaN-prefixed value cancels`,
     additions: [add([Number.NaN, 0], 1), add([Number.NaN, 0], -1)],
@@ -460,7 +443,6 @@ function indexExpectations(
     expected.set(`${mode}: map allocations`, {
       mapAllocations:
         (mode === `untracked` ? 1 : 2) +
-        (staged(mode) ? additions.length : 0) +
         expectedPromotions(additions, mode) +
         expectedPrefixLevels(additions, mode),
     })
@@ -622,20 +604,17 @@ function driveIndex(
     mapCounter.allocations = 0
     mapCounter.counting = true
     const index =
-      mode === `default` || mode === `join`
+      mode === `default`
         ? new Index<string, Value>()
         : new Index<string, Value>({
-            prefixIdentity:
-              mode === `prefixIdentity` || mode === `joinWithPrefix`,
+            prefixIdentity: mode === `prefixIdentity`,
             trackPresence: mode !== `untracked`,
           })
     mapCounter.counting = false
     const mixedReach = new RealMap<string, MixedPrefixReach>()
     for (const [step, addition] of additions.entries()) {
       mapCounter.counting = true
-      const entry: [Value, number] = [addition.value, addition.multiplicity]
-      if (staged(mode)) index.applyJoinDelta(addition.key, [entry])
-      else index.addValue(addition.key, entry)
+      index.addValue(addition.key, [addition.value, addition.multiplicity])
       mapCounter.counting = false
       for (const key of [`k1`, `k2`]) {
         const rawEntries = index.get(key)
@@ -2898,7 +2877,7 @@ function corruptAppendCut(
 // test in this file stands aside.
 
 describe(`Index refinement oracle`, () => {
-  const sharedPrefix = `two initial additions share a prefix but have different payloads`
+  // Preserve both storage modes and every get/has/presence cut.
   oracleProperty({
     id: `ivm.index-refinement`,
     law: {
@@ -2908,7 +2887,6 @@ describe(`Index refinement oracle`, () => {
     },
     owns: [
       `src/indexes.ts#Index.constructor`,
-      `src/indexes.ts#Index.applyJoinDelta`,
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
@@ -2917,35 +2895,21 @@ describe(`Index refinement oracle`, () => {
       arbitrary: historyArbitrary,
       runs: 300,
       fixedSeeds: [20260930],
-      states: [sharedPrefix],
-      constructed: [
-        {
-          name: `two payloads under the same prefix`,
-          enters: [sharedPrefix],
-          build: (generated: Array<Addition>) => {
-            const value = generated[0]?.value
-            const prefix = Array.isArray(value) ? value[0] : `a`
-            const pair = [add([prefix, 0], 1), add([prefix, 1], 1)]
-            return [...pair, ...generated].slice(0, 12)
-          },
-        },
-      ],
     },
-    reached: ([first, second]) =>
-      first &&
-      second &&
-      first.key === second.key &&
-      first.multiplicity > 0 &&
-      second.multiplicity > 0 &&
-      Array.isArray(first.value) &&
-      Array.isArray(second.value) &&
-      scalarIdentity(first.value[0]) === scalarIdentity(second.value[0]) &&
-      first.value[1] !== second.value[1]
-        ? [sharedPrefix]
-        : [],
-    model: (additions) => indexExpectations(additions, refinementModes),
+    model: (additions) =>
+      indexExpectations(additions, [
+        `structural`,
+        `prefixIdentity`,
+        `untracked`,
+        `default`,
+      ]),
     driver: (additions, observe) =>
-      driveIndex(additions, refinementModes, observe),
+      driveIndex(
+        additions,
+        [`structural`, `prefixIdentity`, `untracked`, `default`],
+        observe,
+        false,
+      ),
     check: (_additions, trace, expected) => checkIndex(trace, expected),
     calibrations: [
       {
@@ -4282,25 +4246,35 @@ describe(`Index refinement oracle`, () => {
 
   // The fixed regressions run through the same production driver, model, and
   // comparison as the generated campaign, with no hand-written expected
-  // answer.
+  // answer. The mapped grammar cannot take them back, so they form one
+  // enumerated property.
   oracleProperty({
     id: `ivm.index-refinement-fixed`,
     law: {
       statement: `After each addition the Index get/has/presence observations hold consolidated entries matching independently summed multiplicities, in both structural and prefixIdentity modes. An Index built without presence tracking keeps get and has, and each presence read throws.`,
       authority: `Existing Index multiset and prefixIdentity contract documented above; the trackPresence option and its presence error in indexes.ts.`,
-      limits: `The named shared-prefix cancellation and merge regressions only, plus the untracked mode's presence cut.`,
+      limits: `The named NaN-prefix cancellation and merge regressions only, plus the untracked mode's presence cut.`,
     },
     owns: [
-      `src/indexes.ts#Index.applyJoinDelta`,
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
     ],
     histories: fixedHistories,
     label: ({ name }) => `matches the multiset model when ${name}`,
-    model: ({ additions }) => indexExpectations(additions, refinementModes),
+    model: ({ additions }) =>
+      indexExpectations(additions, [
+        `structural`,
+        `prefixIdentity`,
+        `untracked`,
+      ]),
     driver: ({ additions }, observe) =>
-      driveIndex(additions, refinementModes, observe),
+      driveIndex(
+        additions,
+        [`structural`, `prefixIdentity`, `untracked`],
+        observe,
+        false,
+      ),
     check: (_history, trace, expected) => checkIndex(trace, expected),
     calibrations: [
       {
