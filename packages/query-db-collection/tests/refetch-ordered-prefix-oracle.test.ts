@@ -1242,6 +1242,37 @@ const fixedHistories: Array<FixedHistory> = [
       ],
     },
   },
+
+  // Found by the random campaign (seed -1082006397). When an ordered repair
+  // with offset > 0 reads an empty backend, its continuation used to issue a
+  // second, smaller from-start page (`limit` instead of `offset + limit`),
+  // overwriting the repair's larger prefix record and leaving both first-page
+  // leases held for every later unchanged refetch.
+  // Source: https://github.com/TanStack/db/issues/2648
+  ...encodings.map((encoding): FixedHistory => ({
+    name: `an empty ordered repair with a positive offset keeps one first page (${encoding} encoding)`,
+    testCase: {
+      scenario: {
+        encoding,
+        functionKey: false,
+        terms: 1,
+        orderKey: `rank`,
+        pageCap: undefined,
+        limit: 1,
+        offset: 1,
+      },
+      initial: [
+        { id: 6, rank: 0, marked: false },
+        { id: 2, rank: 0, marked: false },
+      ],
+      history: [
+        { type: `delete`, id: 2 },
+        { type: `invalidate` },
+        { type: `delete`, id: 6 },
+        { type: `refetch` },
+      ],
+    },
+  })),
 ]
 
 // Each fixed history runs the shared driver and comparison. A premise or

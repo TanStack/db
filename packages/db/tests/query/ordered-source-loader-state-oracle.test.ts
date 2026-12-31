@@ -8623,6 +8623,42 @@ describe(`Ordered source request authority`, () => {
     },
   }
 
+  // Found by the random campaign (seed -1392661356). While finishing a growing
+  // unindexed repair, releasing an older lease triggers a truncate replay and
+  // stops the pass before reaching the chain's own covered smaller prefix.
+  // Repair completion must keep authority until the replay finishes retiring
+  // that smaller prefix instead of checking only leases from earlier chains.
+  // Source: https://github.com/TanStack/db/issues/2649
+  const releaseTruncatePrefixRetirementRegression: AuthorityRegression = {
+    label: `retires a covered smaller repair prefix after a release-triggered truncate replay`,
+    testCase: {
+      ...ordinaryScenario,
+      indexed: false,
+      limit: 1,
+      settledFirst: false,
+      releaseFault: false,
+      syncRepair: false,
+      requiresFullSource: false,
+      joined: false,
+      snapshotRows: 1,
+      needsMore: true,
+      retryTimer: false,
+      releaseTruncates: true,
+      offset: 0,
+      releaseReenters: false,
+      releaseDisposes: false,
+      releaseInvalidates: true,
+      history: [
+        { type: `settleNewest` },
+        { type: `hang` },
+        { type: `sourceDelete`, react: false },
+        { type: `joinedIdle` },
+        { type: `truncate` },
+        { type: `hang` },
+      ],
+    },
+  }
+
   // The fixed regressions above use the authority helper directly. The
   // generated authority grammar maps its values without an unmapper, so it
   // cannot take them back; each replays through `checkAuthorityCase` under its
@@ -8646,6 +8682,7 @@ describe(`Ordered source request authority`, () => {
       ...campaignRegressions,
       deferredRefillRegression,
       blockedReplayRegression,
+      releaseTruncatePrefixRetirementRegression,
     ],
     label: ({ label }) => label,
     resolve: (regression) => ({ regression }),
