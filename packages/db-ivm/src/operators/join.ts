@@ -8,11 +8,11 @@
  *
  * For each tick, the algorithm processes incoming changes (deltas) and emits join results:
  *
- * 1. **Build deltas**: Create delta indexes from input messages using `Index.fromMultiSet()`
- * 2. **Inner results**: Emit `ΔA⋈B_old + A_old⋈ΔB + ΔA⋈ΔB` (matched pairs)
- * 3. **Outer results**: Handle changes to the other side's presence.
- * 4. **Update state**: Append deltas to both indexes.
- * 5. **Unmatched changes**: Emit this side's changes at keys without a match.
+ * 1. Retract old unmatched rows on a first match.
+ * 2. Remove departing left rows against the old right index.
+ * 3. Join surviving left rows with the right delta, then update the right index.
+ * 4. Add arriving left rows against the new right index.
+ * 5. Emit unmatched rows from the updated indexes.
  *
  * **Consolidated multiplicity tracking** enables O(1) presence checks instead of scanning index buckets.
  *
@@ -35,7 +35,7 @@
  *
  * ## Key Optimizations
  *
- * - **No temp copying**: Uses `(A⊎ΔA)⋈ΔB = A⋈ΔB ⊎ ΔA⋈ΔB` distributive property
+ * - **No temporary result index**: Stage one changed key at a time
  * - **Early-out checks**: Skip phases when no deltas present
  * - **Zero-entry pruning**: Keep maps compact, O(distinct keys) memory
  * - **Final presence logic**: Avoid emit→retract churn within same tick
@@ -95,13 +95,7 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     const indexA = this.#indexA
     const indexB = this.#indexB
 
-    // All three inner terms see the pre-append indexes.
     const mode = this.#mode
-    if (mode !== `anti`) {
-      deltaA.join(indexB, results)
-      indexA.join(deltaB, results)
-      deltaA.join(deltaB, results)
-    }
     const emitOuter = (a: Index<K, V1>, b: Index<K, V2>, before: boolean) => {
       if (mode === `left` || mode === `full` || mode === `anti`)
         emitOuterResults(deltaA, a, deltaB, b, results, true, before)
@@ -110,12 +104,54 @@ export class JoinOperator<K, V1, V2> extends BinaryOperator<
     }
     emitOuter(indexA, indexB, true)
 
-    // An empty side can keep the delta itself.
-    if (indexA.size === 0) this.#indexA = deltaA
-    else indexA.append(deltaA)
-    if (indexB.size === 0) this.#indexB = deltaB
-    else indexB.append(deltaB)
+    if (mode !== `anti` && indexA.size && deltaA.size && deltaB.size) {
+      const emit = (
+        key: K,
+        [left, weight]: [V1, number],
+        rows: Array<[V2, number]>,
+      ) => {
+        for (const [right, count] of rows)
+          results.add([key, [left, right]], weight * count)
+      }
+      for (const key of deltaA.keys()) {
+        const changes = deltaA.get(key)
+        const previous = indexB.get(key)
+        const incoming = deltaB.get(key)
+        if (!incoming.length) {
+          for (const row of changes) {
+            emit(key, row, previous)
+            indexA.addValue(key, row)
+          }
+          continue
+        }
 
+        // Two retractions must not multiply into a positive old pair.
+        // Match departing left rows against the old right bucket, surviving
+        // rows against the right delta, and arrivals against the new bucket.
+        const remaining = indexA.applyJoinDelta(key, changes)
+        for (const row of changes)
+          if (Math.sign(row[1]) === -1) emit(key, row, previous)
+        for (const row of remaining) emit(key, row, incoming)
+        indexB.applyJoinDelta(key, incoming)
+        const next = indexB.get(key)
+        for (const row of changes)
+          if (Math.sign(row[1]) === 1) emit(key, row, next)
+      }
+      for (const key of deltaB.keys()) {
+        if (deltaA.has(key)) continue
+        const changes = deltaB.get(key)
+        for (const row of indexA.get(key)) emit(key, row, changes)
+        for (const row of changes) indexB.addValue(key, row)
+      }
+    } else {
+      // An empty left index or a one-sided delta needs no partition.
+      if (mode !== `anti`) indexA.join(deltaB, results)
+      if (indexB.size === 0) this.#indexB = deltaB
+      else indexB.append(deltaB)
+      if (mode !== `anti`) deltaA.join(this.#indexB, results)
+      if (indexA.size === 0) this.#indexA = deltaA
+      else indexA.append(deltaA)
+    }
     emitOuter(this.#indexA, this.#indexB, false)
 
     // Send results

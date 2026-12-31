@@ -127,6 +127,7 @@ import type { Arbitrary } from 'fast-check'
 import type {
   IncrementalizationComparisonRecorder,
   IncrementalizationReach,
+  Weighted,
 } from './incrementalization-law-oracle.js'
 import type { Keyed } from './incrementalization-law-domain-oracle.js'
 
@@ -236,10 +237,15 @@ function checkIncrementalization(
   return pass
 }
 
+function group(key: number): Weighted<Keyed> {
+  return [-3, -2, -1, 0, 1, 2, 3].map((value) => [[key, value], 1])
+}
+
 function registerIncrementalization<T>(
   name: string,
   arbitrary: Arbitrary<T>,
   drive: (history: T, reach: CampaignReach) => Promise<void>,
+  fixed: Array<{ name: string; history: NoInfer<T> }> = [],
 ) {
   describe(name, () => {
     let reach: CampaignReach
@@ -273,11 +279,12 @@ function registerIncrementalization<T>(
         `src/operators/groupBy.ts#groupBy`,
         `src/operators/join.ts#join`,
         `src/operators/join.ts#JoinOperator.run`,
+        `src/indexes.ts#Index.applyJoinDelta`,
         `src/operators/join.ts#emitOuterResults`,
         `src/operators/orderBy.ts#orderByWithFractionalIndex`,
         `src/operators/groupedOrderBy.ts#groupedOrderByWithFractionalIndex`,
       ],
-      histories: { arbitrary, runs: 100, fixedSeeds: [1741] },
+      histories: { arbitrary, runs: 100, fixedSeeds: [1741], fixed },
       model: incrementalizationReferences,
       driver: async (history, observe) => {
         observeComparison = observe
@@ -700,6 +707,17 @@ describe(`DBSP incrementalization laws`, () => {
         evaluate: joinedSums,
       })
     },
+    // No pair matches at either cut. A join that adds arrivals before
+    // removing departures computes two cross products just to cancel them.
+    [
+      {
+        name: `two disjoint groups exchange keys`,
+        history: [
+          [group(0), group(1)],
+          [group(1), group(0)],
+        ],
+      },
+    ],
   )
 
   registerIncrementalization(

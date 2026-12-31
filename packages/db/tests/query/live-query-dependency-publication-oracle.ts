@@ -160,21 +160,65 @@ function sortRows(rows: Array<JoinedRow>): Array<JoinedRow> {
     .map(([, row]) => row)
 }
 
-function seededRows(history: History) {
+// A direct join can keep its source IDs while the join field changes.
+// The existing nested histories still join by ID.
+export const joinKinds = [`inner`, `left`, `right`, `full`] as const
+export type ValueJoin = Pick<History, `seed` | `transactions`> & {
+  kind: (typeof joinKinds)[number]
+}
+type Publication = History | ValueJoin
+export const valueJoinArb: fc.Arbitrary<ValueJoin> = fc.record({
+  kind: fc.constantFrom(...joinKinds),
+  seed: fc.array(seedWriteArb, { maxLength: 4 }),
+  transactions: fc.array(transactionArb, {
+    minLength: 1,
+    maxLength: maxTransactions,
+  }),
+})
+
+// Recompute the SQL join from the two current maps. A row can match
+// several peers. Preserve each unmatched row once on a retained side.
+function joinByValue(
+  a: ReadonlyMap<number, number>,
+  b: ReadonlyMap<number, number>,
+  kind: ValueJoin[`kind`],
+) {
+  const rows: Array<JoinedRow> = []
+  const matched = new Set<number>()
+  for (const [aId, aValue] of a) {
+    const count = rows.length
+    for (const [bId, bValue] of b) {
+      if (aValue !== bValue) continue
+      rows.push({ aId, aValue, bId, bValue })
+      matched.add(bId)
+    }
+    if (rows.length === count && (kind === `left` || kind === `full`))
+      rows.push({ aId, aValue, bId: null, bValue: null })
+  }
+  if (kind === `right` || kind === `full`)
+    for (const [bId, bValue] of b)
+      if (!matched.has(bId)) rows.push({ aId: null, aValue: null, bId, bValue })
+  return sortRows(rows)
+}
+
+function seededRows(history: Publication) {
   const rows = { A: new Map<number, number>(), B: new Map<number, number>() }
   for (const write of history.seed) applyWrite(rows[write.source], write)
   return rows
 }
 
-// The model: start from the seed, replay each transaction's writes, then full
-// join A and B.
-export function model(history: History): Expected {
+// Replay the source writes and recompute only at transaction boundaries.
+export function model(history: Publication): Expected {
   const rows = seededRows(history)
-  const start = fullJoin(rows.A, rows.B)
+  const recompute = () =>
+    `kind` in history
+      ? joinByValue(rows.A, rows.B, history.kind)
+      : fullJoin(rows.A, rows.B)
+  const start = recompute()
   let previous = JSON.stringify(start)
   const transactions = history.transactions.map((writes) => {
     for (const write of writes) applyWrite(rows[write.source], write)
-    const joined = fullJoin(rows.A, rows.B)
+    const joined = recompute()
     const changed = JSON.stringify(joined) !== previous
     previous = JSON.stringify(joined)
     return { rows: joined, changed }
@@ -349,21 +393,26 @@ function batchRecorder() {
 // `splitOpening` is a mutant: it applies the first transaction's writes in
 // one `mutate()` call each, as a reader that publishes per write would.
 export async function driver(
-  history: History,
+  history: Publication,
   observe: (checkpoint: string, value: unknown) => void,
   splitOpening = false,
 ): Promise<void> {
-  for (const state of transactionStates(history)) observe(`reach`, state)
-  const deferredStart = deferredStarts.find((path) => path === history.joined)
+  const direct = `kind` in history
+  if (!direct)
+    for (const state of transactionStates(history)) observe(`reach`, state)
+  const joinedPath = direct ? `standalone` : history.joined
+  const deferredStart = deferredStarts.find((path) => path === joinedPath)
   const seeded = seededRows(history)
   const client = new DbClient()
   const A = sourceCollection(`A`, seeded.A)
   const B = sourceCollection(`B`, seeded.B)
-  const inner = liveQueryCollection(history.inner, client, `inner-a`, (q) =>
-    q.from({ a: A }).select(({ a }) => ({ id: a.id, value: a.value })),
-  )
+  const inner = direct
+    ? built(A)
+    : liveQueryCollection(history.inner, client, `inner-a`, (q) =>
+        q.from({ a: A }).select(({ a }) => ({ id: a.id, value: a.value })),
+      )
   const right =
-    history.shape === `diamond`
+    !direct && history.shape === `diamond`
       ? liveQueryCollection(history.inner, client, `inner-b`, (q) =>
           q.from({ b: B }).select(({ b }) => ({ id: b.id, value: b.value })),
         )
@@ -373,8 +422,9 @@ export async function driver(
       .from({ a })
       .join(
         { b },
-        ({ a: left, b: other }: any) => eq(left.id, other.id),
-        `full`,
+        ({ a: left, b: other }: any) =>
+          direct ? eq(left.value, other.value) : eq(left.id, other.id),
+        direct ? history.kind : `full`,
       )
       .select(({ a: left, b: other }: any) => ({
         aId: left.id,
@@ -444,7 +494,7 @@ export async function driver(
   try {
     if (deferredStart === undefined) {
       const reader = liveQueryCollection(
-        history.joined as Construction,
+        joinedPath as Construction,
         client,
         `joined`,
         query,
@@ -528,7 +578,7 @@ export async function driver(
     await joined?.cleanup()
     await trigger?.trigger.cleanup()
     if (right.collection !== B) await right.collection.cleanup()
-    await inner.collection.cleanup()
+    if (!direct) await inner.collection.cleanup()
     await A.cleanup()
     await B.cleanup()
   }
@@ -559,11 +609,12 @@ const thrownDifference = `a throw from the reader's start or the transaction`
 // the join of the seed. How many batches carry those rows is not part of the
 // law. A reader that starts in the first transaction has no such checkpoint.
 function checkStart(
-  history: History,
+  history: Publication,
   trace: ReadonlyArray<Observation>,
   start: Array<JoinedRow>,
 ): Verdict | undefined {
-  if (history.joined === `preload-in-transaction`) return undefined
+  if (!(`kind` in history) && history.joined === `preload-in-transaction`)
+    return undefined
   const law = atomicPublicationLaw
   const actual = trace.find((entry) => entry.checkpoint === `start`)?.value as
     Reading | undefined
@@ -591,7 +642,7 @@ function checkStart(
 }
 
 export function check(
-  history: History,
+  history: Publication,
   trace: ReadonlyArray<Observation>,
   expected: Expected,
 ): Verdict {
@@ -702,5 +753,30 @@ export function withLostMatch(
       0,
       maxTransactions,
     ),
+  }
+}
+
+// Keep the generated suffix and vary the starting value. A second A row
+// enters the destination before or after the original pair moves there.
+export function withMovingPair(
+  generated: ValueJoin,
+  kind: ValueJoin[`kind`],
+  insertFirst: boolean,
+): ValueJoin {
+  const from = generated.seed[0]?.value ?? 0
+  const to = from === 0 ? 1 : 0
+  const seed: Array<Write> = [
+    { source: `A`, key: 1, value: from },
+    { source: `B`, key: 1, value: from },
+  ]
+  const move: Array<Write> = seed.map((write) => ({ ...write, value: to }))
+  const insert: Write = { source: `A`, key: 2, value: to }
+  return {
+    kind,
+    seed,
+    transactions: [
+      insertFirst ? [insert, ...move] : [...move, insert],
+      ...generated.transactions,
+    ].slice(0, maxTransactions),
   }
 }

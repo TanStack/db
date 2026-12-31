@@ -101,7 +101,13 @@
  * compares them with the model once the readers have started and when each
  * transaction's `tx.mutate()` call returns.
  *
- * Limits: one transaction that never commits (it rolls back at the end), so
+ * A direct reader also joins on a mutable value. The same pair of source
+ * IDs can still match after both values move, even when another row has
+ * already entered the destination. The public key stays the same, but the
+ * reader must publish the new values. The direct histories check all four
+ * join types against a nested loop at the same checkpoints.
+ *
+ * Limits for nested readers: one transaction that never commits (it rolls back at the end), so
  * the check runs after each history transaction's `mutate()` call and not
  * after a commit; ready local source Collections; one level of live-query
  * nesting; two keys; and a full join. The deferred paths follow the steps of
@@ -122,15 +128,19 @@ import {
   diamondReaderFirstState,
   driver,
   historyArb,
+  joinKinds,
   lostMatchStates,
   model,
   readerFirstStates,
+  valueJoinArb,
   withLostMatch,
+  withMovingPair,
   withReaderFirstOpening,
 } from './live-query-dependency-publication-oracle.js'
 import type {
   Expected,
   History,
+  ValueJoin,
 } from './live-query-dependency-publication-oracle.js'
 
 describe(`live-query dependency publication`, () => {
@@ -228,4 +238,84 @@ describe(`live-query dependency publication`, () => {
       },
     ],
   })
+})
+
+// A moved pair is identified by its source IDs across both snapshots.
+// A newly matched pair by itself cannot expose an obsolete value.
+const movingPair = (kind: ValueJoin[`kind`]) =>
+  `${kind} join retains a pair across a change of join value`
+
+oracleProperty<ValueJoin, Expected>({
+  id: `live-query-dependency.join-value`,
+  law: {
+    statement: `After each optimistic transaction, a joined live-query Collection and Effect publish the same rows as a fresh join, with at most one change batch and exactly one when the result changes.`,
+    authority: `Joins and composite result keys in docs/guides/live-queries.md, #628 and publication law 9 of src/query/live/ARCHITECTURE.md.`,
+    limits: `Two local sources with two IDs each, two join values, direct inner, left, right and full equality joins with default keys. Checked after preload and each mutate() before settlement.`,
+  },
+  owns: [
+    `src/query/live/graph-scheduler.ts`,
+    `src/query/live/collection-config-builder.ts#accumulateChanges`,
+    `src/query/effect.ts#accumulateEffectChanges`,
+  ],
+  histories: {
+    arbitrary: valueJoinArb,
+    runs: 40,
+    fixedSeeds: [2530],
+    states: joinKinds.map(movingPair),
+    fixed: [
+      {
+        name: `a second row enters the destination before the pair moves`,
+        history: withMovingPair(
+          { kind: `inner`, seed: [], transactions: [] },
+          `inner`,
+          true,
+        ),
+      },
+    ],
+    constructed: joinKinds.flatMap((kind) =>
+      [true, false].map((first) => ({
+        name: `${kind} pair moves ${first ? `after` : `before`} the insert`,
+        enters: [movingPair(kind)],
+        build: (generated: ValueJoin) => withMovingPair(generated, kind, first),
+      })),
+    ),
+  },
+  reached: ({ kind }, _trace, expected) => {
+    let previous = expected.start
+    for (const { rows } of expected.transactions) {
+      for (const { aId, bId, aValue } of previous) {
+        if (
+          aId !== null &&
+          bId !== null &&
+          rows.some(
+            (row) =>
+              row.aId === aId && row.bId === bId && row.aValue !== aValue,
+          )
+        )
+          return [movingPair(kind)]
+      }
+      previous = rows
+    }
+    return []
+  },
+  model,
+  driver,
+  check,
+  calibrations: [
+    {
+      name: `a reader that retains the starting rows`,
+      law: atomicPublicationLaw,
+      history: { constructed: `inner pair moves after the insert` },
+      difference: `the joined rows`,
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === `transaction 0`
+            ? {
+                ...entry,
+                value: trace.find((x) => x.checkpoint === `start`)!.value,
+              }
+            : entry,
+        ),
+    },
+  ],
 })

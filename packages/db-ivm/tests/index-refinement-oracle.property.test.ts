@@ -4,7 +4,7 @@
  * This oracle owns the promise that an `Index` holds the summed multiplicity
  * of each value under each key, checked on its `get`, `has`, and presence reads
  * after every addition. It owns the `Index` constructor, `addValue`, `append`,
- * `get`, and `has` in `src/indexes.ts`, `equalHashValues`,
+ * `applyJoinDelta`, `get`, and `has` in `src/indexes.ts`, `equalHashValues`,
  * `compareHashValues`, and `objectParts` in `src/hashing/hash.ts`, and
  * `src/operators/join.ts#join`.
  *
@@ -67,7 +67,11 @@
  * `legal operations complete`.
  *
  * History grammar: `ivm.index-refinement` keeps the original twelve-addition
- * two-key grammar. `ivm.index-bucket-promotion` adds up to twenty-four signed
+ * two-key grammar. The join route applies the same signed additions one
+ * at a time as join deltas to a default Index. The same entry and presence
+ * checks apply, including membership in getPresenceKeys after cancellation.
+ * The incrementalization oracle checks whole batches and the joined rows.
+ * `ivm.index-bucket-promotion` adds up to twenty-four signed
  * additions (including zero multiplicity) across mixed and single-bucket
  * concentrated histories so generated runs and constructed histories both
  * exercise small linear buckets (`small-bucket`, <= 2 entries), hash-promoted
@@ -258,7 +262,7 @@ function scalarIdentity(value: Prefix): string {
 // `default` is `new Index()` with no options, as `join` builds its indexes:
 // the constructor's defaults, structural identity with presence tracked, are
 // part of the contract.
-type Mode = `structural` | `prefixIdentity` | `untracked` | `default`
+type Mode = `structural` | `prefixIdentity` | `untracked` | `default` | `join`
 
 function identity(value: Value, mode: Mode = `structural`): string {
   if (!Array.isArray(value)) return scalarIdentity(value)
@@ -443,6 +447,8 @@ function indexExpectations(
     expected.set(`${mode}: map allocations`, {
       mapAllocations:
         (mode === `untracked` ? 1 : 2) +
+        // One temporary bucket Map per staged key, with no presence Map.
+        (mode === `join` ? additions.length : 0) +
         expectedPromotions(additions, mode) +
         expectedPrefixLevels(additions, mode),
     })
@@ -604,7 +610,7 @@ function driveIndex(
     mapCounter.allocations = 0
     mapCounter.counting = true
     const index =
-      mode === `default`
+      mode === `default` || mode === `join`
         ? new Index<string, Value>()
         : new Index<string, Value>({
             prefixIdentity: mode === `prefixIdentity`,
@@ -614,7 +620,9 @@ function driveIndex(
     const mixedReach = new RealMap<string, MixedPrefixReach>()
     for (const [step, addition] of additions.entries()) {
       mapCounter.counting = true
-      index.addValue(addition.key, [addition.value, addition.multiplicity])
+      const entry: [Value, number] = [addition.value, addition.multiplicity]
+      if (mode === `join`) index.applyJoinDelta(addition.key, [entry])
+      else index.addValue(addition.key, entry)
       mapCounter.counting = false
       for (const key of [`k1`, `k2`]) {
         const rawEntries = index.get(key)
@@ -2887,6 +2895,7 @@ describe(`Index refinement oracle`, () => {
     },
     owns: [
       `src/indexes.ts#Index.constructor`,
+      `src/indexes.ts#Index.applyJoinDelta`,
       `src/indexes.ts#Index.addValue`,
       `src/indexes.ts#Index.get`,
       `src/indexes.ts#Index.has`,
@@ -2902,11 +2911,12 @@ describe(`Index refinement oracle`, () => {
         `prefixIdentity`,
         `untracked`,
         `default`,
+        `join`,
       ]),
     driver: (additions, observe) =>
       driveIndex(
         additions,
-        [`structural`, `prefixIdentity`, `untracked`, `default`],
+        [`structural`, `prefixIdentity`, `untracked`, `default`, `join`],
         observe,
         false,
       ),

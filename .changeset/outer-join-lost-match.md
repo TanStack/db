@@ -3,4 +3,4 @@
 '@tanstack/db': patch
 ---
 
-Keep the updated row in live queries and Effects when one optimistic transaction changes that row and deletes its last match. LEFT, RIGHT and FULL joins could previously show the old value until another change arrived.
+Keep live queries and Effects up to date when one optimistic transaction changes both sides of a join. INNER, LEFT, RIGHT and FULL joins could show old values when a matching pair moved to a new join key. Outer joins could also show the previous value of a row updated as its last match was deleted.
