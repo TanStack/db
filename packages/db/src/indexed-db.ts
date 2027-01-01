@@ -695,10 +695,13 @@ export function indexedDBCollectionOptions(
     collection = params.collection
     let channel: BroadcastChannel | undefined
     // fail() ends this sync run's reporting, so stop listening for changes.
-    // Core ignores a later fail() in the same run.
+    // Core ignores a later fail() in the same run. Clearing the shared
+    // reference lets a later persisted write notify peers through a
+    // send-only channel instead of posting to this closed one.
     const fail = (error: unknown) => {
       if (activeSync !== params) return
       channel?.close()
+      broadcastChannel = undefined
       params.fail(error)
     }
     const retire = () => {
