@@ -18,16 +18,19 @@
  * index expression and in a partial-index WHERE clause, so the stored SQL
  * must stay subquery-free. A pattern that ends in an odd backslash run is
  * still a legal pattern: the local evaluator treats that backslash as a
- * literal, and the stored index must accept the same pattern. The same
- * predicate, compiled for a query, returns the stored row exactly when that
- * pattern matches the row.
+ * literal, and the stored index SQL must match a row whose title ends in
+ * that backslash. The public query returns each stored row exactly when the
+ * pattern matches that row.
  *
  * Authority: SQLite's rule that index expressions and partial-index predicates
  * cannot contain subqueries, and the LIKE contract that a trailing backslash
  * is a literal backslash.
  *
  * Model: success is the index row existing in `sqlite_master`. The SQL check
- * rejects a `SELECT` subquery. It does not reimplement pattern normalization.
+ * rejects a `SELECT` subquery. The stored index expression, or the stored
+ * partial-index predicate, is evaluated by SQLite against a row whose title
+ * is `ab\`. The expected match is the independent LIKE model, not the
+ * production normalizer.
  *
  * Grammar: LIKE and ILIKE; expression index and partial index; patterns with
  * no trailing backslash, an even trailing run, and an odd trailing run.
@@ -123,15 +126,23 @@ function referenceLike(
   return matched[tokens.length]![searchValue.length]!
 }
 
+const storedRows = [
+  { key: `row`, title: `ab` },
+  { key: `slash`, title: `ab\\` },
+] as const
+
 function modelLikeIndex(history: LikeIndexCase) {
   const pattern = patternOf(history)
   const trailing = trailingBackslashCount(pattern)
+  const caseInsensitive = history.operator === `ilike`
   return {
     created: true,
     subquery: false,
-    keys: referenceLike(`ab`, pattern, history.operator === `ilike`)
-      ? [`row`]
-      : [],
+    sqlMatch: referenceLike(`ab\\`, pattern, caseInsensitive),
+    keys: storedRows
+      .filter((row) => referenceLike(row.title, pattern, caseInsensitive))
+      .map((row) => row.key)
+      .sort(),
     requiredStates: [
       history.operator,
       history.partial ? `partial index` : `expression index`,
@@ -161,13 +172,11 @@ async function driveLikeIndex(
     term: 1,
     seq: 1,
     rowVersion: 1,
-    mutations: [
-      {
-        type: `insert`,
-        key: `row`,
-        value: { id: `row`, title: `ab` },
-      },
-    ],
+    mutations: storedRows.map((row) => ({
+      type: `insert` as const,
+      key: row.key,
+      value: { id: row.key, title: row.title },
+    })),
   })
 
   const predicate = JSON.stringify({
@@ -200,6 +209,7 @@ async function driveLikeIndex(
   observe(`index created`, error === null && sql !== undefined)
   observe(`index sql`, sql ?? error)
   observe(`subquery`, sql !== undefined && /\bSELECT\b/i.test(sql))
+  observe(`sql match`, evaluateStoredLikeSql(database, sql, history.partial))
   let keys: Array<string> | string
   try {
     const rows = await adapter.loadSubset(target, {
@@ -228,6 +238,33 @@ async function driveLikeIndex(
   database.close()
 }
 
+function evaluateStoredLikeSql(
+  database: InstanceType<typeof DatabaseSync>,
+  sql: string | undefined,
+  partial: boolean,
+): boolean | string {
+  if (sql === undefined) return `missing index sql`
+  const table = database
+    .prepare(
+      `SELECT table_name AS name FROM collection_registry WHERE collection_id = ?`,
+    )
+    .get(`like-index`) as { name: string } | undefined
+  if (table === undefined) return `missing collection table`
+  const predicate = partial
+    ? sql.slice(sql.search(/\bWHERE\b/i) + 5).trim()
+    : sql.slice(sql.indexOf(`(`)).trim()
+  try {
+    const row = database
+      .prepare(
+        `SELECT (${predicate}) AS matched FROM "${table.name}" WHERE json_extract(value, '$.title') = ?`,
+      )
+      .get(`ab\\`) as { matched: number | null } | undefined
+    return row?.matched === 1
+  } catch (caught) {
+    return caught instanceof Error ? caught.message : String(caught)
+  }
+}
+
 function checkLikeIndex(
   _history: LikeIndexCase,
   trace: ReadonlyArray<Observation>,
@@ -247,6 +284,14 @@ function checkLikeIndex(
       `subquery`,
       `the stored index SQL contains a subquery`,
       `LIKE index SQL`,
+    )
+  }
+  const sqlMatch = trace.find(({ checkpoint }) => checkpoint === `sql match`)
+  if (sqlMatch?.value !== expected.sqlMatch) {
+    return violation(
+      `sql match`,
+      `the stored LIKE index SQL did not match the backslash row`,
+      `LIKE index SQL match`,
     )
   }
   const keys = trace.find(({ checkpoint }) => checkpoint === `query keys`)
@@ -275,7 +320,7 @@ describe(`SQLite persisted LIKE index`, () => {
   oracleProperty({
     id: `sqlite-persistence.like-index`,
     law: {
-      statement: `A persisted LIKE or ILIKE expression index, and a partial index whose predicate is LIKE or ILIKE, is created with subquery-free SQL, including when the pattern ends in an odd backslash run. The same predicate returns the stored row exactly when the pattern matches it.`,
+      statement: `A persisted LIKE or ILIKE expression index, and a partial index whose predicate is LIKE or ILIKE, is created with subquery-free SQL, including when the pattern ends in an odd backslash run. SQLite evaluates that stored SQL against a row whose title ends in a backslash, and the public query returns each stored row exactly when the pattern matches it.`,
       authority: `SQLite prohibits subqueries in index expressions and partial-index WHERE clauses. The LIKE contract treats a trailing backslash as a literal.`,
       limits: `Node node:sqlite; LIKE and ILIKE string-literal patterns; no planner-use claim.`,
     },
@@ -371,10 +416,32 @@ describe(`SQLite persisted LIKE index`, () => {
         name: `query drops the matching row`,
         law: `LIKE query keys`,
         corrupt: (trace, history) =>
-          referenceLike(`ab`, patternOf(history), history.operator === `ilike`)
+          storedRows.some((row) =>
+            referenceLike(
+              row.title,
+              patternOf(history),
+              history.operator === `ilike`,
+            ),
+          )
             ? trace.map((entry) =>
                 entry.checkpoint === `query keys`
                   ? { ...entry, value: [] }
+                  : entry,
+              )
+            : undefined,
+      },
+      {
+        name: `stored SQL misses the backslash row`,
+        law: `LIKE index SQL match`,
+        corrupt: (trace, history) =>
+          referenceLike(
+            `ab\\`,
+            patternOf(history),
+            history.operator === `ilike`,
+          )
+            ? trace.map((entry) =>
+                entry.checkpoint === `sql match`
+                  ? { ...entry, value: false }
                   : entry,
               )
             : undefined,

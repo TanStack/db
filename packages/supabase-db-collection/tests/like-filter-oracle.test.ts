@@ -7,9 +7,9 @@
  *
  * ```ts
  * subsetParamsToSearch({ where: like(ref('name'), 'abc\\') })
- *   // → the decoded filter value is 'abc\\\\', so PostgreSQL can read the trailing backslash as a literal
+ *   // → the raw filter value is 'abc\\\\', so PostgreSQL can read the trailing backslash as a literal
  * subsetParamsToSearch({ where: like(ref('name'), 'abc\\\\') })
- *   // → the decoded filter value stays 'abc\\\\'
+ *   // → the raw filter value stays 'abc\\\\'
  * ```
  *
  * Law: a pushable LIKE or ILIKE pattern is sent to PostgREST as that pattern,
@@ -22,9 +22,9 @@
  * PostgreSQL's default LIKE escape, which errors on a dangling escape.
  *
  * Model: count the trailing backslashes of the input pattern. The expected
- * decoded value is the pattern, plus one backslash when that count is odd.
- * Decoding reverses PostgREST quoting and does not call the production
- * renderer.
+ * raw scalar is the pattern, plus one backslash when that count is odd.
+ * Top-level PostgREST scalars stay unquoted, so the check compares the raw
+ * suffix and does not decode group quoting.
  *
  * Grammar: LIKE, ILIKE, and equality; patterns with letters, `%`, `_`, an
  * empty stem, and trailing backslash runs of length 0 through 3. Equality
@@ -63,20 +63,6 @@ function trailingBackslashCount(pattern: string): number {
 
 function closedPattern(pattern: string): string {
   return trailingBackslashCount(pattern) % 2 === 1 ? `${pattern}\\` : pattern
-}
-
-function decodeFilterValue(raw: string): string {
-  if (!(raw.startsWith(`"`) && raw.endsWith(`"`) && raw.length >= 2)) return raw
-  let decoded = ``
-  for (let index = 1; index < raw.length - 1; index++) {
-    if (raw[index] === `\\` && index + 1 < raw.length - 1) {
-      decoded += raw[index + 1]
-      index++
-    } else {
-      decoded += raw[index]
-    }
-  }
-  return decoded
 }
 
 function modelLikeFilter(history: LikeFilterCase) {
@@ -125,7 +111,7 @@ function driveLikeFilter(
   observe(
     `filter value`,
     raw !== null && raw.startsWith(prefix)
-      ? decodeFilterValue(raw.slice(prefix.length))
+      ? raw.slice(prefix.length)
       : null,
   )
   observe(`reach`, history.operator)
