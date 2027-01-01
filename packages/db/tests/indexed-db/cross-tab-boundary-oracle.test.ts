@@ -336,7 +336,10 @@ oracleProperty({
   check: forwardAssertionJudgment,
 })
 
-async function activeReceiverAbort(write: 'insert' | 'clear' | 'import') {
+async function activeReceiverAbort(
+  write: 'insert' | 'clear' | 'import',
+  observe: (checkpoint: string, value: unknown) => void,
+) {
   await withHarness(async (h) => {
     const writer = await h.open()
     const descriptor = await h.connect()
@@ -357,6 +360,7 @@ async function activeReceiverAbort(write: 'insert' | 'clear' | 'import') {
     expect(receipt.status).toBe('fulfilled')
     // After the first ready a receiver failure stops sync but keeps status.
     expect(record.statuses).toContain('sync-error')
+    observe(`reach`, `receiver-failed-after-first-ready`)
     expect(receiver.status).toBe('ready')
     expect(receiver.health.error).toBeTruthy()
     expect(receiver.health.failureReason).toBeNull()
@@ -408,7 +412,10 @@ oracleProperty({
     'src/indexed-db.ts#createIndexedDB',
     'src/indexed-db.ts#indexedDBCollectionOptions',
   ],
-  histories: ['insert', 'clear', 'import'] as const,
+  histories: {
+    enumerated: ['insert', 'clear', 'import'] as const,
+    states: [`receiver-failed-after-first-ready`],
+  },
   label: (write) =>
     `reports an active receiver abort and a later ${write} settles and notifies peers`,
   resolve: (write) => ({ write }),
@@ -418,7 +425,7 @@ oracleProperty({
       `indexeddb.boundary-active-abort`,
       plan,
       observe,
-      () => activeReceiverAbort(plan.write),
+      () => activeReceiverAbort(plan.write, observe),
     ),
   check: forwardAssertionJudgment,
 })
