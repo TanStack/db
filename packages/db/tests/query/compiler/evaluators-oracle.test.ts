@@ -222,6 +222,17 @@ function isPercentCollision({ value, pattern }: LikeCase): boolean {
   )
 }
 
+function hasUnescapedWildcard(pattern: string): boolean {
+  for (let index = 0; index < pattern.length; index++) {
+    if (pattern[index] === `\\`) {
+      if (index + 1 < pattern.length) index++
+      continue
+    }
+    if (pattern[index] === `%` || pattern[index] === `_`) return true
+  }
+  return false
+}
+
 function escapeKinds(pattern: string): Set<string> {
   const kinds = new Set<string>()
   for (let index = 0; index < pattern.length; index++) {
@@ -267,12 +278,9 @@ function driveLike(
     new Value(history.value),
     new Value(history.pattern),
   ])
-  let actual: unknown
-  try {
-    actual = compileExpression(expr)({})
-  } catch (error) {
-    actual = error
-  }
+  // A thrown value is not a return. Letting it propagate keeps throw null
+  // distinct from return null.
+  const actual = compileExpression(expr)({})
   observe(`evaluation returned`, actual)
   observe(
     `reach`,
@@ -289,8 +297,8 @@ function driveLike(
     for (const kind of escapeKinds(history.pattern)) observe(`reach`, kind)
   if (
     typeof history.pattern === `string` &&
-    history.pattern.includes(`\\`) &&
-    (history.pattern.includes(`%`) || history.pattern.includes(`_`))
+    escapeKinds(history.pattern).size > 0 &&
+    hasUnescapedWildcard(history.pattern)
   )
     observe(`reach`, `mixed wildcard and escape`)
   if (typeof history.value !== `string` || typeof history.pattern !== `string`)
