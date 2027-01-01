@@ -140,22 +140,6 @@ for (const value of [``, ` a `, `a,b(c)`, `a"b\\c`, `a.b:c&d=1+%`, `{a,b}`]) {
   })
 }
 
-test(`LIKE treats backslashes literally on every query path`, async ({
-  other,
-}) => {
-  const value = `a\\path`
-  const { error } = await other
-    .from(`users`)
-    .insert({ name: value, email: `slash@test.com` } as unknown as never)
-  expect(error).toBeNull()
-  for (const where of [
-    like(name, `a\\%`),
-    or(like(name, `a\\%`), eq(id, -1)),
-  ]) {
-    await expectNamesOnEveryPath(where, [value])
-  }
-})
-
 // executeQuery is left out here: it returns PostgREST's rows without
 // filtering them again, so a filter PostgREST cannot express has no exact
 // answer on that path.

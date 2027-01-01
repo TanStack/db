@@ -86,6 +86,18 @@ export const quoteValue = (value: unknown): string => {
 
 const SCALAR_OPERATORS = ['eq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike']
 
+function closeTrailingLikeEscape(pattern: string): string {
+  let trailing = 0
+  for (
+    let index = pattern.length - 1;
+    index >= 0 && pattern[index] === '\\';
+    index--
+  ) {
+    trailing++
+  }
+  return trailing % 2 === 1 ? `${pattern}\\` : pattern
+}
+
 function renderComparison(
   expr: Expression,
   quoteScalars: boolean,
@@ -131,7 +143,7 @@ function renderComparison(
     }
   }
   if (!SCALAR_OPERATORS.includes(expr.name)) return null
-  let value = right.value
+  const value = right.value
   if (
     options.localTextRanges &&
     typeof value === 'string' &&
@@ -140,15 +152,22 @@ function renderComparison(
     return null
   }
   if (expr.name === 'like' || expr.name === 'ilike') {
-    // TanStack uses SQL %/_ wildcards, but treats * and backslashes literally.
-    // PostgREST always rewrites * to %, so such patterns cannot be pushed.
+    // TanStack uses SQL %/_ wildcards and PostgreSQL's default backslash
+    // escape. PostgREST always rewrites * to %, so such patterns cannot be
+    // pushed. Backslashes stay in the pattern so Postgres can honor \% \_ \\.
     if (typeof value !== 'string' || value.includes('*')) return null
-    value = value.replace(/\\/g, '\\\\')
   }
+  // PostgreSQL rejects a LIKE pattern that ends in an unescaped backslash.
+  // The local evaluator treats that trailing backslash as a literal, so close
+  // an odd trailing run before the pattern is sent.
+  const rendered =
+    (expr.name === 'like' || expr.name === 'ilike') && typeof value === 'string'
+      ? closeTrailingLikeEscape(value)
+      : value
   return {
     column,
     operator: expr.name,
-    value: quoteScalars ? quoteValue(value) : toScalarString(value),
+    value: quoteScalars ? quoteValue(rendered) : toScalarString(rendered),
   }
 }
 

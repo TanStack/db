@@ -75,16 +75,17 @@ gt(user.createdAt, new Date('2024-01-01'))
 
 ### like(left, right) -> BasicExpression\<boolean\>
 
-Case-sensitive string pattern matching. Use `%` as wildcard.
+Case-sensitive string pattern matching. `%` matches any sequence and `_` matches one character. A backslash escapes `%`, `_`, and itself.
 
 ```ts
 like(user.name, 'John%') // starts with John
 like(user.email, '%@corp.com') // ends with @corp.com
+like(user.title, '%100\\%%') // contains the literal text 100%
 ```
 
 ### ilike(left, right) -> BasicExpression\<boolean\>
 
-Case-insensitive string pattern matching.
+Case-insensitive string pattern matching. The same wildcards and backslash escapes apply.
 
 ```ts
 ilike(user.email, '%@gmail.com')

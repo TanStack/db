@@ -865,6 +865,7 @@ lte(user.age, 65)   // less than or equal
 // String matching
 like(user.name, 'John%')    // case-sensitive pattern matching
 ilike(user.name, 'john%')   // case-insensitive pattern matching
+like(user.title, '%100\\%%') // match a literal % ; \_ and \\ are also literal
 
 // Array membership
 inArray(user.id, [1, 2, 3])
@@ -2840,10 +2841,11 @@ inArray(user.role, ['admin', 'moderator'])
 ```
 
 #### `like(value, pattern)`, `ilike(value, pattern)`
-String pattern matching:
+String pattern matching. `%` matches any sequence and `_` matches one character. A backslash escapes `%`, `_`, and itself, as in PostgreSQL's default `LIKE` escape. A trailing backslash is a literal backslash:
 ```ts
 like(user.name, 'John%')    // Case-sensitive
 ilike(user.email, '%@gmail.com')  // Case-insensitive
+like(user.title, '%100\\%%')  // matches titles containing the literal text 100%
 ```
 
 #### `isUndefined(value)`, `isNull(value)`

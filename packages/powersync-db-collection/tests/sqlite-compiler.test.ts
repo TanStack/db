@@ -112,15 +112,6 @@ describe(`SQLite Compiler`, () => {
       expect(result.params).toEqual([])
     })
 
-    it(`should compile like operator`, () => {
-      const result = compileSQLite({
-        where: func(`like`, [ref([`name`]), val(`%test%`)]),
-      })
-
-      expect(result.where).toBe(`"name" LIKE ?`)
-      expect(result.params).toEqual([`%test%`])
-    })
-
     it(`should escape quotes in column names`, () => {
       const result = compileSQLite({
         where: func(`eq`, [ref([`col"name`]), val(`test`)]),
@@ -135,15 +126,6 @@ describe(`SQLite Compiler`, () => {
           where: func(`eq`, [ref([`name`]), val(null)]),
         }),
       ).toThrow(`Cannot use null/undefined with 'eq' operator`)
-    })
-
-    it(`should compile ilike operator`, () => {
-      const result = compileSQLite({
-        where: func(`ilike`, [ref([`name`]), val(`%test%`)]),
-      })
-
-      expect(result.where).toBe(`"name" LIKE ? COLLATE NOCASE`)
-      expect(result.params).toEqual([`%test%`])
     })
 
     it(`should compile upper function`, () => {

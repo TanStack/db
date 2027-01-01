@@ -193,7 +193,7 @@ Most query operations are translated to PostgREST filters and run server-side. A
 | `LIMIT`                                                                               | Pushed when PostgREST can apply the filter and ordering for the window.                                                                                                                                                                                                                         |
 | `JOIN`                                                                                | Each table is fetched separately. The join key is pushed as an `in` filter on the second query.                                                                                                                                                          |
 
-`like` and `ilike` use TanStack's SQL wildcards: `%` matches any sequence and `_` matches one character (for example, `ilike(user.name, '%alice%')`). Patterns containing a literal `*` are evaluated client-side because PostgREST interprets `*` as a wildcard. Filter values containing commas, parentheses, quotes, or backslashes are escaped automatically.
+`like` and `ilike` use TanStack's SQL wildcards: `%` matches any sequence and `_` matches one character (for example, `ilike(user.name, '%alice%')`). A backslash escapes `%`, `_`, and itself, matching PostgreSQL's default `LIKE` escape, so `like(title, '%100\\%%')` matches a literal `100%`. Patterns containing a literal `*` are evaluated client-side because PostgREST interprets `*` as a wildcard. Filter values containing commas, parentheses, quotes, or backslashes are escaped automatically.
 
 ### Evaluated client-side
 
