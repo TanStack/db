@@ -834,14 +834,11 @@ export class CollectionConfigBuilder<
     sourceId: string,
   ): Promise<unknown> | undefined {
     const pending = this.collectionSources.flatMap((source) => {
-      const subscription = this.subscriptions[source.sourceId]
-      // A replay whose completion already settled cannot be waited on.
-      return source.sourceId !== sourceId &&
-        source.collection === collection &&
-        subscription?.hasTruncateReplayWork &&
-        subscription.pendingTruncateReplacement
-        ? [subscription.pendingTruncateReplacement]
-        : []
+      const work =
+        source.sourceId !== sourceId && source.collection === collection
+          ? this.subscriptions[source.sourceId]?.pendingTruncateReplayWork
+          : undefined
+      return work ? [work] : []
     })
     return pending.length > 0 ? Promise.allSettled(pending) : undefined
   }

@@ -24,6 +24,7 @@
  * load-subset-replay-refinement.test.ts, because their expectations were written
  * values, not a model.
  */
+import { isDeepStrictEqual } from 'node:util'
 import fc from 'fast-check'
 import { describe, expect } from 'vitest'
 import { createCollection } from '../../src/collection/index.js'
@@ -388,6 +389,9 @@ type OrderedReach = {
   includeDemandFailures: number
   siblingDemandFailures: number
   failedSiblingDemandFailures: number
+  // A sibling settles its own replay while another sibling whose replay
+  // already failed still has live work loading behind the shared barrier.
+  siblingSettlesDuringFailedSiblingWork: number
   // Lazy demand whose load threw while it started, inside its replay.
   thrownReplayDemands: number
   // A failed demand retires while another failure still holds its barrier.
@@ -1357,6 +1361,7 @@ async function checkScopedOrderedReplay(
     includeDemandFailures: 0,
     siblingDemandFailures: 0,
     failedSiblingDemandFailures: 0,
+    siblingSettlesDuringFailedSiblingWork: 0,
     thrownReplayDemands: 0,
     partialFailureRetirements: 0,
     preloadReplayFailures: 0,
@@ -1603,6 +1608,32 @@ async function checkScopedOrderedReplay(
               }
               await operations.commit()
               load.outcome = `ok`
+              const markerBarrier = barriers.get(`markers`)
+              if (
+                markerBarrier?.pending.has(load) &&
+                ![...markerBarrier.pending.keys()].some(
+                  (other) =>
+                    other !== load &&
+                    other.subscription === load.subscription &&
+                    !receiptOptions.get(other)?.signal?.aborted,
+                ) &&
+                ![...markerBarrier.failures.keys()].some(
+                  (failed) => failed.subscription === load.subscription,
+                ) &&
+                [...markerBarrier.pending.keys()].some(
+                  (other) =>
+                    other.subscription !== load.subscription &&
+                    !receiptOptions.get(other)?.signal?.aborted &&
+                    loads.some(
+                      (earlier) =>
+                        earlier.subscription === other.subscription &&
+                        earlier.outcome === `failed` &&
+                        earlier.markerTruncate === markerTruncates,
+                    ),
+                )
+              ) {
+                reach.siblingSettlesDuringFailedSiblingWork++
+              }
               // The load settles once its rows apply.
               settleParticipant(`markers`, load, options, true)
               recordLoaded(
@@ -3624,6 +3655,7 @@ const failedReplayStates = [
   `includeDemandFailures`,
   `siblingDemandFailures`,
   `failedSiblingDemandFailures`,
+  `siblingSettlesDuringFailedSiblingWork`,
   `thrownReplayDemands`,
   `partialFailureRetirements`,
   `requestErrorChecks`,
@@ -4152,14 +4184,58 @@ const failedReplayWitnesses: ReadonlyArray<ReplayWitness> = [
 // Five separately generated constructions retain the original minimum of
 // five histories for every failed-replay state, without counting fixed replays.
 function failedReplayConstructions() {
-  return failedReplayWitnesses.flatMap((witness) =>
-    Array.from({ length: 5 }, (_, index) => ({
-      name: `${witness.states.join(`, `)} premise ${index + 1}`,
-      enters: witness.states,
-      build: (generated: [Array<OrderedCommand>, OrderedScenario]) =>
-        varyReplayWitness(witness, generated, false),
-    })),
-  )
+  return [
+    ...failedReplayWitnesses.flatMap((witness) =>
+      Array.from({ length: 5 }, (_, index) => ({
+        name: `${witness.states.join(`, `)} premise ${index + 1}`,
+        enters: witness.states,
+        build: (generated: [Array<OrderedCommand>, OrderedScenario]) =>
+          varyReplayWitness(witness, generated, false),
+      })),
+    ),
+    {
+      name: `siblingSettlesDuringFailedSiblingWork premise`,
+      enters: [
+        `siblingSettlesDuringFailedSiblingWork` as const,
+        `heldPublicationChecks` as const,
+      ],
+      build: ([history, scenario]: [Array<OrderedCommand>, OrderedScenario]): [
+        Array<OrderedCommand>,
+        OrderedScenario,
+      ] => {
+        const salt =
+          history.find((command) => command.type === `move`)?.rank ??
+          scenario.limit
+        const rank = 1 + (salt % 9)
+        return [
+          [
+            { type: `hold` },
+            { type: `truncateMarkers` },
+            { type: `settle`, ok: true, keepHolding: true, newest: false },
+            { type: `settle`, ok: false, newest: true, keepHolding: true },
+            { type: `move`, id: 1, rank },
+            { type: `settle`, ok: false, newest: false, keepHolding: true },
+            { type: `mark`, id: 4, on: false },
+            { type: `settle`, ok: true, newest: true, keepHolding: true },
+            { type: `settle`, ok: true, keepHolding: true, newest: false },
+            { type: `settle`, ok: true, keepHolding: true, newest: false },
+          ],
+          {
+            ...scenario,
+            direction: `desc`,
+            offset: 0,
+            limit: 2,
+            ties: false,
+            peer: false,
+            joined: `some`,
+            markerMode: `on-demand`,
+            includes: true,
+            historyDuringPreload: false,
+          },
+        ]
+      },
+    },
+  ]
 }
 // The existing preload grammar can express both prefixes. Five constructions
 // for each preserve its minimum5; direction, ties and later commands still vary.
@@ -5162,6 +5238,7 @@ const registerOrderedWindowReplay = () => {
       includeDemandFailures: 0,
       siblingDemandFailures: 0,
       failedSiblingDemandFailures: 0,
+      siblingSettlesDuringFailedSiblingWork: 0,
       thrownReplayDemands: 0,
       partialFailureRetirements: 0,
       preloadReplayFailures: 0,
@@ -5185,6 +5262,7 @@ const registerOrderedWindowReplay = () => {
       `includeDemandFailures`,
       `siblingDemandFailures`,
       `failedSiblingDemandFailures`,
+      `siblingSettlesDuringFailedSiblingWork`,
       `thrownReplayDemands`,
       `partialFailureRetirements`,
       `preloadReplayFailures`,
@@ -5456,59 +5534,94 @@ const registerOrderedWindowReplay = () => {
     // errors are judged while a failed demand is still unloaded. Declared
     // reach: a subscription's load succeeds while a failure of that
     // subscription is still owed.
-    const heldRetryCase = fc
-      .tuple(
-        failedReplayScenario,
-        fc.constantFrom(`some` as const, `none` as const, `inner` as const),
+    const heldRetryInput = fc.tuple(
+      failedReplayScenario,
+      fc.constantFrom(`some` as const, `none` as const, `inner` as const),
+      fc.record({
+        type: fc.constant(`move` as const),
+        id: fc.integer({ min: 1, max: 5 }),
+        rank: fc.integer({ min: 1, max: 60 }),
+      }),
+      fc.oneof(
         fc.record({
           type: fc.constant(`move` as const),
           id: fc.integer({ min: 1, max: 5 }),
-          rank: fc.integer({ min: 1, max: 60 }),
+          rank: fc.integer({ min: -5, max: 99 }),
         }),
-        fc.oneof(
-          fc.record({
-            type: fc.constant(`move` as const),
-            id: fc.integer({ min: 1, max: 5 }),
-            rank: fc.integer({ min: -5, max: 99 }),
-          }),
-          fc.record({
-            type: fc.constant(`mark` as const),
-            id: fc.integer({ min: 1, max: 5 }),
-            on: fc.boolean(),
-          }),
-          fc.record({
-            type: fc.constant(`window` as const),
-            offset: fc.constantFrom(0 as const, 1 as const),
-            limit: fc.constantFrom(1 as const, 2 as const, 3 as const),
-          }),
-        ) as fc.Arbitrary<OrderedCommand>,
-        fc.array(orderedCommand, { maxLength: 3 }),
+        fc.record({
+          type: fc.constant(`mark` as const),
+          id: fc.integer({ min: 1, max: 5 }),
+          on: fc.boolean(),
+        }),
+        fc.record({
+          type: fc.constant(`window` as const),
+          offset: fc.constantFrom(0 as const, 1 as const),
+          limit: fc.constantFrom(1 as const, 2 as const, 3 as const),
+        }),
+      ) as fc.Arbitrary<OrderedCommand>,
+      fc.array(orderedCommand, { maxLength: 3 }),
+    )
+    const resolveHeldRetry = ([
+      scenario,
+      joined,
+      move,
+      change,
+      rest,
+    ]: GeneratedValue<typeof heldRetryInput>): [
+      Array<OrderedCommand>,
+      OrderedScenario,
+    ] => [
+      [
+        { type: `hold` },
+        { type: `truncateMarkers` },
+        { type: `settle`, ok: true, keepHolding: true, newest: false },
+        { type: `settle`, ok: false, newest: true, keepHolding: true },
+        move,
+        { type: `settle`, ok: false, newest: false, keepHolding: true },
+        change,
+        { type: `settle`, ok: true, newest: true, keepHolding: true },
+        ...rest,
+      ],
+      {
+        ...scenario,
+        limit: scenario.limit === 1 ? 2 : scenario.limit,
+        joined,
+        includes: true,
+        markerMode: `on-demand`,
+      },
+    ]
+    const heldRetryCase = heldRetryInput.map(resolveHeldRetry, (value) => {
+      if (!Array.isArray(value) || value.length !== 2)
+        throw new Error(`expected held retry case`)
+      const [history, scenario] = value as [
+        Array<OrderedCommand>,
+        OrderedScenario,
+      ]
+      if (
+        history.length < 8 ||
+        history[4]?.type !== `move` ||
+        (scenario.joined !== `some` &&
+          scenario.joined !== `none` &&
+          scenario.joined !== `inner`) ||
+        !scenario.includes ||
+        scenario.markerMode !== `on-demand` ||
+        scenario.limit === 1
       )
-      .map(
-        ([scenario, joined, move, change, rest]): [
-          Array<OrderedCommand>,
-          OrderedScenario,
-        ] => [
-          [
-            { type: `hold` },
-            { type: `truncateMarkers` },
-            { type: `settle`, ok: true, keepHolding: true, newest: false },
-            { type: `settle`, ok: false, newest: true, keepHolding: true },
-            move,
-            { type: `settle`, ok: false, newest: false, keepHolding: true },
-            change,
-            { type: `settle`, ok: true, newest: true, keepHolding: true },
-            ...rest,
-          ],
-          {
-            ...scenario,
-            limit: scenario.limit === 1 ? 2 : scenario.limit,
-            joined,
-            includes: true,
-            markerMode: `on-demand`,
-          },
-        ],
+        throw new Error(`not a held retry case`)
+      const input = [
+        scenario,
+        scenario.joined,
+        history[4],
+        history[6]!,
+        history.slice(8),
+      ] as GeneratedValue<typeof heldRetryInput>
+      if (
+        !heldRetryInput.canShrinkWithoutContext(input) ||
+        !isDeepStrictEqual(resolveHeldRetry(input), value)
       )
+        throw new Error(`not a held retry case`)
+      return input
+    })
     const failedReplayCase = fc.oneof(
       {
         weight: 3,
@@ -5665,6 +5778,41 @@ const registerOrderedWindowReplay = () => {
         fixedSeeds: [20261023],
         states: failedReplayStates,
         constructed: failedReplayConstructions(),
+        fixed: [
+          {
+            name: `keeps retained publication when sibling settles during failed sibling retry work`,
+            enters: [
+              `siblingSettlesDuringFailedSiblingWork`,
+              `heldPublicationChecks`,
+            ],
+            history: [
+              [
+                { type: `hold` },
+                { type: `truncateMarkers` },
+                { type: `settle`, ok: true, keepHolding: true, newest: false },
+                { type: `settle`, ok: false, newest: true, keepHolding: true },
+                { type: `move`, id: 1, rank: 1 },
+                { type: `settle`, ok: false, newest: false, keepHolding: true },
+                { type: `mark`, id: 4, on: false },
+                { type: `settle`, ok: true, newest: true, keepHolding: true },
+                { type: `settle`, ok: true, keepHolding: true, newest: false },
+                { type: `settle`, ok: true, keepHolding: true, newest: false },
+              ],
+              {
+                direction: `desc`,
+                offset: 0,
+                limit: 2,
+                ties: false,
+                peer: false,
+                joined: `some`,
+                markerMode: `on-demand`,
+                includes: true,
+                abortedMarkerLoads: `resolve`,
+                historyDuringPreload: false,
+              },
+            ],
+          },
+        ],
       },
       resolve: ([history, scenario]) => ({
         entries: [{ history, scenario }],
