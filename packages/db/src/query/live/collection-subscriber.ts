@@ -593,6 +593,7 @@ export class CollectionSubscriber<
         )
       if (pending) {
         this.collectionConfigBuilder.trackSubsetLoadOperationPromise(pending)
+        this.collectionConfigBuilder.trackOrderedLoadPromise(pending)
       }
     } catch (error) {
       if (!Object.is(subscription.lastError, error)) throw error

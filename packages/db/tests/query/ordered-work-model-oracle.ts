@@ -306,6 +306,8 @@ export const eagerRow = eagerRowOf(29)
 // The fixed regression uses the same constant object as the broad grammar.
 // This preserves its generated stream and lets the arbitrary admit the replay.
 export const deleteVisibleCommand = { type: `delete-visible` as const }
+export const refetchCommand = { type: `refetch` as const }
+export const answerCommand = { type: `answer` as const }
 
 export function eagerHistory(
   flipWeight: number,
@@ -313,7 +315,22 @@ export function eagerHistory(
 ): fc.Arbitrary<Array<EagerCommand>> {
   return fc.array(
     fc.oneof(
-      eagerRowOf(maxId).map((row) => ({ type: `upsert` as const, ...row })),
+      eagerRowOf(maxId).map(
+        (row) => ({ type: `upsert` as const, ...row }),
+        (command) => {
+          if (
+            typeof command !== `object` ||
+            command === null ||
+            (command as EagerCommand).type !== `upsert`
+          )
+            throw new Error(`Expected an upsert command`)
+          const { id, rank, eligible } = command as Extract<
+            EagerCommand,
+            { type: `upsert` }
+          >
+          return { id, rank, eligible }
+        },
+      ),
       fc.record({
         type: fc.constant(`delete` as const),
         id: fc.integer({ min: 0, max: maxId }),
@@ -335,8 +352,8 @@ export function eagerHistory(
       }),
       // Deletes the first visible row, so a repair runs on most histories.
       fc.constant(deleteVisibleCommand),
-      fc.constant({ type: `refetch` as const }),
-      fc.constant({ type: `answer` as const }),
+      fc.constant(refetchCommand),
+      fc.constant(answerCommand),
       fc.record({
         type: fc.constant(`move` as const),
         offset: fc.integer({ min: 0, max: 2 }),
@@ -426,11 +443,28 @@ export const eagerJoinedHistory: fc.Arbitrary<Array<EagerCommand>> = fc.array(
       weight: 2,
       // Ids 10 to 29: fresh rows, and the root rows of a full join's orphan
       // markers (20 to 29), so an orphan can become matched.
-      arbitrary: eagerRowOf(19).map((row) => ({
-        type: `upsert` as const,
-        ...row,
-        id: row.id + 10,
-      })),
+      arbitrary: eagerRowOf(19).map(
+        (row) => ({
+          type: `upsert` as const,
+          ...row,
+          id: row.id + 10,
+        }),
+        (command) => {
+          if (
+            typeof command !== `object` ||
+            command === null ||
+            (command as EagerCommand).type !== `upsert`
+          )
+            throw new Error(`Expected an upsert command`)
+          const { id, rank, eligible } = command as Extract<
+            EagerCommand,
+            { type: `upsert` }
+          >
+          if (!Number.isInteger(id) || id < 10 || id > 29)
+            throw new Error(`Expected joined-history upsert id in 10..29`)
+          return { id: id - 10, rank, eligible }
+        },
+      ),
     },
     {
       weight: 3,
@@ -451,9 +485,9 @@ export const eagerJoinedHistory: fc.Arbitrary<Array<EagerCommand>> = fc.array(
       type: fc.constant(`delete` as const),
       id: fc.integer({ min: 0, max: 19 }),
     }),
-    fc.constant({ type: `delete-visible` as const }),
-    fc.constant({ type: `refetch` as const }),
-    fc.constant({ type: `answer` as const }),
+    fc.constant(deleteVisibleCommand),
+    fc.constant(refetchCommand),
+    fc.constant(answerCommand),
     fc.record({
       type: fc.constant(`move` as const),
       offset: fc.integer({ min: 0, max: 2 }),
@@ -465,7 +499,7 @@ export const eagerJoinedHistory: fc.Arbitrary<Array<EagerCommand>> = fc.array(
 
 // Its histories favor eligibility-only changes: a row inserted past the
 // bounded prefix, then a window row leaving only through the join.
-export const eagerJoinedCase: fc.Arbitrary<EagerCase> = fc
+const eagerJoinedCaseMapped: fc.Arbitrary<EagerCase> = fc
   .tuple(
     eagerCaseBase,
     fc.constantFrom(
@@ -480,15 +514,50 @@ export const eagerJoinedCase: fc.Arbitrary<EagerCase> = fc
     }),
     eagerJoinedHistory,
   )
-  .map(([testCase, filter, initial, history]) => ({
-    ...testCase,
-    filter,
-    indexed: true,
-    terms: 1 as const,
-    initial,
-    history,
-  }))
-  .map(withoutPeerRefetch)
+  .map(
+    ([testCase, filter, initial, history]) => ({
+      ...testCase,
+      filter,
+      indexed: true,
+      terms: 1 as const,
+      initial,
+      history,
+    }),
+    (value) => {
+      if (typeof value !== `object` || value === null)
+        throw new Error(`Expected an eager joined case`)
+      const testCase = value as EagerCase
+      if (testCase.indexed !== true || testCase.terms !== 1)
+        throw new Error(`Expected an indexed single-term joined case`)
+      if (
+        testCase.filter !== `joined` &&
+        testCase.filter !== `anti-joined` &&
+        testCase.filter !== `full-joined`
+      )
+        throw new Error(`Expected a joined filter`)
+      return [
+        testCase,
+        testCase.filter,
+        testCase.initial,
+        testCase.history,
+      ] as [
+        EagerCase,
+        `joined` | `anti-joined` | `full-joined`,
+        EagerCase[`initial`],
+        EagerCase[`history`],
+      ]
+    },
+  )
+
+export const eagerJoinedCase: fc.Arbitrary<EagerCase> =
+  eagerJoinedCaseMapped.map(withoutPeerRefetch, (input) => {
+    if (
+      !eagerJoinedCaseMapped.canShrinkWithoutContext(input) ||
+      withoutPeerRefetch(input) !== input
+    )
+      throw new Error(`Expected a legal eager joined case`)
+    return input
+  })
 
 // The law's premise directly: eligible rows at distinct ranks, so the bounded
 // prefix leaves rows unsent; a fresh row that may land past the prefix; then
@@ -501,7 +570,7 @@ export const gapRank: fc.Arbitrary<number> = fc.oneof(
   { weight: 1, arbitrary: fc.constant(undefined as unknown as number) },
 )
 
-export const eagerJoinedGapCase: fc.Arbitrary<EagerCase> = fc
+const eagerJoinedGapCaseMapped: fc.Arbitrary<EagerCase> = fc
   .record({
     base: eagerJoinedCase,
     // A null or NaN rank can end the bounded prefix. Neither is an
@@ -515,16 +584,64 @@ export const eagerJoinedGapCase: fc.Arbitrary<EagerCase> = fc
     flipped: fc.nat(7),
     rest: eagerJoinedHistory,
   })
-  .map(({ base, ranks, insertRank, flipped, rest }) => ({
-    ...base,
-    initial: ranks.map((rank, id) => ({ id, rank, eligible: true })),
-    history: [
-      { type: `upsert` as const, id: 10, rank: insertRank, eligible: true },
-      { type: `flip` as const, id: flipped % ranks.length },
-      ...rest,
-    ],
-  }))
-  .map(withoutPeerRefetch)
+  .map(
+    ({ base, ranks, insertRank, flipped, rest }) => ({
+      ...base,
+      initial: ranks.map((rank, id) => ({ id, rank, eligible: true })),
+      history: [
+        { type: `upsert` as const, id: 10, rank: insertRank, eligible: true },
+        { type: `flip` as const, id: flipped % ranks.length },
+        ...rest,
+      ],
+    }),
+    (value) => {
+      if (typeof value !== `object` || value === null)
+        throw new Error(`Expected an eager joined-gap case`)
+      const testCase = value as EagerCase
+      if (
+        testCase.initial.length < 4 ||
+        testCase.initial.length > 8 ||
+        testCase.initial.some(
+          (row, id) => row.id !== id || row.eligible !== true,
+        )
+      )
+        throw new Error(`Expected eligible gap initial rows with ids 0..n-1`)
+      if (testCase.history.length < 3)
+        throw new Error(`Expected upsert, flip, and trailing joined commands`)
+      const [first, second, ...rest] = testCase.history
+      if (
+        first?.type !== `upsert` ||
+        first.id !== 10 ||
+        first.eligible !== true
+      )
+        throw new Error(`Expected initial upsert of eligible id 10`)
+      if (
+        second?.type !== `flip` ||
+        !Number.isInteger(second.id) ||
+        second.id < 0 ||
+        second.id >= testCase.initial.length
+      )
+        throw new Error(`Expected flip of an initial row`)
+      const ranks = testCase.initial.map((row) => row.rank)
+      return {
+        base: { ...testCase, history: rest },
+        ranks,
+        insertRank: first.rank,
+        flipped: second.id,
+        rest,
+      }
+    },
+  )
+
+export const eagerJoinedGapCase: fc.Arbitrary<EagerCase> =
+  eagerJoinedGapCaseMapped.map(withoutPeerRefetch, (input) => {
+    if (
+      !eagerJoinedGapCaseMapped.canShrinkWithoutContext(input) ||
+      withoutPeerRefetch(input) !== input
+    )
+      throw new Error(`Expected a legal eager joined-gap case`)
+    return input
+  })
 
 // The full-join law's premise: a window that can reach the null group, where
 // rootless rows and root rows with a null rank tie on the first order term.

@@ -7915,6 +7915,8 @@ describe(`eager indexed ordered windows`, () => {
     })
   })
 
+  const HELD_NONZERO_OFFSET_JOINED_STATE = `held on-demand joined window with non-zero offset`
+
   oracleProperty({
     id: `ordered-work.eager-joined-gap`,
     law: {
@@ -7932,13 +7934,132 @@ describe(`eager indexed ordered windows`, () => {
       'src/query/live/ordered-source-loader.ts',
       'src/query/subset-dedupe.ts',
     ],
-    histories: { arbitrary: eagerJoinedGapCase, runs: 40, fixedSeeds: [2063] },
+    histories: {
+      arbitrary: eagerJoinedGapCase,
+      runs: 40,
+      fixedSeeds: [2063],
+      states: [HELD_NONZERO_OFFSET_JOINED_STATE],
+      constructed: [
+        {
+          name: HELD_NONZERO_OFFSET_JOINED_STATE,
+          enters: [HELD_NONZERO_OFFSET_JOINED_STATE],
+          build: (base: EagerCase): EagerCase => {
+            const isFiniteRank = (rank: number) =>
+              typeof rank === `number` && Number.isFinite(rank)
+            const usedFinite = new Set(
+              base.initial
+                .map((row) => row.rank)
+                .filter((rank) => isFiniteRank(rank)),
+            )
+            const nextFreeFinite = (): number => {
+              for (let rank = 0; rank <= 15; rank++) {
+                if (!usedFinite.has(rank)) {
+                  usedFinite.add(rank)
+                  return rank
+                }
+              }
+              return 0
+            }
+            const initial = base.initial.map((row) => ({ ...row }))
+            const probeCase: EagerCase = {
+              ...base,
+              path: `on-demand`,
+              provider: `forward`,
+              latency: `held`,
+              peer: false,
+              filter: `joined`,
+              indexed: true,
+              terms: 1,
+              offset: 1,
+              limit: 1,
+              initial,
+            }
+            const ordered = () =>
+              eagerOrder(
+                new Map(
+                  initial.map((row) => [row.id, { ...row, label: `row` }]),
+                ),
+                probeCase,
+              )
+            let remaining = initial.length
+            while (remaining-- > 0) {
+              const sorted = ordered()
+              const nonFinite = [sorted[1], sorted[2]].find(
+                (row) => row !== undefined && !isFiniteRank(row.rank),
+              )
+              if (!nonFinite) break
+              initial[nonFinite.id]!.rank = nextFreeFinite()
+            }
+            const sorted = ordered()
+            const boundaryRow = sorted[1]!
+            const nextRow = sorted[2]!
+            const trailing = base.history.slice(2, 6)
+            return {
+              ...probeCase,
+              history: [
+                {
+                  type: `upsert` as const,
+                  id: 10,
+                  rank: nextRow.rank,
+                  eligible: true,
+                },
+                { type: `flip` as const, id: boundaryRow.id },
+                { type: `move` as const, offset: 0, limit: 3 },
+                { type: `delete` as const, id: boundaryRow.id },
+                ...trailing,
+              ],
+            }
+          },
+        },
+      ],
+      fixed: [
+        {
+          name: `held joined window move after non-zero offset flip keeps closed snapshot`,
+          enters: [HELD_NONZERO_OFFSET_JOINED_STATE],
+          history: {
+            path: `on-demand`,
+            provider: `forward`,
+            latency: `held`,
+            cancellation: `cooperative`,
+            peer: false,
+            filter: `joined`,
+            via: `marker`,
+            indexed: true,
+            direction: `asc`,
+            nulls: `first`,
+            terms: 1,
+            limit: 1,
+            offset: 1,
+            initial: [
+              { id: 0, rank: 0, eligible: true },
+              { id: 1, rank: null as unknown as number, eligible: true },
+              { id: 2, rank: 1, eligible: true },
+              { id: 3, rank: 2, eligible: true },
+            ],
+            history: [
+              { type: `upsert`, id: 10, rank: 1, eligible: true },
+              { type: `flip`, id: 0 },
+              { type: `move`, offset: 0, limit: 3 },
+              { type: `delete`, id: 0 },
+              { type: `touch`, id: 0 },
+            ],
+          },
+        },
+      ],
+    },
     model: (history, observations) => recordedComparison(history, observations),
     driver: async (history, observe) =>
       observeComparison(history, observe, async () => {
-        const scenario = history
-
-        await checkEagerWindow(scenario)
+        const observed = await runEagerWindow(history)
+        if (
+          history.path === `on-demand` &&
+          history.latency === `held` &&
+          isJoinedFilter(history) &&
+          history.offset > 0 &&
+          observed.heldRequests > 0
+        ) {
+          observe(`reach`, HELD_NONZERO_OFFSET_JOINED_STATE)
+        }
       }),
     check: (_history, _observations, verdict) => verdict,
   })
