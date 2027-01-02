@@ -164,12 +164,20 @@ type TruncateReplayState = {
   /** The current attempt failed, even if its failed demand was released since. */
   failed: boolean
   completion: Deferred<void>
+  workSettled?: Deferred<void>
 }
 
 function createReplayCompletion(): Deferred<void> {
   const completion = createDeferred<void>()
   void completion.promise.catch(() => {})
   return completion
+}
+
+function resolveReplayWork(replayState: TruncateReplayState | undefined): void {
+  const workSettled = replayState?.workSettled
+  if (!workSettled) return
+  replayState.workSettled = undefined
+  workSettled.resolve()
 }
 
 function cancelAcquisition(acquisition: SubsetAcquisitionRecord): void {
@@ -757,6 +765,7 @@ export class CollectionSubscription
   private checkTruncateReplayComplete(replayState: TruncateReplayState): void {
     if (this.truncateReplayState !== replayState) return
     if (replayState.pendingSetups > 0 || replayState.pending.size > 0) return
+    resolveReplayWork(replayState)
 
     // A held replacement that loaded decides the demands it replaces.
     const activeFailures: Array<Error> = []
@@ -817,6 +826,7 @@ export class CollectionSubscription
     if (this.truncateReplayState !== replayState) return
     this.truncateReplayState = undefined
     this.truncateReplacementPending = false
+    resolveReplayWork(replayState)
     try {
       this.publishReplayRows(replayState.privateRows)
     } finally {
@@ -959,6 +969,17 @@ export class CollectionSubscription
     )
   }
 
+  /**
+   * Resolves when this subscription's active replay work drains, even after
+   * its one-shot completion verdict has already rejected.
+   */
+  public get pendingTruncateReplayWork(): Promise<void> | undefined {
+    const replayState = this.truncateReplayState
+    if (!replayState || !this.hasTruncateReplayWork) return undefined
+    replayState.workSettled ??= createReplayCompletion()
+    return replayState.workSettled.promise
+  }
+
   /** Drop the replay without publishing; an unfinished wait rejects as aborted. */
   private discardTruncateReplay(): void {
     const replayState = this.truncateReplayState
@@ -967,6 +988,7 @@ export class CollectionSubscription
     }
     this.truncateReplayState = undefined
     this.truncateReplacementPending = false
+    resolveReplayWork(replayState)
   }
 
   private resetSnapshotTracking(): void {
